@@ -76,10 +76,11 @@ def _first_met(conn: psycopg.Connection, head: UUID, keys: list[list[str]], upto
 
 
 _QUOTE_MARKS = ('"', "“", "「", "『")
+_QUOTE_MARKS_V22 = ('"', "“", "「", "『", "'", "‘")  # packet-v22: aligns SQL prefilter with QUOTE_V21 single quotes
 
 
 def _quote_messages(conn: psycopg.Connection, head: UUID, words: list[str], upto: int | None,
-                    cut: int, replies: bool = False) -> tuple[list[dict[str, Any]], dict[str, float], str]:
+                    cut: int, replies: bool = False, *, v22: bool = False) -> tuple[list[dict[str, Any]], dict[str, float], str]:
     """The quote route's own search (PHASE-33 Q2): messages on the head that hold a quote and the question's words,
     rarest words first, lexically (quotes prefer lexical to embeddings, original §78), and each word's rarity on the
     head: ln(1 + N/df) / ln(1 + N), 1 for a word one message holds, 0 for one none does. Abstains on its time slice.
@@ -97,7 +98,7 @@ def _quote_messages(conn: psycopg.Connection, head: UUID, words: list[str], upto
             sql.SQL("strpos(rt.clean_content, {}) > 0").format(sql.Literal(f)) for f in sorted(forms)))
 
     quoted = sql.SQL(" OR ").join(sql.SQL("strpos(rt.clean_content, {}) > 0").format(sql.Literal(m))
-                                  for m in _QUOTE_MARKS)
+                                  for m in (_QUOTE_MARKS_V22 if v22 else _QUOTE_MARKS))
     try:
         with conn.transaction():
             previous = conn.execute("SELECT current_setting('statement_timeout') AS t").fetchone()

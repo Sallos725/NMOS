@@ -41,6 +41,7 @@ from . import gating as _mod_gating
 from . import stale as _mod_stale
 from . import cast_section as _mod_cast_section
 from . import epistemic as _mod_epistemic
+from . import graph as _mod_graph
 from . import pipeline as _mod_pipeline
 from . import runner as _mod_runner
 
@@ -52,12 +53,15 @@ from .embedding import (
     QUERY_EMBED_MAX_INFLIGHT,
     QWEN3_QUERY_INSTRUCTION,
     QueryEmbedding,
+    SEM_QUERY_ELLIPSIS_MAX_CHARS,
     SEM_QUERY_MAX_CHARS,
     SEM_QUERY_REPLY_TAIL,
     _QUERY_EMBED_SLOTS,
+    needs_sem_query,
     prefetched,
     query_prefix,
     sem_query,
+    sem_query_for,
 )
 from .options import (
     CANDIDATE_LIMIT,
@@ -70,6 +74,7 @@ from .options import (
     PIN_EXTRA,
     RECORDED,
     REGRESSION_MAX,
+    RELATIONAL_INTENT_CUE,
     RecallOptions,
     STATE_CHANGE_CUE,
     STATUS_WORDS,
@@ -80,6 +85,7 @@ from .options import (
     _turn_of,
     asked_keys,
     below_floor,
+    classify_intent,
     compile_gathered,
     filled,
     recorded_options,
@@ -91,6 +97,7 @@ from .casting import (
     ENTITY_NOTES_MAX,
     PERSONA_THREAD_KINDS,
     TITLE_MAX_CHARS,
+    TITLE_STOP_WORDS_V22,
     _aliases,
     _join_pins,
     _scene_cast,
@@ -105,6 +112,7 @@ from .casting import (
     recorded_pins,
     subject_names,
     title_aliases,
+    title_aliases_v22,
 )
 from .lexical import (
     AI_TIEBREAK_WEIGHT,
@@ -117,6 +125,7 @@ from .lexical import (
     REPLIES_ONLY,
     RERANK_DOC_PAD,
     RRF_K,
+    SINGLE_ROUTE_PEAK_RRF,
     _HIT_WHERE,
     _MATCHES,
     _MATCHES_HEAD,
@@ -138,13 +147,17 @@ from .lexical import (
     _unextracted,
     _window_start,
     anchor_words,
+    excerpt_floor_v22,
     fuse,
     one_char_words,
     rerank_doc,
+    rerank_doc_v22,
     reranked_above,
+    reranked_above_v22,
 )
 from .forensic import (
     _QUOTE_MARKS,
+    _QUOTE_MARKS_V22,
     _first_met,
     _quote_messages,
     _quote_speakers,
@@ -169,6 +182,7 @@ from .gating import (
     _scoped,
     bundled,
     claim_v21,
+    dedup_facts_v22,
     entry_v21,
     fact_pool_v21,
     feeling_inline,
@@ -182,6 +196,8 @@ from .gating import (
     quiet_feeling,
     slot_key,
     slot_siblings,
+    soft_order_story_v22,
+    soft_order_threads_v22,
     with_slot_siblings,
 )
 from .stale import (
@@ -237,7 +253,16 @@ from .epistemic import (
     read_carry,
     regression_lines,
 )
+from .graph import (
+    BRIDGE_PREDICATES,
+    TWO_HOP_CAUSE_SCORE,
+    TWO_HOP_ENTITY_SCORE,
+    TWO_HOP_ENTITY_SEEDS_MAX,
+    TWO_HOP_MAX,
+    expand_two_hop,
+)
 from .pipeline import (
+    EXCERPT_RERANK_SLICE,
     gather,
 )
 from .runner import (
@@ -256,10 +281,16 @@ _SUBMODULES = (
     _mod_stale,
     _mod_cast_section,
     _mod_epistemic,
+    _mod_graph,
     _mod_pipeline,
     _mod_runner,
 )
-_SUBMODULE_NAMES = frozenset({'runner', 'casting', 'options', 'lexical', 'cast_section', 'gating', 'embedding', 'epistemic', 'forensic', 'stale', 'pipeline'}) | frozenset({f'_mod_{s}' for s in ['embedding', 'options', 'casting', 'lexical', 'forensic', 'gating', 'stale', 'cast_section', 'epistemic', 'pipeline', 'runner']})
+_SUBMODULE_NAMES = (
+    frozenset({'runner', 'casting', 'options', 'lexical', 'cast_section', 'gating', 'embedding', 'epistemic',
+               'forensic', 'stale', 'graph', 'pipeline'})
+    | frozenset({f'_mod_{s}' for s in ['embedding', 'options', 'casting', 'lexical', 'forensic', 'gating',
+                                       'stale', 'cast_section', 'epistemic', 'graph', 'pipeline', 'runner']})
+)
 
 
 class _RetrievalModule(types.ModuleType):

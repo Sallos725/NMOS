@@ -13,7 +13,18 @@ import psycopg
 
 from ..carry import Carried
 from ..entities import PERSONA, norm
-from ..facts import FIRST_CUE, HISTORY_CUE, LIVE, STANDING, WHY, memory_view, relevant_facts, thread_entry
+from ..facts import (
+    FIRST_CUE,
+    HISTORY_CUE,
+    HISTORY_CUE_V22,
+    LIVE,
+    STANDING,
+    WHY,
+    WHY_V22,
+    memory_view,
+    relevant_facts,
+    thread_entry,
+)
 from ..keywords import keywords
 from ..llm import LLMError
 from ..packet import (
@@ -45,6 +56,7 @@ from ..packet import (
     RETURN_GAP_POLICIES,
     SEM_QUERY_POLICIES,
     SETTLED_POLICIES,
+    SLOT_BUNDLE,
     SOURCE_CLOCK_POLICIES,
     SPAN_POLICIES,
     STATE_HISTORY_KEYS,
@@ -57,6 +69,7 @@ from ..packet import (
     TURN_POLICIES,
     UNEXTRACTED_POLICIES,
     V21_POLICIES,
+    V22_POLICIES,
     anchor_rank,
     coverage_note,
     excerpt,
@@ -68,7 +81,7 @@ from ..threads import relevant_threads
 from ..vectors import vector_candidates
 from .. import coverage, overuse, quotes, rerank, scene, source_time, spans, statechange, summaries
 
-from .embedding import QueryEmbedding, prefetched, sem_query
+from .embedding import QueryEmbedding, prefetched, sem_query, sem_query_for
 from .options import (
     CANDIDATE_LIMIT,
     Gathered,
@@ -78,9 +91,18 @@ from .options import (
     _grown,
     _turn_of,
     asked_keys,
+    classify_intent,
     unrelated_question,
 )
-from .casting import _aliases, _join_pins, _scene_cast, entity_note_lines, persona_question_names, persona_threads
+from .casting import (
+    _aliases,
+    _join_pins,
+    _scene_cast,
+    entity_note_lines,
+    persona_question_names,
+    persona_threads,
+    title_aliases_v22,
+)
 from .lexical import (
     _cut,
     _head_ids,
@@ -93,10 +115,13 @@ from .lexical import (
     _unextracted,
     _window_start,
     anchor_words,
+    excerpt_floor_v22,
     fuse,
     one_char_words,
     rerank_doc,
+    rerank_doc_v22,
     reranked_above,
+    reranked_above_v22,
 )
 from .forensic import _first_met, _quote_messages, _quote_speakers, _turn_messages
 from .gating import (
@@ -107,17 +132,50 @@ from .gating import (
     _scoped,
     bundled,
     claim_v21,
+    dedup_facts_v22,
     entry_v21,
     fact_pool_v21,
     gate_excerpts_v21,
     gate_state_v21,
     guise_row,
     named_cousins,
+    soft_order_story_v22,
+    soft_order_threads_v22,
     with_slot_siblings,
 )
 from .stale import _ended_role, _replaced_judge, ended_role_kept
 from .cast_section import cast_groups, gone_rows, pin_gone, return_marks, settled_lines, told_lines
 from .epistemic import belief_lines, carried_story, forgot_lines, regression_lines
+from .graph import expand_two_hop
+
+EXCERPT_RERANK_SLICE = 18  # packet-v22: excerpt quota when sharing MAX_CANDIDATES with supportive facts
+
+
+def _rerankable_fact_indices(lines: list[Line], g: Gathered) -> list[int]:
+    """Indices of ordinary supportive `g.facts` lines eligible for packet-v22 cross-type reranking."""
+    out: list[int] = []
+    for i, line in enumerate(lines):
+        if line.kind not in ("fact", "claim") or line.private:
+            continue
+        if SLOT_BUNDLE in line.marks or 'kind="entity_note"' in line.xml:
+            continue
+        aid = line.ref.get("assertion")
+        if aid is None:
+            continue
+        sid = str(aid)
+        if sid in g.named or sid in g.risky:
+            continue
+        out.append(i)
+    return out
+
+
+def _apply_fact_rerank(lines: list[Line], indices: list[int], scores: list[float]) -> None:
+    """Stably reorder `lines` across `indices` by descending `scores`, leaving every non-selected index untouched."""
+    if len(indices) < 2:
+        return
+    ordered = rerank.reorder([lines[i] for i in indices], scores)
+    for pos, line in zip(indices, ordered):
+        lines[pos] = line
 def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, in_context: set[str],
            options: RecallOptions, upto: int | None = None, known_at: datetime | None = None,
            canon_manifest: str | None = None, canon_exact: bool = False, canon_held: Iterable[str] = (),
@@ -129,7 +187,8 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
            recorded_sem_query: Any = LIVE,
            rerank_scores: Mapping[str, float] | None = None, carried: Carried | None = None,
            precomputed_view: dict[str, Any] | None = None,
-           deadline_at: float | None = None) -> Gathered:
+           deadline_at: float | None = None,
+           rerank_item_scores: Mapping[str, float] | None = None) -> Gathered:
     """Candidates for one request, already normalized (`clean_text`). `upto` and `known_at` gather them as
     of an earlier request: the head up to that position, and what NMOS had derived by that time. The canon keys the
     prompt held count as in context: the host sent their text, so their facts are not sent again (D3, ADR 0047).
@@ -143,11 +202,28 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
     started = time.perf_counter()
     g = Gathered()
     v21 = options.policy in V21_POLICIES  # packet-v21 (PHASE-65): every addition below is gated on it
+    v22 = options.policy in V22_POLICIES  # packet-v22 (PHASE-76): W1-1 + W2-2 next-gen recall
+    hist_cue = HISTORY_CUE_V22 if v22 else HISTORY_CUE
     carried = carried if options.policy in CARRY_POLICIES else None
-    # packet-v14 (PHASE-34 Q2, Q3): the supportive lines overused in the requests before this one rest
-    # A question about the past or how it started asks for old memory: nothing rests then
-    rest = (overuse.tired(recent or [], options.rest_after)
-            if options.policy in REST_POLICIES and not HISTORY_CUE.search(query) else frozenset())
+    # packet-v14 (PHASE-34 Q2, Q3): the supportive lines overused in the requests before this one rest.
+    # packet-v22 (PHASE-76, K45): soft exponential decay over streaks, hard cool-down only after deep fatigue.
+    # A question about the past or how it started asks for old memory: nothing rests or decays then.
+    streak_map: dict[tuple[str, str], int] = {}
+    fact_decay: dict[str, float] | None = None
+    claim_decay: dict[str, float] | None = None
+    if v22:
+        if options.policy in REST_POLICIES and not hist_cue.search(query):
+            streak_map = overuse.streaks(recent or [])
+            rest = overuse.hard_tired_v22(recent or [], options.rest_after)
+            fact_decay = {k[1]: overuse.decay_factor(n, options.rest_after)
+                          for k, n in streak_map.items() if k[0] == "fact" and n >= options.rest_after} or None
+            claim_decay = {k[1]: overuse.decay_factor(n, options.rest_after)
+                           for k, n in streak_map.items() if k[0] == "claim" and n >= options.rest_after} or None
+        else:
+            rest = frozenset()
+    else:
+        rest = (overuse.tired(recent or [], options.rest_after)
+                if options.policy in REST_POLICIES and not HISTORY_CUE.search(query) else frozenset())
     if canon_held:
         in_context = in_context | {"canon:" + k for k in canon_held}
     # The head's last message is always in the prompt (the host sends the latest message; D13 injects
@@ -165,7 +241,8 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
     # The turn the packet shows: the message's turn index since packet-v7, as facts have it (ADR 0041).
     by_turn = options.policy in TURN_POLICIES
     if options.policy in SEM_QUERY_POLICIES:
-        g.sem_query = sem_query(query, previous_ai) if recorded_sem_query is LIVE else recorded_sem_query
+        g.sem_query = (sem_query_for(query, previous_ai, options.policy) if v22 else sem_query(query, previous_ai)) \
+            if recorded_sem_query is LIVE else recorded_sem_query
     if query.strip():
         if options.embedder is not None:  # asked for first, answered while the reads below run (ADR 0061)
             text = options.query_prefix + (g.sem_query if g.sem_query is not None else query)
@@ -183,15 +260,18 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
         g.timings["lexical"] = round((time.perf_counter() - started) * 1000, 2)
         if options.lexical_keywords:
             t0 = time.perf_counter()
-            keyword, g.keyword_note = _keyword_lexical(conn, head, keywords(query, v21=True) if v21 else keywords(query), cut,
+            kw_words = keywords(query, v22=True) if v22 else (keywords(query, v21=True) if v21 else keywords(query))
+            kw_flags = {"v22": True} if v22 else ({"v21": True} if v21 else {})
+            keyword, g.keyword_note = _keyword_lexical(conn, head, kw_words, cut,
                                                        options.lexical_timeout_ms,
                                                        upto, particles=options.keyword_particles
                                                        and options.policy in KEYWORD_PARTICLE_POLICIES, head_ids=head_ids,
-                                                       replies=options.replies_only, **({"v21": True} if v21 else {}))
+                                                       replies=options.replies_only, **kw_flags)
             g.timings["keywords"] = round((time.perf_counter() - t0) * 1000, 2)
     # State, facts, threads, the scene and the summaries are read before the excerpts are chosen: none of them depends
     # on the candidates, and the query embedding answers meanwhile (ADR 0061). The excerpts follow, then what the
     # memory mode withheld is taken out of them.
+    state_asked = False
     if options.rules_version != "none":
         held = current_state(conn, head, options.rules_version, upto)
         if options.state_changes and options.policy in STATUS_CHANGE_POLICIES:
@@ -212,6 +292,8 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
             # is still in the prompt count too: the line is the sequence, which the prompt shows only scattered.
             asked = asked_keys(query, [r["key"] for r in held],
                                options.policy in V21_POLICIES)[:STATE_HISTORY_KEYS]
+            if asked:
+                state_asked = True
             lines = state_history(conn, head, options.rules_version, upto, keys=asked) if asked else {}
             g.state[:0] = [StateItem(key=k, value=lines[k][-1]["value"], turn=_turn_of(lines[k][-1], by_turn),
                                      history=tuple((_turn_of(e, by_turn), e["value"])
@@ -222,7 +304,7 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
                 g.state = [i for i in g.state if i.history or i.key not in drawn]
     view = precomputed_view
     names_of: dict[int, Any] = {}  # one mapping of name variants per view, whichever path asks first (ADR 0058)
-    changes = options.policy in CHANGE_POLICIES and not HISTORY_CUE.search(query)  # packet-v12, PHASE-31 Q1/Q2
+    changes = options.policy in CHANGE_POLICIES and not hist_cue.search(query)  # packet-v12, PHASE-31 Q1/Q2
     selected: list[dict[str, Any]] = []  # the facts offered (facts, <Cast>), for packet-v12's replaced values
     if options.facts_limit > 0 or options.threads_limit > 0:
         if view is None:
@@ -259,9 +341,13 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
                                       about=options.policy in ABOUT_POLICIES, aliases=aliases, named=g.named)
             if v21:
                 picked = [t for t in picked if t["id"] not in claimed]
-                picked += persona_threads(view["threads"], r, query, in_context, picked, claimed)
-            picked = (_rested(picked, "thread", rest, g, v21=True) if v21
-                      else _rested(picked, "thread", rest, g))[:options.threads_limit]
+                picked += persona_threads(view["threads"], r, query, in_context, picked, claimed,
+                                          **({"v22": True} if v22 else {}))
+            if v22:
+                picked = soft_order_threads_v22(picked, streak_map, options.rest_after, g)[:options.threads_limit]
+            else:
+                picked = (_rested(picked, "thread", rest, g, v21=True) if v21
+                          else _rested(picked, "thread", rest, g))[:options.threads_limit]
             g.threads = _moded([_scoped(thread_entry(t, _private(t, g.cast, r, v21), options.policy in HAPPENED_POLICIES), t, v21)
                                 for t in picked],
                                view["threads"], g, r, options)
@@ -278,7 +364,7 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
             # How it started (ADR 0056): where the window starts, read only when the message asks.
             first = options.first_cue and bool(FIRST_CUE.search(query))
             # packet-v21: a question about the past without a first cue also reads where the window starts
-            history = v21 and not first and options.first_cue and bool(HISTORY_CUE.search(query))
+            history = v21 and not first and options.first_cue and bool(hist_cue.search(query))
             start = _window_start(conn, head, in_context, upto) if first or history else None
             fact_pool, pooled = (fact_pool_v21(view["facts"], query, in_context, start if history else None,
                                                options.history_marks) if v21 else (view["facts"], {}))
@@ -287,6 +373,8 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
                             if options.policy in LABEL_POLICIES else None)
             # packet-v20 (PHASE-60 S8): a pinned character's names make its now and standing facts named
             pinned = scene.names({p["key"]: p["name"] for p in g.pins}, r, aliases) if g.pins else frozenset()
+            v22_fact_kwargs: dict[str, Any] = ({"ontology": True, "v22": True, "decay": fact_decay} if v22
+                                               else ({"ontology": True} if v21 else {}))
             ranked = relevant_facts(fact_pool, query, previous_ai, in_context,
                                     len(view["facts"]) if grow or rest or v21 else options.facts_limit,
                                     options.events_limit, persona, scene.names(g.cast, r, aliases), causes=causes,
@@ -297,13 +385,14 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
                                     persona_questions=persona_questions, persona_entity=persona_entity,
                                     persona_query_names=question_names, persona_added=persona_added,
                                     pinned=pinned, pin_named=g.pin_named,
-                                    **({"ontology": True} if v21 else {}))  # packet-v21: extract-v21's NOW and ASKS
+                                    **v22_fact_kwargs)  # packet-v21+: extract-v21's NOW/ASKS (+ v22 cues/decay)
             ranked = [pooled.get(id(f), f) for f in ranked] if pooled else ranked
             # packet-v19 (PHASE-46): a question that names no one and shares no fact's words gets no added fact or
             # claim slots; the configured limits still choose (small talk took 30 facts and 8 claims at 4,000 tokens).
             # A pin names no one in the message (PHASE-60 S8): the facts only a pin named do not count.
-            fill_facts = 0 if options.fill_facts and options.policy in RELATED_FILL_POLICIES and unrelated_question(
-                query, g.named - g.pin_named, view["facts"] + view["claims"]) else options.fill_facts
+            is_unrelated = (options.policy in RELATED_FILL_POLICIES and unrelated_question(
+                query, g.named - g.pin_named, view["facts"] + view["claims"]))
+            fill_facts = 0 if options.fill_facts and is_unrelated else options.fill_facts
             if options.policy in LABEL_POLICIES:  # before the limits: a risky fact never takes an ordinary one's slot
                 ranked = _risky_last(ranked, view, g.named)
             if claimed:  # packet-v21: a fact <Cast> or a gone pin says is not said again; the next one takes its slot
@@ -315,22 +404,35 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
                 g.ended = sum(1 for f in _grown(ranked[:options.facts_limit], ranked, fill_facts)
                               if not now_or_kept(f))
                 ranked = [f for f in ranked if now_or_kept(f)]
+            if v22:  # packet-v22 (PHASE-76): pre-cap Fact<->Fact dedup frees slots wasted on near-duplicates
+                ranked = dedup_facts_v22(ranked)
             facts = _grown(ranked[:options.facts_limit], ranked, fill_facts)
             if v21:  # packet-v21: a conditioned fact's other slots come with it (PHASE-66 read side)
                 facts = with_slot_siblings(facts, view["facts"], in_context, r)
+            if v22 and not is_unrelated and r is not None:
+                # packet-v22 (PHASE-76): Read-Time 2-Hop entity & cause_links graph expansion (0 DB migrations,
+                # strictly non-private/non-secret, appended after 1-hop facts so 1-hop never regresses).
+                two_hop = expand_two_hop(view, r, query, in_context, facts, claimed, g, options, aliases,
+                                         hard_rest=rest)
+                if two_hop:
+                    before_count = len(facts)
+                    facts = dedup_facts_v22(facts + two_hop)
+                    g.two_hop_added = max(0, len(facts) - before_count)
             persona_added.intersection_update(str(f["id"]) for f in facts)
             if changes:
                 selected = list(facts)
             # Claims after facts, so the budget serves narration first (ADR 0013).
             claim_pool, pooled = (fact_pool_v21(view["claims"], query, in_context, None, options.history_marks)
                                   if v21 else (view["claims"], {}))
+            v22_claim_kwargs: dict[str, Any] = ({"ontology": True, "v22": True, "decay": claim_decay} if v22
+                                                else ({"ontology": True} if v21 else {}))
             ranked = relevant_facts(claim_pool, query, previous_ai, in_context,
-                                    len(view["claims"]) if grow or rest else claims_limit, persona=persona,
+                                    len(view["claims"]) if grow or rest or v22 else claims_limit, persona=persona,
                                     causes=causes, first_cue=first, window_start=start, marks=options.history_marks,
                                     aliases=aliases, named=g.named, named_by_words=options.policy in NAMED_POLICIES,
                                     risky=contradicted, persona_questions=persona_questions,
                                     persona_entity=persona_entity, persona_query_names=question_names,
-                                    persona_added=persona_added, **({"ontology": True} if v21 else {}))
+                                    persona_added=persona_added, **v22_claim_kwargs)
             ranked = [pooled.get(id(f), f) for f in ranked] if pooled else ranked
             ranked = _rested(ranked, "claim", rest, g, v21=True) if v21 else _rested(ranked, "claim", rest, g)
             if options.policy in LABEL_POLICIES:
@@ -379,7 +481,8 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
                 g.threads = [line for line in g.threads if line.ref.get("assertion") not in used]
         if options.policy in ENTITY_NOTE_POLICIES and options.facts_limit > 0 and r is not None and view.get("entity_notes"):
             # PHASE-70 (ADR 0096): owner reference notes for mentioned/scene entities and carried items; zero-op without notes
-            lead_notes, bg_notes = entity_note_lines(g, view, r, query, previous_ai, aliases)
+            lead_notes, bg_notes = entity_note_lines(g, view, r, query, previous_ai, aliases,
+                                                     **({"v22": True} if v22 else {}))
             if lead_notes:
                 g.lead = g.lead + lead_notes
             if bg_notes:
@@ -425,7 +528,9 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
                                          in_context, upto, known_at,
                                          scene.names(g.cast, r, aliases) if r is not None else frozenset(),
                                          hidden_entries=g.hidden_entries if options.policy in LABEL_POLICIES else None)
-        if rest:  # a scene summary is supportive and rests as the others do (a review); the story so far never rests
+        if v22:  # packet-v22 (K45): soft decay demotes stale scene summaries before hard fatigue
+            g.story = soft_order_story_v22(g.story, streak_map, options.rest_after, g)
+        elif rest:  # a scene summary is supportive and rests as the others do (a review); the story so far never rests
             awake = [line for line in g.story
                      if '<Summary kind="story"' in line.xml or overuse.key(line.kind, line.ref) not in rest]
             g.rested += len(g.story) - len(awake)
@@ -451,9 +556,24 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
     g.candidates = fuse(lexical, vector, options.threshold, options.vector_min_sim, keyword)
     g.excluded = [c for c in g.candidates if c["host_logical_id"] in in_context]
     eligible = [c for c in g.candidates if c["host_logical_id"] not in in_context]
+    words = ((keywords(query, v22=True) if v22 else (keywords(query, v21=True) if v21 else keywords(query)))
+             if options.policy in GROW_POLICIES else [])
+    span = options.policy in SPAN_POLICIES  # packet-v11 (ADR 0063)
+    cue = span and bool((WHY_V22 if v22 else WHY).search(query) or CONTENTS.search(query))  # a why or contents question (PHASE-27 Q2)
+    # Q1b: the keywords anchor is the question's keywords alone, or the question itself when it has none (the
+    # prototype's rule: never the previous reply); every other case anchors on the question and the previous reply
+    anchor = (" ".join(words) or query) if span and options.excerpt_anchor == "keywords" else focus
+    tie = one_char_words(query) if options.policy in CHANGE_POLICIES else ()  # packet-v12, PHASE-31 Q3
+    nouns: tuple[str, ...] = ()  # packet-v15: the question's one-syllable nouns (PHASE-35 Q3)
+    if options.policy in ANCHOR_POLICIES:  # packet-v15: the anchor is what the question asks, not when (PHASE-35)
+        words, tie = anchor_words(query, words, tie)
+        nouns = tuple(w for w in tie if len(w) == 1 and w != "첫")
+        anchor = (" ".join(words) or query) if span and options.excerpt_anchor == "keywords" else focus
     if known_at is None and options.reranker is not None:
         t0 = time.perf_counter()
-        if query.strip() and eligible:
+        fact_idxs = _rerankable_fact_indices(g.facts, g) if v22 else []
+        should_rerank = bool(query.strip()) and (bool(eligible) or len(fact_idxs) >= 2)
+        if should_rerank:
             # Phase 73 W0-2: clamp rerank timeout to remaining client budget (with 150 ms reserve for packet compile
             # + trace write) so a slow reranker fails open to fused order instead of tripping the plugin deadline.
             rerank_timeout_s: float | None = None
@@ -465,47 +585,73 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
                 else:
                     rerank_timeout_s = min(options.reranker.timeout_ms, rem_ms) / 1000.0
             if not skip_rerank:
-                top = eligible[:rerank.MAX_CANDIDATES]
-                docs = [rerank_doc(c) if v21 else c["clean"][:rerank.MAX_DOC_CHARS] for c in top]
-                # packet-v21: the text the query was embedded with (a short message with the reply's tail, ADR 0084)
-                scores = rerank.score(options.reranker, (g.sem_query or query) if v21 else query, docs,
-                                      timeout_s=rerank_timeout_s)
-                if scores is not None:
-                    for c, s in zip(top, scores):
-                        c["rerank"] = float(s)
-                    eligible = rerank.reorder(top, scores) + eligible[rerank.MAX_CANDIDATES:]
-                    it = iter(eligible)
-                    g.candidates = [c if c["host_logical_id"] in in_context else next(it) for c in g.candidates]
-                    g.rerank_used = True
+                if v22:
+                    # packet-v22 (PHASE-76): single-RTT unified cross-type rerank combining anchor-aligned excerpts
+                    # and ordinary supportive facts/claims within MAX_CANDIDATES (30).
+                    if eligible and fact_idxs:
+                        ex_cap = min(len(eligible), max(EXCERPT_RERANK_SLICE, rerank.MAX_CANDIDATES - len(fact_idxs)))
+                        fa_cap = min(len(fact_idxs), rerank.MAX_CANDIDATES - ex_cap)
+                    else:
+                        ex_cap = min(len(eligible), rerank.MAX_CANDIDATES)
+                        fa_cap = min(len(fact_idxs), rerank.MAX_CANDIDATES - ex_cap)
+                    top = eligible[:ex_cap]
+                    sel_facts = fact_idxs[:fa_cap]
+                    docs = ([rerank_doc_v22(c, anchor, words, tie, nouns) for c in top]
+                            + [g.facts[i].text[:rerank.MAX_DOC_CHARS] for i in sel_facts])
+                    scores = rerank.score(options.reranker, g.sem_query or query, docs, timeout_s=rerank_timeout_s)
+                    if scores is not None:
+                        ex_scores = scores[:len(top)]
+                        fa_scores = scores[len(top):]
+                        if top:
+                            for c, s in zip(top, ex_scores):
+                                c["rerank"] = float(s)
+                            eligible = rerank.reorder(top, ex_scores) + eligible[ex_cap:]
+                            it = iter(eligible)
+                            g.candidates = [c if c["host_logical_id"] in in_context else next(it) for c in g.candidates]
+                        if sel_facts:
+                            g.rerank_items = {str(g.facts[i].ref["assertion"]): float(s)
+                                              for i, s in zip(sel_facts, fa_scores)}
+                            _apply_fact_rerank(g.facts, sel_facts, fa_scores)
+                        g.rerank_used = True
+                else:
+                    top = eligible[:rerank.MAX_CANDIDATES]
+                    docs = [rerank_doc(c) if v21 else c["clean"][:rerank.MAX_DOC_CHARS] for c in top]
+                    # packet-v21: the text the query was embedded with (a short message with the reply's tail, ADR 0084)
+                    scores = rerank.score(options.reranker, (g.sem_query or query) if v21 else query, docs,
+                                          timeout_s=rerank_timeout_s)
+                    if scores is not None:
+                        for c, s in zip(top, scores):
+                            c["rerank"] = float(s)
+                        eligible = rerank.reorder(top, scores) + eligible[rerank.MAX_CANDIDATES:]
+                        it = iter(eligible)
+                        g.candidates = [c if c["host_logical_id"] in in_context else next(it) for c in g.candidates]
+                        g.rerank_used = True
         g.timings["rerank"] = round((time.perf_counter() - t0) * 1000, 2)
-    elif rerank_scores:
-        # Replay (ADR 0084 item 5): never calls a reranker; reapplies recorded scores to the same candidates.
-        scored = [c for c in eligible if str(c["id"]) in rerank_scores]
-        if scored:
-            scores = [float(rerank_scores[str(c["id"])]) for c in scored]
-            for c, s in zip(scored, scores):
-                c["rerank"] = s
-            unscored = [c for c in eligible if str(c["id"]) not in rerank_scores]
-            eligible = rerank.reorder(scored, scores) + unscored
-            it = iter(eligible)
-            g.candidates = [c if c["host_logical_id"] in in_context else next(it) for c in g.candidates]
-            g.rerank_used = True
+    elif rerank_scores or (v22 and rerank_item_scores):
+        # Replay (ADR 0084 item 5 / PHASE-76): never calls a reranker; reapplies recorded scores offline.
+        if rerank_scores:
+            scored = [c for c in eligible if str(c["id"]) in rerank_scores]
+            if scored:
+                scores = [float(rerank_scores[str(c["id"])]) for c in scored]
+                for c, s in zip(scored, scores):
+                    c["rerank"] = s
+                unscored = [c for c in eligible if str(c["id"]) not in rerank_scores]
+                eligible = rerank.reorder(scored, scores) + unscored
+                it = iter(eligible)
+                g.candidates = [c if c["host_logical_id"] in in_context else next(it) for c in g.candidates]
+                g.rerank_used = True
+        if v22 and rerank_item_scores:
+            sel_facts = [i for i in _rerankable_fact_indices(g.facts, g)
+                         if str(g.facts[i].ref.get("assertion")) in rerank_item_scores]
+            if sel_facts:
+                fa_scores = [float(rerank_item_scores[str(g.facts[i].ref["assertion"])]) for i in sel_facts]
+                g.rerank_items = {str(g.facts[i].ref["assertion"]): s for i, s in zip(sel_facts, fa_scores)}
+                _apply_fact_rerank(g.facts, sel_facts, fa_scores)
+                g.rerank_used = True
     stale = _replaced_judge(view, selected, query, previous_ai, options, names_of) if changes and view is not None else None
     scan_slots = stale is not None or options.policy in UNEXTRACTED_POLICIES
     if not scan_slots:  # older policies keep the original top-k cut
         eligible = eligible[: options.top_k]
-    words = (keywords(query, v21=True) if v21 else keywords(query)) if options.policy in GROW_POLICIES else []
-    span = options.policy in SPAN_POLICIES  # packet-v11 (ADR 0063)
-    cue = span and bool(WHY.search(query) or CONTENTS.search(query))  # a why or contents question (PHASE-27 Q2)
-    # Q1b: the keywords anchor is the question's keywords alone, or the question itself when it has none (the
-    # prototype's rule: never the previous reply); every other case anchors on the question and the previous reply
-    anchor = (" ".join(words) or query) if span and options.excerpt_anchor == "keywords" else focus
-    tie = one_char_words(query) if options.policy in CHANGE_POLICIES else ()  # packet-v12, PHASE-31 Q3
-    nouns: tuple[str, ...] = ()  # packet-v15: the question's one-syllable nouns (PHASE-35 Q3)
-    if options.policy in ANCHOR_POLICIES:  # packet-v15: the anchor is what the question asks, not when (PHASE-35)
-        words, tie = anchor_words(query, words, tie)
-        nouns = tuple(w for w in tie if len(w) == 1 and w != "첫")
-        anchor = (" ".join(words) or query) if span and options.excerpt_anchor == "keywords" else focus
     # packet-v13 (PHASE-33 Q5): a turn this generation has not extracted yet (a first sight still catching up) has no
     # fact to restate, so its excerpt is raw evidence; one such excerpt may take one more slot than top_k,
     # even before there are facts to build a stale-value judge, or when a history question disables that judge.
@@ -514,18 +660,46 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
     def resting(c: dict[str, Any]) -> bool:  # a tired excerpt is left out while it rests (PHASE-34 Q3) ...
         return bool(rest) and ("excerpt", str(c["id"])) in rest and str(c["id"]) not in g.named \
             and not (c.get("user_score") or c.get("keyword_score"))  # ... unless the question's words found it
-    floor = (EXCERPT_FLOOR * max((float(c["rrf"]) for c in eligible if not resting(c)), default=0.0)
-             if options.policy in REST_POLICIES else 0.0)
-    # packet-v21: once the reranker ordered the candidates, its own order decides what clears the bar, not the fused
-    # score it replaced: its first never falls under it, nor one it scored at least EXCERPT_FLOOR of its best
-    reranked_ok = reranked_above(eligible) if v21 and g.rerank_used else frozenset()
+    if v22 and streak_map and not g.rerank_used:
+        # packet-v22 (K45): demote soft-decayed supportive excerpts behind fresh excerpts rather than hard-banning
+        cap = options.rest_after + overuse.HARD_FATIGUE_EXTRA
+
+        def _ex_key(pair: tuple[int, dict[str, Any]]) -> tuple[int, float, int]:
+            idx, c = pair
+            wh = bool(c.get("user_score") or c.get("keyword_score"))
+            st = 0 if (wh or str(c["id"]) in g.named) else streak_map.get(("excerpt", str(c["id"])), 0)
+            if st < options.rest_after or st >= cap:
+                return (0, 0.0, idx)
+            return (1, -(float(c["rrf"]) * overuse.decay_factor(st, options.rest_after)), idx)
+
+        eligible = [c for _, c in sorted(enumerate(eligible), key=_ex_key)]
+    if v22:
+        rrf_floor, sim_floor = excerpt_floor_v22(eligible, resting) if options.policy in REST_POLICIES else (0.0, 0.0)
+        floor = rrf_floor
+        reranked_ok = reranked_above_v22(eligible) if g.rerank_used else frozenset()
+    else:
+        sim_floor = 0.0
+        floor = (EXCERPT_FLOOR * max((float(c["rrf"]) for c in eligible if not resting(c)), default=0.0)
+                 if options.policy in REST_POLICIES else 0.0)
+        # packet-v21: once the reranker ordered the candidates, its own order decides what clears the bar, not the fused
+        # score it replaced: its first never falls under it, nor one it scored at least EXCERPT_FLOOR of its best
+        reranked_ok = reranked_above(eligible) if v21 and g.rerank_used else frozenset()
     for c in eligible:
         # A resting excerpt is offered marked, outside the count: the compiler places it only when it holds the reserved
         # first place, which is known only after its repeat check and the filters below (a review's follow-up)
         tired = resting(c)
         # the activation threshold (PHASE-34 Q4) is the compiler's too, at the reserved place's stage (third review)
-        low = (bool(floor) and float(c["rrf"]) < floor and not (c.get("user_score") or c.get("keyword_score"))
-               and str(c["id"]) not in reranked_ok)
+        word_hit = bool(c.get("user_score") or c.get("keyword_score"))
+        if v22:
+            if g.rerank_used and "rerank" in c:
+                low = not word_hit and str(c["id"]) not in reranked_ok
+            else:
+                sim_low = (c.get("sim") is not None and sim_floor > 0
+                           and float(c["sim"]) < max(options.vector_min_sim, sim_floor))
+                low = (bool(floor) and not word_hit and str(c["id"]) not in reranked_ok
+                       and (float(c["rrf"]) < floor or sim_low))
+        else:
+            low = (bool(floor) and float(c["rrf"]) < floor and not word_hit and str(c["id"]) not in reranked_ok)
         awake = [e for e in g.ranked if not e.resting and not e.below_floor]
         if scan_slots and len(awake) >= options.top_k + bool(unextracted):
             break
@@ -534,7 +708,6 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
         # a lexical or keyword hit is the whole message; a vector-only hit is its chunk; under packet-v11 a word hit
         # whose vector similarity meets the bar excerpts within its chunk too: the chunk is the part of the message
         # the question is about, the words only say the message is relevant (PHASE-27 Q1)
-        word_hit = bool(c.get("user_score") or c.get("keyword_score"))
         in_chunk = not word_hit or (span and c.get("sim") is not None and c["sim"] >= options.vector_min_sim
                                     and c.get("text_end") is not None)
         clean = c["clean"][c["text_start"]:c["text_end"]] if in_chunk else c["clean"]
@@ -563,14 +736,32 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
             elif stale(item.text, item.turn, ignore_now=True):  # a cut could keep the old value and lose the new
                 item = dataclasses.replace(item, cut_ok=False)
         g.ranked.append(item)
-    if options.policy in QUOTE_POLICIES and query.strip() and (quotes.asks_for_words(query, v21=True) if v21
-                                                                    else quotes.asks_for_words(query)):
+    asks_words = (quotes.asks_for_words(query, v22=True) if v22
+                  else (quotes.asks_for_words(query, v21=True) if v21 else quotes.asks_for_words(query)))
+    if options.policy in QUOTE_POLICIES and query.strip() and asks_words:
         # The forensic path (PHASE-33, ADR 0067): the words said, from the messages recall found and the turns a turn
         # number names; placed before the excerpts, never cut. The filters below apply to them as to any excerpt.
         t0 = time.perf_counter()
         g.path = "forensic"
         resolution = (view or {}).get("resolution")
         names = quotes.character_names(resolution.entities()) if resolution is not None else {}
+        if v22 and resolution is not None and view is not None:
+            # packet-v22 (PHASE-76): let unique title aliases and name variants identify quote speakers too
+            for t_key, display in title_aliases_v22(view, resolution).items():
+                names.setdefault(t_key, display)
+            q_aliases = _aliases(resolution, query, previous_ai, options, view, names_of)
+            if q_aliases:
+                var_owners: dict[str, set[str]] = {}
+                for e in resolution.entities():
+                    if e.get("type") != "character" or not e.get("name"):
+                        continue
+                    for n in [e["name"], *(e.get("names") or [])]:
+                        for v in q_aliases.get(norm(n), ()):
+                            if len(v) >= 2:
+                                var_owners.setdefault(v, set()).add(e["name"])
+                for v, owners in var_owners.items():
+                    if len(owners) == 1:
+                        names.setdefault(v, next(iter(owners)))
         first = bool(quotes.FIRST_QUOTE.search(query)) and quotes.named_turn(query) is None
         found = [c for c in g.candidates if c["host_logical_id"] not in in_context][:quotes.CANDIDATES]
         extra: list[dict[str, Any]] = []
@@ -587,8 +778,9 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
             extra = _turn_messages(conn, head, 0, quotes.TURN_SPAN, upto, cut, options.replies_only)
             if met is not None:
                 extra += _turn_messages(conn, head, met, met + quotes.TURN_SPAN, upto, cut, options.replies_only)
-        searched, rarity, g.quote_note = _quote_messages(conn, head, quotes.query_words(query, v21=v21), upto, cut,
-                                                         options.replies_only)
+        searched, rarity, g.quote_note = _quote_messages(conn, head, quotes.query_words(query, v21=v21, v22=v22),
+                                                         upto, cut, options.replies_only,
+                                                         **({"v22": True} if v22 else {}))
         seen = {str(c["id"]) for c in found}
         g.quote_only = {str(c["id"]) for c in extra + searched} - {str(c["id"]) for c in g.candidates}
         for c in extra + searched:
@@ -602,12 +794,20 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
             if me is not None:
                 names = {norm(PERSONA): me["name"], **names}
         picked = quotes.pick(found, query, names, _last_position(conn, head, upto), first, rarity, met, known,
-                             **({"v21": True} if v21 else {}))
+                             **({"v22": True} if v22 else ({"v21": True} if v21 else {})))
         g.quotes = len(picked)
         g.ranked = [Excerpt(turn=q.turn if by_turn else q.position, speaker=q.speaker or "", text=q.text,
                             score=q.score, revision_id=q.revision_id, position=q.position, cut_ok=False, quote=True)
                     for q in picked] + g.ranked
         g.timings["quote_route"] = round((time.perf_counter() - t0) * 1000, 2)  # ms; `quotes` is the count placed
+    if v22:
+        g.intent = classify_intent(
+            query,
+            forensic=(g.path == "forensic"),
+            state_asked=state_asked,
+            history_cue=bool(hist_cue.search(query)),
+            why_cue=bool(WHY_V22.search(query)),
+        )
     if g.withheld_lines:
         # An excerpt that says what the mode withheld would give it back word for word.
         kept = []

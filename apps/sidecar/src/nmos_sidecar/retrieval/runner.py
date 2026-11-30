@@ -24,6 +24,7 @@ from ..packet import (
     SEM_QUERY_POLICIES,
     TOLD_POLICIES,
     V21_POLICIES,
+    V22_POLICIES,
     cut_lines,
     fill,
     fits_at,
@@ -175,7 +176,9 @@ def retrieve(conn: psycopg.Connection, request: Any, options: RecallOptions) -> 
             }
     served_now = cov.served_turns if cov is not None else served  # read once; the return gap reuses it (PHASE-60 S4)
     v21 = options.policy in V21_POLICIES
-    history = ((overuse.recent(conn, conv.id, head, n=options.rest_after + 1, dedupe_positions=True,
+    v22 = options.policy in V22_POLICIES
+    hist_n = max(options.rest_after + overuse.HARD_FATIGUE_EXTRA + 1, overuse.SOFT_HISTORY_WINDOW) if v22 else options.rest_after + 1
+    history = ((overuse.recent(conn, conv.id, head, n=hist_n, dedupe_positions=True,
                                exclude_position=upto) if v21
                 else overuse.recent(conn, conv.id, head, n=options.rest_after + 1))
                if options.policy in REST_POLICIES and fresh else None)
@@ -243,15 +246,21 @@ def retrieve(conn: psycopg.Connection, request: Any, options: RecallOptions) -> 
     if fresh and options.reranker is not None:  # ADR 0084 item 5: absent when unconfigured
         trace_options["rerank_used"] = g.rerank_used
         trace_options["rerank_ms"] = g.timings.get("rerank", 0.0)
+        if v22 and g.rerank_items:
+            trace_options["rerank_items"] = g.rerank_items
     if trim_trace is not None:
         trace_options["trim"] = trim_trace
     if carry_record is not None:  # PHASE-60 S6: the link it read, for its replay (ADR 0085 item 7)
         trace_options["carry"] = carry_record
-    if normtext.active() != normtext.DEFAULT_NORMALIZER:  # PHASE-66 part 3: the text its replay reads (ADR 0027)
+    if normtext.active() != normtext.LEGACY_NORMALIZER:  # PHASE-66/76: always record non-legacy normalizer (ADR 0027)
         trace_options["normalizer"] = normtext.active()
     if fresh and options.policy in V21_POLICIES:  # packet-v21: what the secret gates did
         trace_options["secret_gate"] = {"excerpts_fenced": g.excerpts_fenced, "excerpts_withheld": g.excerpts_withheld,
                                         "state_withheld": g.state_withheld}
+    if fresh and v22:
+        trace_options["intent"] = g.intent
+        if g.two_hop_added:
+            trace_options["two_hop_added"] = g.two_hop_added
     placed = [e for e in compiled.ledger if e["placed"]]
     trace_id: UUID = uuid7()
     if cov_error is not None:  # the type only: a database message may quote chat text

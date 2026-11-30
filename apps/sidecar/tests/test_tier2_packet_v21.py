@@ -45,8 +45,8 @@ def res(rows, persona=("타쿠미",)):
 
 
 def test_v21_joins_every_set_v20_is_in_and_the_default_stays():
-    assert POLICIES[-1] == "packet-v21" and NON_ASCII["packet-v21"] == 1.2
-    assert V21_POLICIES == frozenset({"packet-v21"}) and DEFAULT_POLICY == "packet-v19"
+    assert "packet-v21" in POLICIES and NON_ASCII["packet-v21"] == 1.2
+    assert V21_POLICIES == frozenset({"packet-v21", "packet-v22"}) and DEFAULT_POLICY == "packet-v22"
     for name in dir(packet):
         value = getattr(packet, name)
         if name.endswith("_POLICIES") and isinstance(value, frozenset) and "packet-v20" in value:

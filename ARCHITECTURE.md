@@ -984,6 +984,25 @@ under the same `version_key` guard (allowing holder corrections on `possesses`),
 controls across `pairs`, `epistemic`, `items`, and `entities`, and the panel provides an Entity Note editor on entity
 pages and an upgraded `fact_add` form with dynamic `subject_type` selection.
 
+**D99 — `packet-v22` & `clean-v4` default promotion and `LEGACY_NORMALIZER` (PHASE-76).** Following the zero-call
+3-round replay gate (`docs/perf/phase76-v22-clean-v4-gate.md`: 53/53 `memeval` gold across 25 categories with 0 true
+stale or irrelevant leaks, 13/14 `age76` positives, K45 overuse `repeat_share` 0.633 → 0.571 / `rested` 12 → 0, and
+16/16 Frontier RP + `clean-v4` corpus), `DEFAULT_POLICY` advances to `packet-v22` and `DEFAULT_NORMALIZER` /
+`NORMALIZER_VERSION` advances to `clean-v4` (`config.NORMALIZERS = ("clean-v4", "clean-v3")`), while
+`extraction.DEFAULT_COMPILER` stays `extract-v16` (switching `clean-v3 → clean-v4` classifies as `carry`, queuing local
+embeddings only and 0 paid LLM calls). `normtext.LEGACY_NORMALIZER = "clean-v3"` is decoupled from `DEFAULT_NORMALIZER`
+so historical traces without `recall_options["normalizer"]` continue to replay bit-identically under `clean-v3`
+(ADR 0027), while non-legacy traces always record `recall_options["normalizer"]`; `audit.replay(..., normalizer=...)`
+enables zero-call cross-normalizer A/B replay. `packet-v22` (`V22_POLICIES`, all `packet-v0`…`v21` preserved untouched)
+adds: single-route `EXCERPT_FLOOR` cap & logistic sigmoid logit rerank bar (K46); anchor-aligned `rerank_doc_v22`;
+Korean subject-ellipsis/anaphora `sem_query_for` (40–120 chars, shared by `routes/sync.py` prefetch); guarded
+`Fact↔Fact` dedup (`dedup_facts_v22` + `restated(v22=True)`, preserving numeric tokens, `entity_note`, polarity, slots,
+guise, knowledge, disputes, `when_happened`, and `timeline`); continuous Soft Decay Overuse (K45); colloquial KO/EN/JA
+cues, single-quote quote-route SQL, and public-only NPC `title_aliases_v22`; monotonic 5-intent `INTENT_SHARES` budget
+allocation; single-RTT cross-type Excerpt + Fact/Claim rerank with offline `rerank_items` replay; and zero-migration
+Read-Time 2-Hop entity & `cause_links` graph recall (`retrieval/graph.py`, strictly blocking negative, disputed,
+limited, `hidden_from`, `known_by`, disguised, narrator-unknown, gone, and `scope="memory"` excluded rows).
+
 **D12 — MCP is optional deep recall**, never the correctness mechanism. Tools are read-only
 and bound server-side to `(conversation, worldline, principal)` via a scope token.
 

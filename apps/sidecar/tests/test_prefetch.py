@@ -42,6 +42,13 @@ def settle(pending: QueryEmbedding) -> None:
     pending.result()  # the thread has answered
 
 
+def _prev_ai(chat) -> str:
+    for m in reversed(chat.messages[:-1]):
+        if m["role"] == "char":
+            return m["data"]
+    return ""
+
+
 def test_a_sync_with_a_new_user_message_starts_its_embedding_and_the_retrieve_takes_it(migrated):
     emb = Counting()
     with make_client(migrated, embedder=emb, **settings_for("full")) as client:
@@ -53,12 +60,15 @@ def test_a_sync_with_a_new_user_message_starts_its_embedding_and_the_retrieve_ta
         assert emb.wait_calls(before + 1)
         assert len(emb.texts) == before + 1 and emb.texts[-1].endswith(question)
         assert emb.timeouts[-1] == max(EMBED_CALL_FACTOR * 0.3, PREFETCH_CALL_MIN_MS / 1000)  # the prefetched call's cap
-        out = recall(client, chat, question, in_context=[m["chatId"] for m in chat.messages[-2:]], budget=600)
+        prev = _prev_ai(chat)
+        out = recall(client, chat, question, in_context=[m["chatId"] for m in chat.messages[-2:]], budget=600,
+                     previous_ai=prev)
         timings = client.get(f"/v1/trace/{out['trace_id']}").json()["latency_ms"]
         assert out["vectors"] == "on" and len(emb.texts) == before + 1  # not asked again
         assert timings["embed_lead"] >= 0 and timings["embed_wait"] < 50
         # a second retrieve of the same text has no prefetched embedding left: it asks, as a request does
-        out = recall(client, chat, question, in_context=[m["chatId"] for m in chat.messages[-2:]], budget=600)
+        out = recall(client, chat, question, in_context=[m["chatId"] for m in chat.messages[-2:]], budget=600,
+                     previous_ai=prev)
         timings = client.get(f"/v1/trace/{out['trace_id']}").json()["latency_ms"]
         assert out["vectors"] == "on" and len(emb.texts) == before + 2 and "embed_lead" not in timings
 
@@ -71,7 +81,12 @@ def test_another_question_or_a_reply_last_is_not_prefetched(migrated):
         chat.reply("Another reply.")
         sync(client, chat)
         assert len(emb.texts) == before  # the newest message is the character's: nothing to ask for
-        out = ask(client, chat, "하나는 지도를 가지고 있어?")  # ask() syncs the message, then retrieves the same text
+        q = "하나는 지도를 가지고 있어?"
+        chat.user(q)
+        sync(client, chat)
+        assert emb.wait_calls(before + 1)
+        out = recall(client, chat, q, in_context=[m["chatId"] for m in chat.messages[-2:]], budget=600,
+                     previous_ai=_prev_ai(chat))
         assert out["vectors"] == "on" and len(emb.texts) == before + 1
         out = recall(client, chat, "다른 질문이야", in_context=[], budget=600)
         timings = client.get(f"/v1/trace/{out['trace_id']}").json()["latency_ms"]
@@ -82,22 +97,29 @@ def test_a_replay_leaves_the_prefetched_embedding_to_the_live_request(migrated):
     """`audit.replay` runs gather with `known_at`: it never takes a prefetched embedding (ADR 0027: a replay compiles
     from what it reads, and the live request that follows the sync must still find its embedding)."""
     from nmos_sidecar import audit
+    from nmos_sidecar.packet import DEFAULT_POLICY
     from nmos_sidecar.retrieval import RecallOptions
     from test_packet_ledger import db
 
     emb = Counting()
     with make_client(migrated, embedder=emb, **settings_for("full")) as client:
         chat = story(client, migrated, vectors=True)
-        out = ask(client, chat, "혹시 그 반짝이는 은빛 물건은 어디 숨겼지?")
+        q = "혹시 그 반짝이는 은빛 물건은 어디 숨겼지?"
+        chat.user(q)
+        sync(client, chat)
+        prev = _prev_ai(chat)
+        out = recall(client, chat, q, in_context=[m["chatId"] for m in chat.messages[-2:]], budget=600,
+                     previous_ai=prev)
         trace = client.get(f"/v1/trace/{out['trace_id']}").json()
         before_rep = len(emb.texts)
-        chat.user("혹시 그 반짝이는 은빛 물건은 어디 숨겼지?")
+        chat.user(q)
         sync(client, chat)  # prefetched again for the same text
         assert emb.wait_calls(before_rep + 1)
         with db(migrated) as conn:
             audit.replay(conn, out["trace_id"], RecallOptions(embedder=emb, embed_projection=trace["embed_projection"]))
-        assert retrieval.prefetched.take(emb, trace["embed_projection"], retrieval.query_prefix("fake-embed", "auto")
-                                         + "혹시 그 반짝이는 은빛 물건은 어디 숨겼지?") is not None
+        expected_q = retrieval.sem_query_for(q, prev, DEFAULT_POLICY) or q
+        assert retrieval.prefetched.take(emb, trace["embed_projection"],
+                                         retrieval.query_prefix("fake-embed", "auto") + expected_q) is not None
 
 
 def test_prefetched_entries_expire_and_are_taken_once():
@@ -174,7 +196,8 @@ def test_a_settings_save_between_the_sync_and_its_retrieve_leaves_the_prefetched
         assert client.put("/v1/config", json={"embed_url": "http://stub-embed-two/v1"}).status_code == 200
         second = made[-1]
         assert second is not first and second.url == "http://stub-embed-two/v1"
-        out = recall(client, chat, question, in_context=[m["chatId"] for m in chat.messages[-2:]], budget=600)
+        out = recall(client, chat, question, in_context=[m["chatId"] for m in chat.messages[-2:]], budget=600,
+                     previous_ai=_prev_ai(chat))
         timings = client.get(f"/v1/trace/{out['trace_id']}").json()["latency_ms"]
         assert out["vectors"] == "on" and "embed_lead" not in timings  # asked of the new embedder, not taken
         assert len(first.texts) == 1 and len(second.texts) == 1 and second.texts[0].endswith(question)
@@ -186,7 +209,8 @@ def test_a_settings_save_between_the_sync_and_its_retrieve_leaves_the_prefetched
         assert client.put("/v1/config", json={"recall_threshold": 0.5}).status_code == 200
         third = made[-1]
         assert third is not second and third.url == second.url
-        out = recall(client, chat, question, in_context=[m["chatId"] for m in chat.messages[-2:]], budget=600)
+        out = recall(client, chat, question, in_context=[m["chatId"] for m in chat.messages[-2:]], budget=600,
+                     previous_ai=_prev_ai(chat))
         timings = client.get(f"/v1/trace/{out['trace_id']}").json()["latency_ms"]
         assert out["vectors"] == "on" and "embed_lead" not in timings
         assert len(third.texts) == 1 and len(second.texts) == 2
@@ -232,6 +256,7 @@ def test_a_request_whose_prefetch_failed_asks_again_and_has_vectors(migrated):
         sync(client, chat)  # the prefetched call fails
         assert emb.wait_calls(before + 1)
         assert len(emb.texts) == before + 1 and not emb.fail_next
-        out = recall(client, chat, question, in_context=[m["chatId"] for m in chat.messages[-2:]], budget=600)
+        out = recall(client, chat, question, in_context=[m["chatId"] for m in chat.messages[-2:]], budget=600,
+                     previous_ai=_prev_ai(chat))
         timings = client.get(f"/v1/trace/{out['trace_id']}").json()["latency_ms"]
         assert out["vectors"] == "on" and "embed_lead" not in timings and len(emb.texts) == before + 2

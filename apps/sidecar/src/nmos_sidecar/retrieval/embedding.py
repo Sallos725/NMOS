@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 
 from concurrent.futures import Future
 
 from ..llm import Embedder, LLMError
+from ..policies import SEM_QUERY_POLICIES, V22_POLICIES
 QWEN3_QUERY_INSTRUCTION = ("Instruct: Given a question or remark from a role-play chat, retrieve the earlier story "
                            "passage that answers or relates to it\nQuery: ")
 
@@ -137,16 +139,50 @@ prefetched = Prefetched()
 
 
 SEM_QUERY_MAX_CHARS = 40  # packet-v20 (PHASE-60 S5, ADR 0084): messages shorter than this embed with the previous reply
+SEM_QUERY_ELLIPSIS_MAX_CHARS = 120  # packet-v22 (PHASE-76): subject-ellipsed/anaphoric turns up to this length
 
 
 SEM_QUERY_REPLY_TAIL = 400
 
+_ANAPHORA_CUE_V22 = re.compile(
+    r"그거|그것|그건|그걸|그게|그\s?일|그때|아까|방금|그\s?사람|그\s?애|걔|그녀|그가|그는|그를|그놈|그쪽|"
+    r"저거|저것|이거|이것|이건|그래서|그러면|그럼|그런데|근데|그러니까|거기|거긴|거길|어떻게\s?됐|어쩌려고|"
+    r"무슨\s?뜻|무슨\s?말|왜\s?그래|왜\s?그랬|"
+    r"それ|あれ|これ|さっき|あの人|彼|彼女|それで|じゃあ|どうなった|"
+    r"\b(?:it|that|this|they|them|their|he|him|his|she|her|there|earlier|before|so what|then what)\b",
+    re.IGNORECASE,
+)
+_PURE_DIALOGUE_V22 = re.compile(r"^[\"'“‘「『][^\"'”’」』\n]{1,118}[\"'”’」』][.!?…~]*$")
+
+
+def needs_sem_query(query: str, policy: str) -> bool:
+    """Pure, DB-free predicate shared identically by `retrieval.pipeline` and `routes.sync._start_prefetch` so
+    prefetched query embeddings always match `prefetched.take()` cache keys (ADR 0061, PHASE-76)."""
+    if policy not in SEM_QUERY_POLICIES:
+        return False
+    stripped = query.strip()
+    if not stripped:
+        return False
+    if len(stripped) < SEM_QUERY_MAX_CHARS:
+        return True
+    if policy in V22_POLICIES and len(stripped) < SEM_QUERY_ELLIPSIS_MAX_CHARS:
+        return bool(_ANAPHORA_CUE_V22.search(stripped) or _PURE_DIALOGUE_V22.match(stripped))
+    return False
+
 
 def sem_query(query: str, previous_ai: str) -> str | None:
-    """Embedding text for a short message under packet-v20 (PHASE-60 S5, ADR 0084): the previous reply's last
+    """Embedding text for a short message under packet-v20/v21 (PHASE-60 S5, ADR 0084): the previous reply's last
     400 characters, a line break, and the message when the stripped message is shorter than 40 characters and
     there is a previous reply; None otherwise. Both inputs are already `clean_text`-normalized."""
     if not query.strip() or len(query.strip()) >= SEM_QUERY_MAX_CHARS or not previous_ai.strip():
+        return None
+    return f"{previous_ai[-SEM_QUERY_REPLY_TAIL:]}\n{query}"
+
+
+def sem_query_for(query: str, previous_ai: str, policy: str) -> str | None:
+    """Policy-aware `sem_query` (PHASE-76): identical to `sem_query` for `packet-v20`/`v21`, and extends to
+    subject-ellipsed / anaphoric / pure-dialogue turns under `SEM_QUERY_ELLIPSIS_MAX_CHARS` for `packet-v22`."""
+    if not previous_ai.strip() or not needs_sem_query(query, policy):
         return None
     return f"{previous_ai[-SEM_QUERY_REPLY_TAIL:]}\n{query}"
 

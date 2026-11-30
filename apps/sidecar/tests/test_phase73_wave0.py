@@ -325,7 +325,9 @@ def test_w02_reconcile_prefetches_query_on_noop_and_skips_output_trigger(migrate
         before = len(emb.texts)
         sync(client, chat)  # initial bodies sync prefetches once
         assert emb.wait_calls(before + 1)
-        out1 = recall(client, chat, question, in_context=[m["chatId"] for m in chat.messages[-2:]], budget=600)
+        prev_ai = next((m["data"] for m in reversed(chat.messages[:-1]) if m["role"] == "char"), "")
+        out1 = recall(client, chat, question, in_context=[m["chatId"] for m in chat.messages[-2:]], budget=600,
+                      previous_ai=prev_ai)
         assert out1["vectors"] == "on"
 
         # Now send reconcile-only (noop, e.g. reroll/retry) -> must prefetch again!
@@ -333,7 +335,8 @@ def test_w02_reconcile_prefetches_query_on_noop_and_skips_output_trigger(migrate
         rec = client.post("/v1/sync/reconcile", json=chat.manifest())
         assert rec.status_code == 200 and rec.json()["status"] == "noop"
         assert emb.wait_calls(before_noop + 1)
-        out2 = recall(client, chat, question, in_context=[m["chatId"] for m in chat.messages[-2:]], budget=600)
+        out2 = recall(client, chat, question, in_context=[m["chatId"] for m in chat.messages[-2:]], budget=600,
+                      previous_ai=prev_ai)
         timings2 = client.get(f"/v1/trace/{out2['trace_id']}").json()["latency_ms"]
         assert timings2["embed_lead"] >= 0 and len(emb.texts) == before_noop + 1
 

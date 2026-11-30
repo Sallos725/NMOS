@@ -178,5 +178,7 @@ def test_a_trace_without_the_option_replays_as_it_was(full):
         conn.execute("UPDATE retrieval_trace SET recall_options = recall_options - 'first_cue' WHERE id = %s",
                      (out["trace_id"],))
         old = audit.replay(conn, UUID(out["trace_id"]), RecallOptions())
+        old_v19 = audit.replay(conn, UUID(out["trace_id"]), RecallOptions(), policy="packet-v19")
     assert on["reproduced"] is True and on["text"] == out["packet"]["text"]
-    assert "chore 1" not in old["text"] and "Hana addresses Kaito" not in old["text"]
+    assert "chore 1" not in old["text"] and "chore 2" not in old["text"]
+    assert "chore 1" not in old_v19["text"] and "Hana addresses Kaito" not in old_v19["text"]

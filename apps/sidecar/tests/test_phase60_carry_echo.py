@@ -74,7 +74,7 @@ def _carried_thread_lines(carried: carry.Carried) -> list[str]:
 
 
 def test_echoed_carried_and_regression_lines_are_dropped_by_clean_text() -> None:
-    assert NORMALIZER_VERSION == "clean-v3"
+    assert NORMALIZER_VERSION == "clean-v4"
 
     # Real line builders over rows from `carry.target_rows` of a hand-made continue link.
     cont = carry.target_rows(_hand_link("continue"))

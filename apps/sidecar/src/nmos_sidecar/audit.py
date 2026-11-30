@@ -38,7 +38,7 @@ import psycopg
 from . import carry, normtext, overuse, spans
 from .carry import Carried
 from .facts import LIVE
-from .packet import CARRY_POLICIES, POLICIES, REST_POLICIES, V21_POLICIES
+from .packet import CARRY_POLICIES, POLICIES, REST_POLICIES, V21_POLICIES, V22_POLICIES
 from .retrieval import RECORDED, RecallOptions, compile_gathered, filled, gather, rested
 
 echo, echoed = spans.reuse, spans.reused
@@ -68,10 +68,10 @@ def _trace(conn: psycopg.Connection, trace_id: UUID) -> dict[str, Any] | None:
 
 
 def normalizer_of(t: dict[str, Any]) -> str:
-    """The normalizer a recorded request was served from (PHASE-66 part 3): recorded when it was not the default, so
-    every trace from before the setting, and every one under the default, reads the default."""
+    """The normalizer a recorded request was served from (PHASE-66 part 3 / PHASE-76): traces that omit the key
+    predate the setting (or were served under `LEGACY_NORMALIZER` = `clean-v3`) and always replay under `clean-v3`."""
     n = (t.get("recall_options") or {}).get("normalizer")
-    return n if n in normtext.CLEANERS else normtext.DEFAULT_NORMALIZER
+    return n if n in normtext.CLEANERS else normtext.LEGACY_NORMALIZER
 
 
 def reply_after(conn: psycopg.Connection, t: dict[str, Any]) -> tuple[str, str | None]:
@@ -171,19 +171,43 @@ def _carried_of(conn: psycopg.Connection, t: dict[str, Any], policy: str, at: da
     return carry.target_rows(link) if link is not None else None
 
 
+def _recorded_rerank_items(t: dict[str, Any]) -> dict[str, float] | None:
+    """Recorded per-fact/claim cross-type rerank scores under packet-v22 (PHASE-76); None otherwise."""
+    opts = t.get("recall_options") or {}
+    if not opts.get("rerank_used"):
+        return None
+    raw = opts.get("rerank_items")
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, float] = {}
+    for k, val in raw.items():
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            out[str(k)] = float(val)
+    return out or None
+
+
 def replay(conn: psycopg.Connection, trace_id: UUID, options: RecallOptions, policy: str | None = None,
            known_at: datetime | None = None, query: str | None = None, budget: int | None = None,
-           projection: str | None = None, recent: list[Any] | None = None, **overrides: Any) -> dict[str, Any] | None:
+           projection: str | None = None, recent: list[Any] | None = None,
+           normalizer: str | None = None, **overrides: Any) -> dict[str, Any] | None:
     """`_replay` read as the normalizer the request was served from (PHASE-66 part 3, ADR 0027): its text, its
-    excerpts' offsets and its vectors' spans are that normalizer's whatever NMOS_NORMALIZER says now."""
+    excerpts' offsets and its vectors' spans are that normalizer's whatever NMOS_NORMALIZER says now.
+    Optional `normalizer` (PHASE-76) overrides the active normalizer for zero-call A/B replays."""
+    if normalizer is not None and normalizer not in normtext.CLEANERS:
+        raise ValueError(f"unknown normalizer: {normalizer}")
     t = _trace(conn, trace_id)
-    with normtext.reading(normalizer_of(t) if t is not None else None):
-        return _replay(conn, trace_id, options, policy, known_at, query, budget, projection, recent, **overrides)
+    recorded_norm = normalizer_of(t) if t is not None else None
+    target_norm = normalizer if normalizer is not None else recorded_norm
+    norm_changed = normalizer is not None and recorded_norm is not None and normalizer != recorded_norm
+    with normtext.reading(target_norm):
+        return _replay(conn, trace_id, options, policy, known_at, query, budget, projection, recent,
+                       norm_changed=norm_changed, **overrides)
 
 
 def _replay(conn: psycopg.Connection, trace_id: UUID, options: RecallOptions, policy: str | None = None,
             known_at: datetime | None = None, query: str | None = None, budget: int | None = None,
-            projection: str | None = None, recent: list[Any] | None = None, **overrides: Any) -> dict[str, Any] | None:
+            projection: str | None = None, recent: list[Any] | None = None, *,
+            norm_changed: bool = False, **overrides: Any) -> dict[str, Any] | None:
     """Compile a recorded request again, as of its time, with its own recall options, generations and
     budget; `policy`, `query` (a probe in place of the request's user message, as the request would have sent
     it), `budget` (tokens) and `overrides` (RecallOptions fields) change what is being tested. `options` gives
@@ -237,10 +261,14 @@ def _replay(conn: psycopg.Connection, trace_id: UUID, options: RecallOptions, po
     if query is not None:
         query = normtext.clean(query)  # as the live request normalizes it: the trace's normalizer (`replay`)
         notes.append("query replaced")
+    if norm_changed:
+        notes.append("normalizer changed")
     if recent is None and policy in REST_POLICIES and policy in V21_POLICIES:
-        # packet-v21 (PHASE-65): as the live request reads them, rerolls as one request and none of its own attempts
+        # packet-v21/v22: as the live request reads them, rerolls as one request and none of its own attempts
+        hist_n = (max(opts.rest_after + overuse.HARD_FATIGUE_EXTRA + 1, overuse.SOFT_HISTORY_WINDOW)
+                  if policy in V22_POLICIES else opts.rest_after + 1)
         recent = overuse.recent(conn, t["conversation_id"], t["head_commit_id"], before=t["created_at"],
-                                n=opts.rest_after + 1, dedupe_positions=True, exclude_position=t["upto_position"])
+                                n=hist_n, dedupe_positions=True, exclude_position=t["upto_position"])
     elif recent is None and policy in REST_POLICIES:  # the requests before it, as it read them (PHASE-34 Q5)
         recent = overuse.recent(conn, t["conversation_id"], t["head_commit_id"], before=t["created_at"],
                                 n=opts.rest_after + 1)
@@ -252,13 +280,15 @@ def _replay(conn: psycopg.Connection, trace_id: UUID, options: RecallOptions, po
     raw_sem = (t.get("recall_options") or {}).get("sem_query")
     recorded_sem: Any = LIVE if query is not None else (raw_sem if isinstance(raw_sem, str) and raw_sem.strip() else None)
     recorded_rerank = None if query is not None else _recorded_rerank(t)
+    recorded_rerank_items = None if query is not None else _recorded_rerank_items(t)
     carried = _carried_of(conn, t, policy, known_at or t["created_at"], notes)
     g = gather(conn, t["head_commit_id"], t["query"] if query is None else query, t["previous_ai"] or "",
                set(t["in_context"] or []), filled(opts, t["budget_tokens"] if budget is None else budget),
                upto=kept, known_at=known_at or t["created_at"],
                canon_held=t.get("canon_held") or (), vectors_now=other, recent=recent,
                coverage_info=recorded_coverage, pins=recorded_pins, recorded_sem_query=recorded_sem,
-               rerank_scores=recorded_rerank, carried=carried, **_canon_of(t))
+               rerank_scores=recorded_rerank, carried=carried, rerank_item_scores=recorded_rerank_items,
+               **_canon_of(t))
     if opts.embedder is not None and g.vector_note != "on":
         notes.append(f"vectors {g.vector_note}")  # an embedder that failed now cannot reproduce the request
     if budget is not None:
@@ -282,7 +312,7 @@ def _key(e: dict[str, Any]) -> tuple:
 
 
 def compare(conn: psycopg.Connection, trace_ids: list[UUID], options: RecallOptions,
-            policies: tuple[str, ...] = POLICIES) -> dict[str, Any]:
+            policies: tuple[str, ...] = POLICIES, *, normalizer: str | None = None) -> dict[str, Any]:
     """Replay each trace under each policy and aggregate (ADR 0027): the offline A/B. Lines are matched
     by provenance. `echo_kept` counts, over traces whose reply is on the head, the lines the recorded
     packet placed and the reply echoed, and how many of them each policy places (a policy cannot be
@@ -294,7 +324,8 @@ def compare(conn: psycopg.Connection, trace_ids: list[UUID], options: RecallOpti
     skipped: dict[str, int] = {}
     for tid in trace_ids:
         a = audit(conn, tid)
-        runs = {p: replay(conn, tid, options, p) for p in policies}
+        norm_kw = {"normalizer": normalizer} if normalizer is not None else {}
+        runs = {p: replay(conn, tid, options, p, **norm_kw) for p in policies}
         if any(r is None or r["status"] != "ok" for r in runs.values()):
             status = next(r["status"] if r else "missing" for r in runs.values() if r is None or r["status"] != "ok")
             skipped[status] = skipped.get(status, 0) + 1

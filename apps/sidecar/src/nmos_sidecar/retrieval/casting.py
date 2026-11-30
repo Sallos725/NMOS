@@ -8,8 +8,8 @@ from xml.sax.saxutils import escape as xml_escape, quoteattr
 from collections.abc import Collection, Mapping
 
 from ..entities import USER_NAMES, norm
-from ..facts import FIRST_PERSON, excluded_ids
-from ..packet import Line, PIN_POLICIES, V21_POLICIES
+from ..facts import FIRST_PERSON, FIRST_PERSON_V22, excluded_ids
+from ..packet import Line, PIN_POLICIES, V21_POLICIES, V22_POLICIES
 from ..predicates import mentioned
 from ..threads import similarity
 from .. import mentions, scene, variants
@@ -41,11 +41,11 @@ PERSONA_THREAD_KINDS = ("goal", "question", "threat")
 
 
 def persona_threads(threads: list[dict[str, Any]], r: Any, query: str, in_context: set[str],
-                    picked: list[dict[str, Any]], claimed: Collection[Any]) -> list[dict[str, Any]]:
+                    picked: list[dict[str, Any]], claimed: Collection[Any], *, v22: bool = False) -> list[dict[str, Any]]:
     """packet-v21: on a first-person message ("내 목표가 뭐였지?", FIRST_PERSON), the persona's own open aims, questions
     and threats, after the threads the message brought (the persona's names are never a mention, ADR 0023, so
     `relevant_threads` never brings them): the most similar to the message first, then the newest."""
-    if r is None or not FIRST_PERSON.search(query):
+    if r is None or not (FIRST_PERSON_V22 if v22 else FIRST_PERSON).search(query):
         return []
     taken = {id(t) for t in picked}
     own = [t for t in threads if t.get("status") == "open" and t.get("kind") in PERSONA_THREAD_KINDS
@@ -82,7 +82,7 @@ def _aliases(r: Any, query: str, previous_ai: str, options: RecallOptions, view:
                   for n in (*(row.get("known_by") or ()), *(row.get("hidden_from") or ()))}
         found = variants.aliases(r.entities(), r.persona_names, f"{query} {previous_ai}", marked)
         if options.policy in V21_POLICIES:
-            found = _with_titles(found, view, r)
+            found = _with_titles(found, view, r, v22=options.policy in V22_POLICIES)
         cache[id(view)] = found
     return cache[id(view)]
 
@@ -122,10 +122,108 @@ def title_aliases(view: dict[str, Any], r: Any) -> dict[str, str]:
     return {t: names[next(iter(ids))] for t, ids in targets.items() if len(ids) == 1}
 
 
-def _with_titles(found: dict[str, frozenset[str]], view: dict[str, Any], r: Any) -> dict[str, frozenset[str]]:
-    """`found` (`variants.aliases`) with each unique title (`title_aliases`) as one more name of its character, under
-    every name that character goes by, so the scene, the facts, the pins and PHASE-46's small-talk test all read it."""
-    titles = title_aliases(view, r)
+TITLE_STOP_WORDS_V22 = frozenset({
+    "사람", "친구", "동료", "남자", "여자", "아이", "어른", "인간", "손님", "주민", "학생", "직원",
+    "지인", "연인", "부하", "상사", "주인", "이웃", "손녀", "손자", "동급생",
+    "friend", "person", "member", "partner", "stranger", "guest", "human", "enemy", "rival", "ally",
+    "leader", "student", "worker", "boss", "owner",
+})
+_HONORIFIC_SUFFIXES_V22 = ("님", "씨", "경", "군", "양")
+
+
+def _title_head(raw: str) -> str:
+    head = raw.split(":", 1)[0].split("(", 1)[0].split(",", 1)[0].strip()
+    return head
+
+
+def _is_hangul(text: str) -> bool:
+    return bool(text) and all("\uac00" <= ch <= "\ud7a3" for ch in text)
+
+
+def title_aliases_v22(view: dict[str, Any], r: Any) -> dict[str, str]:
+    """packet-v22 (PHASE-76): expanded `{normalized title: display name}` beyond `addresses` and `role_toward` to also
+    include unique `relationship` (kinship/role toward persona), unique `holds_rank`/`identity` titles, `carried`
+    fallbacks when unclaimed locally, and unique Hangul honorific stems (`단장님` <-> `단장`)."""
+    if r is None:
+        return {}
+    held = {norm(n) for e in r.entities() for n in e["names"]} | {norm(n) for n in r.persona_names}
+    blocked = held | TITLE_STOP_WORDS_V22
+    left_out = excluded_ids(view)
+    local_targets: dict[str, set[str]] = {}
+    carried_targets: dict[str, set[str]] = {}
+    names: dict[str, str] = {}
+
+    def record(bucket: dict[str, set[str]], form: str, eid: str, display: str) -> None:
+        t = norm(form)
+        if 2 <= len(t) <= TITLE_MAX_CHARS and t not in blocked:
+            bucket.setdefault(t, set()).add(eid)
+            names[eid] = display
+
+    for f in view.get("facts") or ():
+        if (f.get("polarity") == "negative" or f.get("disputed_by") or f.get("toward_guise")
+                or f.get("knowledge") == "limited" or f.get("hidden_from") or f.get("known_by")
+                or f.get("knowledge_scope") not in (None, "", "public", "shared")):
+            continue
+        pred = f.get("predicate")
+        val = f.get("value") or ""
+        subj = f.get("subject")
+        obj = f.get("object")
+        who: str | None = None
+        forms: list[str] = []
+        if pred == "addresses" and obj and scene.is_persona(r, subj) and not scene.is_persona(r, obj):
+            who, forms = obj, [q.strip() for q in _QUOTED.findall(val)]
+        elif pred == "role_toward" and obj and scene.is_persona(r, obj) and not scene.is_persona(r, subj):
+            who, forms = subj, [_title_head(val)]
+        elif pred == "relationship" and obj:
+            if scene.is_persona(r, obj) and not scene.is_persona(r, subj):
+                who, forms = subj, [_title_head(val)]
+            elif scene.is_persona(r, subj) and not scene.is_persona(r, obj):
+                who, forms = obj, [_title_head(val)]
+        elif pred in ("holds_rank", "identity") and subj and not scene.is_persona(r, subj):
+            who, forms = subj, [_title_head(val)]
+        if not who or not forms:
+            continue
+        e = r.entity("character", who)
+        if e is None or str(e["id"]) in left_out:
+            continue
+        bucket = carried_targets if f.get("carried") else local_targets
+        for form in forms:
+            record(bucket, form, str(e["id"]), e["name"])
+
+    merged: dict[str, set[str]] = {t: set(ids) for t, ids in local_targets.items()}
+    for t, ids in carried_targets.items():
+        if t not in merged:
+            merged[t] = set(ids)
+
+    base = {t: next(iter(ids)) for t, ids in merged.items() if len(ids) == 1}
+    derived: dict[str, set[str]] = {}
+    for t, eid in base.items():
+        if _is_hangul(t):
+            for suf in _HONORIFIC_SUFFIXES_V22:
+                if t.endswith(suf) and len(t) - len(suf) >= 2:
+                    stem = t[:-len(suf)]
+                    if stem not in blocked and stem not in merged:
+                        derived.setdefault(stem, set()).add(eid)
+                    break
+            else:
+                if len(t) + 1 <= TITLE_MAX_CHARS:
+                    hon = t + "님"
+                    if hon not in blocked and hon not in merged:
+                        derived.setdefault(hon, set()).add(eid)
+
+    out = {t: names[eid] for t, eid in base.items()}
+    for t, ids in derived.items():
+        if len(ids) == 1:
+            out[t] = names[next(iter(ids))]
+    return out
+
+
+def _with_titles(found: dict[str, frozenset[str]], view: dict[str, Any], r: Any, *,
+                 v22: bool = False) -> dict[str, frozenset[str]]:
+    """`found` (`variants.aliases`) with each unique title (`title_aliases` / `title_aliases_v22`) as one more name of
+    its character, under every name that character goes by, so the scene, the facts, the pins and PHASE-46's
+    small-talk test all read it."""
+    titles = title_aliases_v22(view, r) if v22 else title_aliases(view, r)
     if not titles:
         return found
     out = dict(found)
@@ -236,7 +334,8 @@ ENTITY_NOTES_MAX = 5  # PHASE-70 (ADR 0096): max owner entity notes injected int
 
 
 def entity_note_lines(g: Gathered, view: Mapping[str, Any], r: Any, query: str, previous_ai: str,
-                      aliases: Mapping[str, frozenset[str]] | None = None) -> tuple[list[Line], list[Line]]:
+                      aliases: Mapping[str, frozenset[str]] | None = None, *,
+                      v22: bool = False) -> tuple[list[Line], list[Line]]:
     """PHASE-70 (ADR 0096): owner reference notes for entities mentioned in the turn or active in the scene.
 
     Returns `(lead_lines, background_lines)`.
@@ -253,7 +352,7 @@ def entity_note_lines(g: Gathered, view: Mapping[str, Any], r: Any, query: str, 
         return [], []
     q = norm(query)
     ai = norm(previous_ai)
-    first_person = bool(FIRST_PERSON.search(query))
+    first_person = bool((FIRST_PERSON_V22 if v22 else FIRST_PERSON).search(query))
     persona_ent = r.entity("character", "{{user}}")
     persona_id = str(persona_ent["id"]) if persona_ent else None
     pinned_ids = {str(p["key"]) for p in g.pins}

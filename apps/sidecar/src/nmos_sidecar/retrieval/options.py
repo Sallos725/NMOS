@@ -8,7 +8,7 @@ import dataclasses
 import math
 import re
 
-from ..facts import HISTORY_CUE, lexically_related
+from ..facts import HISTORY_CUE, HISTORY_CUE_V22, WHY_V22, lexically_related
 from ..llm import Embedder
 from ..packet import (
     Compiled,
@@ -32,6 +32,27 @@ CANDIDATE_LIMIT = 50
 STATE_CHANGE_CUE = re.compile(HISTORY_CUE.pattern + r"|언제|얼마나|부터|동안|바뀌|바꼈|변화|변했|올랐|올라갔|늘었|늘어났|줄었"
                               r"|줄어들|떨어졌|\bwhen\b|\bsince\b|how much|how many|\bchanged?\b|went (?:up|down)"
                               r"|\brose\b|\bdropped\b|\bgained\b|\blost\b", re.IGNORECASE)
+# packet-v22 (PHASE-76): relational/standing intent cue for dynamic section budget allocation.
+RELATIONAL_INTENT_CUE = re.compile(
+    r"사이|관계|호칭|뭐라고\s?불|어떻게\s?생각|감정|좋아해|싫어해|정체|누구|어떤\s?사람|"
+    r"\brelationship\b|\bfeel(?:s|ing)? about\b|\bwho is\b|\bcalls?\b",
+    re.IGNORECASE,
+)
+
+
+def classify_intent(query: str, *, forensic: bool = False, state_asked: bool = False,
+                    history_cue: bool = False, why_cue: bool = False) -> str:
+    """packet-v22 (PHASE-76): deterministic query intent classifier selecting fixed monotonic budget shares in
+    `packet.INTENT_SHARES`: `forensic`, `state`, `history`, `relational`, or `default`."""
+    if forensic:
+        return "forensic"
+    if state_asked:
+        return "state"
+    if history_cue or bool(HISTORY_CUE_V22.search(query)):
+        return "history"
+    if why_cue or bool(WHY_V22.search(query)) or bool(RELATIONAL_INTENT_CUE.search(query)):
+        return "relational"
+    return "default"
 
 
 def _turn_of(entry: dict[str, Any], by_turn: bool) -> int | None:
@@ -259,6 +280,10 @@ class Gathered:
     excerpts_fenced: int = 0
     excerpts_withheld: int = 0
     state_withheld: int = 0
+    # packet-v22 (PHASE-76): dynamic intent classification, recorded cross-type rerank item scores, and 2-hop count
+    intent: str = "default"
+    rerank_items: dict[str, float] = field(default_factory=dict)
+    two_hop_added: int = 0
 
 
 @dataclass(frozen=True)
@@ -274,7 +299,7 @@ def compile_gathered(g: Gathered, budget: int, policy: str) -> Compiled:
     compiled = compile_lines(g.ranked, budget, state=g.state, threads=g.threads, facts=g.facts, policy=policy, lead=g.lead,
                              note=g.note, story=g.story, cast=g.cast_lines, named=frozenset(g.named),
                              risky=frozenset(g.risky), gone=g.gone, cast_marks=g.cast_marks, settled=g.settled,
-                             regression=g.regression, regression_names=g.regression_names)
+                             regression=g.regression, regression_names=g.regression_names, intent=g.intent)
     compiled = source_time.supplement(compiled, g.ranked, g.source_clocks, budget, policy)
     if policy in LABEL_POLICIES:
         # Diagnostics never take part in selection, token fitting or the rest/echo calculation.

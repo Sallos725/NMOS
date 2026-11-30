@@ -29,6 +29,7 @@ from ..packet import (
     SLOT_BUNDLE,
     StateItem,
     V21_POLICIES,
+    _similar_fact_content,
     hidden_entry,
     secret_line,
     secret_text,
@@ -446,3 +447,131 @@ def _rested(rows: list[Any], kind: str, rest: frozenset[tuple[str, str]], g: Gat
     awake = [r for r in rows if not tired(r)]
     g.rested += len(rows) - len(awake)
     return awake
+
+
+def _row_dedup_key(f: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Entity-ID-aware semantic grouping key for packet-v22 pre-cap fact deduplication."""
+    sid = (f.get("subject_entity") or {}).get("id") or norm(f.get("subject") or "")
+    oid = (f.get("object_entity") or {}).get("id") or norm(f.get("object") or "")
+    tg = f.get("toward_guise")
+    guise_id = str(tg.get("disguise")) if isinstance(tg, Mapping) and tg.get("disguise") else None
+    return (
+        sid,
+        f.get("predicate"),
+        oid,
+        f.get("polarity") or "positive",
+        condition_slot(f),
+        guise_id,
+        f.get("knowledge"),
+        tuple(sorted(f.get("known_by") or ())),
+        tuple(sorted(f.get("hidden_from") or ())),
+        f.get("knowledge_scope"),
+        bool(f.get("gone")),
+        bool(f.get("disputed_by")),
+        f.get("when_happened") or "",
+        f.get("timeline"),
+    )
+
+
+def _row_priority(f: Mapping[str, Any]) -> int:
+    """Preference among near-duplicate facts: locked > story > carried > canon."""
+    if f.get("locked"):
+        return 3
+    if not f.get("canon") and not f.get("carried"):
+        return 2
+    if f.get("carried"):
+        return 1
+    return 0
+
+
+def dedup_facts_v22(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """packet-v22 (PHASE-76): entity-ID-aware pre-cap deduplication so paraphrased or canon/story duplicate facts do
+    not consume `facts_limit` / `events_limit` slots. Strictly respects polarity, condition slot, guise, knowledge
+    boundaries, and event turn distance (`|Δturn| > 1` events are never merged)."""
+    if len(rows) < 2:
+        return rows
+    kept: list[dict[str, Any]] = []
+    by_key: dict[tuple[Any, ...], list[int]] = {}
+    for row in rows:
+        k = _row_dedup_key(row)
+        val = str(row.get("value") or "")
+        dup_idx: int | None = None
+        for idx in by_key.get(k, ()):
+            prev = kept[idx]
+            if row.get("predicate") == "event":
+                t1, t2 = prev.get("turn"), row.get("turn")
+                if t1 is not None and t2 is not None and abs(int(t1) - int(t2)) > 1:
+                    continue
+            pval = str(prev.get("value") or "")
+            if (not val and not pval) or _similar_fact_content(pval, val):
+                dup_idx = idx
+                break
+        if dup_idx is None:
+            by_key.setdefault(k, []).append(len(kept))
+            kept.append(row)
+        elif _row_priority(row) > _row_priority(kept[dup_idx]):
+            kept[dup_idx] = row
+    return kept
+
+
+def soft_order_threads_v22(
+    picked: list[dict[str, Any]],
+    streaks: Mapping[tuple[str, str], int],
+    rest_after: int,
+    g: Gathered,
+    *,
+    settled: bool = False,
+) -> list[dict[str, Any]]:
+    """packet-v22 (K45): soft-decay ordering for supportive threads. Fresh threads keep priority; streaks in
+    `[rest_after, rest_after + HARD_FATIGUE_EXTRA)` are demoted behind fresher threads rather than hard-banned;
+    only streaks `>= rest_after + HARD_FATIGUE_EXTRA` take a 1-turn cool-down."""
+    if not streaks:
+        return picked
+    cap = rest_after + overuse.HARD_FATIGUE_EXTRA
+    fresh: list[dict[str, Any]] = []
+    decayed: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, t in enumerate(picked):
+        tid = str(t["id"])
+        exempt = (
+            bool(t.get("hidden_from") or t.get("known_by"))
+            or overuse.exempt_from_rest("thread", t.get("predicate"), settled)
+            or tid in g.named
+        )
+        streak = 0 if exempt else streaks.get(("thread", tid), 0)
+        if streak >= cap:
+            g.rested += 1
+            continue
+        if streak >= rest_after:
+            decayed.append((streak, idx, t))
+        else:
+            fresh.append(t)
+    decayed.sort(key=lambda x: (x[0], x[1]))
+    return fresh + [t for _, _, t in decayed]
+
+
+def soft_order_story_v22(
+    story_lines: list[Line],
+    streaks: Mapping[tuple[str, str], int],
+    rest_after: int,
+    g: Gathered,
+) -> list[Line]:
+    """packet-v22 (K45): soft-decay ordering for `<Story>` scene summaries (story-so-far never decays or rests)."""
+    if not streaks or not story_lines:
+        return story_lines
+    cap = rest_after + overuse.HARD_FATIGUE_EXTRA
+    fresh: list[Line] = []
+    decayed: list[tuple[int, int, Line]] = []
+    for idx, line in enumerate(story_lines):
+        if '<Summary kind="story"' in line.xml:
+            fresh.append(line)
+            continue
+        streak = streaks.get(overuse.key(line.kind, line.ref), 0)
+        if streak >= cap:
+            g.rested += 1
+            continue
+        if streak >= rest_after:
+            decayed.append((streak, idx, line))
+        else:
+            fresh.append(line)
+    decayed.sort(key=lambda x: (x[0], x[1]))
+    return fresh + [line for _, _, line in decayed]

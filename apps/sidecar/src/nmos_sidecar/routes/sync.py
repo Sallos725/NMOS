@@ -37,7 +37,7 @@ from ..models import (
 from ..packet import SEM_QUERY_POLICIES
 from ..parsers import needs_card
 from ..reconcile import plan, plan_append
-from ..retrieval import RecallOptions, SEM_QUERY_MAX_CHARS, prefetched, sem_query
+from ..retrieval import RecallOptions, needs_sem_query, prefetched, sem_query_for
 from ..state import card_before_sync, write_state
 from .. import branch, canon, canonfacts, extraction, ledger, normtext, summaries
 
@@ -375,10 +375,10 @@ def router(ctx: AppContext) -> APIRouter:
         if not text.strip():
             return
         embed_text = text
-        if recall.policy in SEM_QUERY_POLICIES and len(text.strip()) < SEM_QUERY_MAX_CHARS:
+        if needs_sem_query(text, recall.policy):
             try:
-                sem = sem_query(text, _prefetch_previous_reply(conn, host, chat_id, messages, bodies,
-                                                               before_pos=before_pos))
+                sem = sem_query_for(text, _prefetch_previous_reply(conn, host, chat_id, messages, bodies,
+                                                                   before_pos=before_pos), recall.policy)
                 if sem is not None:
                     embed_text = sem
             except Exception:  # noqa: BLE001 — fail open to today's text; a mismatch costs only the bounded wait

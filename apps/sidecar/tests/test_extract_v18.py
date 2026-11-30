@@ -112,10 +112,10 @@ def test_v16_stores_none_from_the_same_answer(migrated):
 
 
 def test_the_packet_is_the_same_with_or_without_the_detail(migrated):
-    """PHASE-58 S5 and acceptance 3: the detail never reaches the packet."""
+    """PHASE-58 S5 and acceptance 3: under pre-v21 policies the detail never reaches the packet."""
     chat = chat_of(WARM)
     filler(chat, 8)  # the feeling's turn leaves the prompt's window, so the packet carries it
-    with make_client(migrated, **LLM, extract_compiler="extract-v18") as c:
+    with make_client(migrated, **LLM, extract_compiler="extract-v18", packet_policy="packet-v19") as c:
         sync(c, chat)
         drain(migrated, complete)
         assert feelings_of(migrated, c, chat)[0]["feeling"]

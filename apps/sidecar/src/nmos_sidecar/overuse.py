@@ -22,6 +22,8 @@ from . import normtext, spans
 from .reconcile import apply_ops
 
 REST_AFTER = 2  # the default: placed in this many requests in a row, echoed by none of their replies (owner, 2026-10-07)
+SOFT_HISTORY_WINDOW = 6  # packet-v22 (K45): recent requests read for soft-decay overuse streaks
+HARD_FATIGUE_EXTRA = 2  # packet-v22 (K45): extra un-echoed turns past rest_after before hard cool-down
 
 
 @dataclass(frozen=True)
@@ -187,6 +189,41 @@ def tired(history: list[Recent], rest_after: int = REST_AFTER) -> frozenset[tupl
         return now
     resting_still = frozenset(k for k in run(1) if k not in history[0].placed)  # left out once: still resting
     return now | resting_still
+
+
+def streaks(history: list[Recent]) -> dict[tuple[str, str], int]:
+    """packet-v22 (K45): consecutive recent requests (newest first) in which each currently-active key was placed
+    without being echoed by the reply that followed. An echo or a turn where the line was absent resets its streak
+    to 0."""
+    if not history:
+        return {}
+    out: dict[tuple[str, str], int] = {}
+    for k in history[0].placed:
+        n = 0
+        for r in history:
+            if k in r.placed and k not in r.echoed:
+                n += 1
+            else:
+                break
+        if n > 0:
+            out[k] = n
+    return out
+
+
+def decay_factor(streak: int, rest_after: int = REST_AFTER) -> float:
+    """packet-v22 (K45): smooth exponential score multiplier for an un-echoed supportive line.
+    Fresh lines (`streak < rest_after`) keep 1.0; stale lines decay by 0.5 per extra turn so fresher supportive lines
+    naturally outrank them without hard cliff-drop blackouts when nothing fresher competes."""
+    if streak < rest_after:
+        return 1.0
+    return 0.5 ** (streak - rest_after + 1)
+
+
+def hard_tired_v22(history: list[Recent], rest_after: int = REST_AFTER) -> frozenset[tuple[str, str]]:
+    """packet-v22 (K45): keys that stayed un-echoed for `rest_after + HARD_FATIGUE_EXTRA` consecutive turns (default 4)
+    take a single-turn cool-down so permanently ignored supportive lines cannot loop forever in idle chats."""
+    cap = rest_after + HARD_FATIGUE_EXTRA
+    return frozenset(k for k, n in streaks(history).items() if n >= cap)
 
 
 def placement(ledgers: list[list[dict[str, Any]]]) -> dict[str, Any]:

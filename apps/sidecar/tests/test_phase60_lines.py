@@ -44,7 +44,7 @@ def event(pos: int, who: str, value: str, **kw) -> dict:
 
 
 def test_the_policy_sets_hold_packet_v20_only():
-    assert HAPPENED_POLICIES == TOLD_POLICIES == frozenset({"packet-v20", "packet-v21"})
+    assert HAPPENED_POLICIES == TOLD_POLICIES == frozenset({"packet-v20", "packet-v21", "packet-v22"})
     assert HAPPENED_MARK not in HAPPENED_NOTE  # the Note's sentence never counts as a marked line
     assert TOLD_MARK not in TOLD_NOTE and TOLD_MAX == 2
 
@@ -361,7 +361,7 @@ def test_v20_shows_when_it_happened_beside_when_it_was_told(migrated):
 
 
 def test_v19_is_byte_identical_with_or_without_when_happened(migrated):
-    with extracted(migrated) as (client, chat):
+    with extracted(migrated, packet_policy="packet-v19") as (client, chat):
         out = retrieve(client, chat, QUESTION)
         forget_when(migrated)
         plain = retrieve(client, chat, QUESTION)
@@ -385,7 +385,7 @@ def test_v20_offers_the_told_line_when_the_message_names_the_teller_and_none_oth
 
 
 def test_a_told_row_stored_by_extract_v19_is_in_no_v19_packet(migrated):
-    with extracted(migrated) as (client, chat):
+    with extracted(migrated, packet_policy="packet-v19") as (client, chat):
         assert [a for a in served(migrated, client, chat) if a["predicate"] == "told"]
         out = retrieve(client, chat, QUESTION)
     assert out["policy"] == "packet-v19"
@@ -442,7 +442,7 @@ def test_v20_shows_when_a_promise_is_for_on_its_thread(migrated):
 
 
 def test_v19_threads_are_byte_identical_with_or_without_when_happened(migrated):
-    with extracted(migrated, PROMISE_SCENE, promise_stub) as (client, chat):
+    with extracted(migrated, PROMISE_SCENE, promise_stub, packet_policy="packet-v19") as (client, chat):
         out = retrieve(client, chat, WHEN_QUESTION)
         forget_when(migrated)
         plain = retrieve(client, chat, WHEN_QUESTION)

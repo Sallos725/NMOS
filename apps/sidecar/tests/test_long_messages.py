@@ -7,14 +7,14 @@ import pytest
 from conftest import make_client
 from nmos_sidecar.extraction import TARGET_CHARS
 from nmos_sidecar.normtext import NORMALIZER_VERSION
-from nmos_sidecar.vectors import CHUNK_CHARS, CHUNKER_VERSION, DOCUMENT_PROFILE, MAX_CHUNKS
+from nmos_sidecar.vectors import CHUNK_CHARS, CHUNK_OVERLAP, CHUNKER_OVERLAP_VERSION, CHUNKER_VERSION, DOCUMENT_PROFILE, MAX_CHUNKS
 from simchat import SimChat
 from test_extraction import drain, filler
 from test_generations import EMB, LLM, conv_id
 from test_sidecar_integration import sync
 from test_vectors import FakeEmbedder, drain_embeddings
 
-SIZES = [5_000, 6_000, 10_000, 20_000]
+SIZES = [4_500, 6_000, 10_000, 20_000]
 
 
 def story(chars: int) -> str:
@@ -53,7 +53,7 @@ def test_embedding_reports_partial_coverage_for_long_message(client_all, migrate
     covered = {r["clean_chars"]: r["covered"] for r in db.execute(
         "SELECT rt.clean_chars, max(re.text_end) AS covered FROM revision_embedding re"
         " JOIN revision_text rt ON rt.source_revision_id = re.source_revision_id GROUP BY rt.clean_chars").fetchall()}
-    assert covered[5_000] == 5_000  # fits
+    assert covered[4_500] == 4_500  # fits within 8 overlapped chunks (4,900 chars)
     assert all(covered[n] < n and covered[n] <= limit == 5_600 for n in (6_000, 10_000, 20_000))  # partial (K13)
     cov = client_all.get(f"/v1/conversations/{conv_id(client_all, chat)}/coverage").json()["embeddings"]
     assert cov["partial"] == 3 and cov["complete"] is False
@@ -70,7 +70,7 @@ def test_extraction_reports_target_truncation(client_all, migrated, db):
     seen = {r["target_chars"] - ok: r["target_used"] - ok for r in db.execute(
         "SELECT (coverage->>'target_chars')::int AS target_chars, (coverage->>'target_used')::int AS target_used"
         " FROM extraction").fetchall()}
-    assert seen[5_000] == 5_000 and seen[6_000] == 6_000  # boundary: exactly TARGET_CHARS is complete
+    assert seen[4_500] == 4_500 and seen[6_000] == 6_000  # boundary: exactly TARGET_CHARS is complete
     assert seen[10_000] == seen[20_000] == TARGET_CHARS
     truncated_context = db.execute("SELECT max((coverage->>'context_truncated')::int) AS n FROM extraction"
                                    ).fetchone()["n"]
@@ -105,10 +105,10 @@ def test_a_projection_embeds_by_the_cap_its_own_key_records(client_all, migrated
     active = db.execute("SELECT projection, count(*) AS n, max(text_end) AS covered FROM revision_embedding"
                         " WHERE source_revision_id = %s GROUP BY projection", (rid,)).fetchall()
     assert len(active) == 1 and active[0]["n"] == MAX_CHUNKS == 8 and active[0]["covered"] <= 5_600
-    before_the_setting = generations.make("embed", EMB["embed_url"], EMB["embed_model"], normalizer=NORMALIZER_VERSION,
-                                          chunker=CHUNKER_VERSION, chunk_chars=CHUNK_CHARS, max_chunks=8,
-                                          document_profile=DOCUMENT_PROFILE)
-    assert active[0]["projection"] == before_the_setting.key  # the constant's key, as the release before made it
+    expected_active = generations.make("embed", EMB["embed_url"], EMB["embed_model"], normalizer=NORMALIZER_VERSION,
+                                       chunker=CHUNKER_OVERLAP_VERSION, chunk_chars=CHUNK_CHARS,
+                                       chunk_overlap=CHUNK_OVERLAP, max_chunks=8, document_profile=DOCUMENT_PROFILE)
+    assert active[0]["projection"] == expected_active.key  # clean-v4 default uses chunk-v2 + 100-char overlap
     wide = generations.make("embed", EMB["embed_url"], EMB["embed_model"], normalizer="clean-vtest",
                             chunker="chunk-v1", chunk_chars=CHUNK_CHARS, max_chunks=24, document_profile="plain")
     legacy = Generation(kind="embed", model=EMB["embed_model"], endpoint=wide.endpoint, key="embed-before-the-cap",
