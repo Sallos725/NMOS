@@ -912,3 +912,38 @@ def test_memory_rev_endpoint_and_k59_invalidation_sources(migrated):
         assert put_cfg.status_code == 200, put_cfg.text
         rev6 = client.get(f"/v1/conversations/{conv_id}/memory-rev").json()["memory_rev"]
         assert rev6 != rev5
+
+
+def test_vector_candidates_tied_sim_order_is_deterministic(migrated):
+    """2-stage vector late join breaks equal-similarity ties deterministically by `id` regardless of PG join plan."""
+    from test_generations import EMB
+    from test_vectors import FakeEmbedder, drain_embeddings
+
+    chat = SimChat()
+    for i in range(16):
+        chat.user(f"Neutral turn {i}.")
+        chat.reply(f"Neutral reply {i}.")
+    chat.user("Final prompt.")
+
+    emb = FakeEmbedder()
+    with make_client(migrated, embedder=emb, **EMB) as client:
+        sync(client, chat)
+        drain_embeddings(migrated)
+        with psycopg.connect(migrated, row_factory=dict_row, autocommit=True) as conn:
+            head = conn.execute("SELECT head_commit_id FROM conversation").fetchone()["head_commit_id"]
+            proj = conn.execute("SELECT key FROM projection_generation WHERE kind = 'embed'").fetchone()["key"]
+            qvec = emb.embed(["garden"], 1)[0]
+            rows_default = vectors.vector_candidates(conn, head, qvec, proj, -1, limit=20)
+            assert len(rows_default) == 20
+            # Verify tied-sim rows are strictly ordered by `id` ascending
+            tied = [r for r in rows_default if r["sim"] == rows_default[0]["sim"]]
+            assert len(tied) >= 10
+            assert [r["id"] for r in tied] == sorted(r["id"] for r in tied)
+            # Force alternate join plan (disable hashjoin) and verify bit-identical ordering
+            conn.execute("SET enable_hashjoin = off")
+            try:
+                rows_alt = vectors.vector_candidates(conn, head, qvec, proj, -1, limit=20)
+            finally:
+                conn.execute("SET enable_hashjoin = on")
+            assert [r["id"] for r in rows_alt] == [r["id"] for r in rows_default]
+

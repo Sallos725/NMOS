@@ -178,7 +178,7 @@ def vector_candidates(conn: psycopg.Connection, head: UUID, query_vec: list[floa
         top AS MATERIALIZED (
             SELECT id, position, turn, sim, text_start, text_end
             FROM best
-            ORDER BY sim DESC
+            ORDER BY sim DESC, id
             LIMIT %(limit)s
         )
         SELECT top.id, top.position, top.turn, so.host_logical_id, rt.clean_content AS clean,
@@ -188,7 +188,7 @@ def vector_candidates(conn: psycopg.Connection, head: UUID, query_vec: list[floa
         JOIN source_revision sr ON sr.id = top.id
         JOIN source_object so ON so.id = sr.source_object_id
         JOIN revision_text rt ON rt.source_revision_id = top.id AND rt.normalizer = %(norm)s
-        ORDER BY top.sim DESC
+        ORDER BY top.sim DESC, top.id
         """,
         {"q": vector_literal(query_vec), "projection": projection_key, "dim": len(query_vec), "head": head, "cut": cut,
          "limit": limit, "norm": normtext.active(), "upto": 2**31 - 1 if upto is None else upto,
