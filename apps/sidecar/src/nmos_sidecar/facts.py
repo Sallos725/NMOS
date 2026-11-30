@@ -1792,6 +1792,14 @@ SITUATIONAL_ADDRESS_MAX = 3  # max situational `addresses` lines per direction i
 
 
 FIRST_PERSON = re.compile(r"(^|\s)(내|나는|나를|나한테|나에게|나의|저는|제가|저를|제|i|my|me|mine)(\s|$|[?,.!])", re.IGNORECASE)
+# packet-v22 (PHASE-76): colloquial Korean, English contractions, and Japanese first-person pronouns.
+FIRST_PERSON_V22 = re.compile(
+    r"(^|\s)(내|내가|나는|난|나를|날|나한테|나한테도|나에게|내게|나의|나도|나만|나랑|내꺼|내거|"
+    r"저는|전|제가|저를|절|저한테|저한테도|저에게|제게|저도|저만|저랑|제|제꺼|제거|"
+    r"i|i['’]m|i['’]ve|i['’]d|i['’]ll|my|me|mine|myself)(\s|$|[?,.!…])"
+    r"|(?<![A-Za-z0-9가-힣])(?:私|俺|僕|あたし)",
+    re.IGNORECASE,
+)
 LEXICAL_BAR = 0.35  # trigram overlap with the query that makes an unmentioned fact relevant
 # How two characters stand with each other (ADR 0026): one current value per pair, so a scene's cast has
 # few of them, and the reply goes wrong without them (a speech level or a form of address forgotten, ADR
@@ -1840,11 +1848,11 @@ def asked_nouns(query: str) -> tuple[str, ...]:
                                if len(w) == 1 and w not in FUNCTION_SYLLABLES))
 
 
-def asked_predicates(query: str, ontology: bool = False) -> frozenset[str]:
+def asked_predicates(query: str, ontology: bool = False, *, v22: bool = False) -> frozenset[str]:
     """The predicates the question's own words ask for (ASKS); with `ontology` (packet-v21 over extract-v21's rows,
-    PHASE-66) ASKS_V21 too."""
-    return frozenset(p for pattern, preds in (ASKS + ASKS_V21 if ontology else ASKS) if pattern.search(query)
-                     for p in preds)
+    PHASE-66) ASKS_V21 too; with `v22` (PHASE-76) colloquial/multilingual ASKS_V22 too."""
+    table = ASKS + ASKS_V21 + ASKS_V22 if v22 else (ASKS + ASKS_V21 if ontology else ASKS)
+    return frozenset(p for pattern, preds in table if pattern.search(query) for p in preds)
 
 
 # PHASE-66 (`relevant_facts(ontology=True)`, packet-v21 only): extract-v21's own predicates. How a character stands now
@@ -1856,6 +1864,17 @@ ASKS_V21: tuple[tuple[re.Pattern[str], frozenset[str]], ...] = (
     (re.compile(r"직위|계급|직책|지위|\brank\b|\btitle\b", re.IGNORECASE), frozenset({"holds_rank"})),
     (re.compile(r"정체|위장|신분|\bcover\b|\bwho is\b", re.IGNORECASE), frozenset({"cover_identity"})),
     (re.compile(r"안에|어디에\s?(넣|두)|\binside\b|\bin which\b", re.IGNORECASE), frozenset({"contained_in"})),
+)
+# PHASE-76 (packet-v22): colloquial Korean, English, and Japanese predicate asks.
+ASKS_V22: tuple[tuple[re.Pattern[str], frozenset[str]], ...] = (
+    (re.compile(r"누구더라|뭐하는\s?애|정체가|何者|\bwho'?s\b", re.IGNORECASE), frozenset({"identity", "role_toward", "holds_rank"})),
+    (re.compile(r"어디\s?갔|어디\s?있|어디야|どこ|\bwhere(?:'s| is| did)\b", re.IGNORECASE), frozenset({"located_in"})),
+    (re.compile(r"뭘\s?갖고|뭐\s?들|가지고\s?있|갖고\s?있|소지|持っている|\bholding\b|\bcarrying\b", re.IGNORECASE),
+     frozenset({"possesses"})),
+    (re.compile(r"어떻게\s?생각|좋아해|싫어해|감정|どう思|\bfeel(?:s|ing)? about\b", re.IGNORECASE),
+     frozenset({"feels_toward", "relationship"})),
+    (re.compile(r"호칭|뭐라고\s?불|어떻게\s?불|呼び方", re.IGNORECASE), frozenset({"addresses"})),
+    (re.compile(r"어떻게\s?됐|何があった", re.IGNORECASE), frozenset({"event"})),
 )
 # Added to the score of a mentioned fact (ADR 0026). Below the gap between a mention in the user's message
 # and one in the previous reply (1.0), so they order facts of equal mention only.
@@ -1875,6 +1894,8 @@ def prior(f: dict[str, Any]) -> float:
 
 
 WHY = re.compile(r"(왜|어째서|무슨 이유|이유가|이유는|\bwhy\b|how come)", re.IGNORECASE)
+WHY_V22 = re.compile(WHY.pattern + r"|어쩌다|무슨\s?사연|까닭|뭐\s?때문에|なんで|どうして|なぜ|\bwhat made\b|\breason for\b",
+                     re.IGNORECASE)
 PRIOR_CAUSE = 1.0  # packet-v6: a fact with a stated cause, when the message asks why (ADR 0040)
 # The message asks how it started (ADR 0056): 처음 (맨 처음), 최초, 예전, 옛날, 원래, 초반, and 첫 before a space, 번 or 째
 # (첫 만남, 첫번째, 첫째; not 첫눈). From the message only, like WHY.
@@ -1884,6 +1905,11 @@ FIRST_CUE = re.compile(r"(처음|최초|예전|옛날|원래|초반|첫(\s|번|�
 # 2026-10-05 on the replay), before, used to, previously. Under packet-v12
 # it keeps the excerpts that state a replaced value and prints ended roles; from the message only, like FIRST_CUE.
 HISTORY_CUE = re.compile(FIRST_CUE.pattern + r"|전에|이전|첫\s?날|\bbefore\b|\bused to\b|\bpreviously\b", re.IGNORECASE)
+HISTORY_CUE_V22 = re.compile(
+    HISTORY_CUE.pattern + r"|어땠더라|했었더라|였었지|그랬었지|그\s?당시|당시에|초기에|昔|前に|あの頃"
+    r"|\bremember when\b|\bback when\b",
+    re.IGNORECASE,
+)
 
 
 # PHASE-40: a question must identify its subject, not merely mention the persona somewhere.
@@ -1953,7 +1979,8 @@ def relevant_facts(facts: list[dict[str, Any]], query: str, previous_ai: str, in
                    persona_query_names: frozenset[str] | None = None,
                    persona_added: set[str] | None = None,
                    pinned: frozenset[str] = frozenset(), pin_named: set[str] | None = None,
-                   _question_facts: frozenset[str] = frozenset(), ontology: bool = False) -> list[dict[str, Any]]:
+                   _question_facts: frozenset[str] = frozenset(), ontology: bool = False,
+                   v22: bool = False, decay: Mapping[str, float] | None = None) -> list[dict[str, Any]]:
     """Facts about entities mentioned now, then lexically related ones; never from in-context sources.
 
     A fact hidden from a character who is being addressed counts as a strong mention: it is the one the
@@ -2008,11 +2035,11 @@ def relevant_facts(facts: list[dict[str, Any]], query: str, previous_ai: str, in
     q = _norm(query)
     ai = _norm(previous_ai)
     q_grams = _grams(query)
-    first_person = bool(FIRST_PERSON.search(query))
-    why = causes and bool(WHY.search(query))
+    first_person = bool((FIRST_PERSON_V22 if v22 else FIRST_PERSON).search(query))
+    why = causes and bool((WHY_V22 if v22 else WHY).search(query))
     oldest = first_cue and bool(FIRST_CUE.search(query))
-    asked = asked_predicates(query, ontology) if named_by_words else frozenset()
-    now = NOW | NOW_V21 if ontology else NOW  # PHASE-66: off, every other policy and chat reads as before
+    asked = asked_predicates(query, ontology, v22=v22) if named_by_words else frozenset()
+    now = NOW | NOW_V21 if (ontology or v22) else NOW  # PHASE-66: off, every other policy and chat reads as before
     nouns = asked_nouns(query) if named_by_words else ()
     user = USER_NAMES | persona
     matches: list[dict[str, Any]] = []
@@ -2040,7 +2067,8 @@ def relevant_facts(facts: list[dict[str, Any]], query: str, previous_ai: str, in
                                      events_limit, persona=persona, present=present, causes=causes,
                                      first_cue=first_cue, window_start=window_start, marks=marks, aliases=aliases,
                                      named=named, named_by_words=named_by_words, risky=risky, keep=keep,
-                                     _question_facts=frozenset(str(f["id"]) for f in matches), ontology=ontology)
+                                     _question_facts=frozenset(str(f["id"]) for f in matches), ontology=ontology,
+                                     v22=v22, decay=decay)
             _question_facts = frozenset(str(f["id"]) for f in targets)
     scored = []
     for f in facts:
@@ -2074,11 +2102,18 @@ def relevant_facts(facts: list[dict[str, Any]], query: str, previous_ai: str, in
         if first_person and (_norm(f["subject"]) in user or _norm(f.get("value")).startswith(tuple(user))):
             mention += 1.0
         score = mention + lexical + (prior(f) if mention else 0.0) + (PRIOR_CAUSE if why and f.get("because") else 0.0)
+        decayed = False
+        if decay and str(f["id"]) not in (named or set()) and not (f.get("hidden_from") or f.get("known_by")) \
+                and f["predicate"] not in STANDING:
+            factor = decay.get(str(f["id"]), 1.0)
+            if factor < 1.0:
+                score *= factor
+                decayed = True
         if not oldest and f["predicate"] == "event" and f.get("salience") == "minor" and (
                 len(_grams(f.get("value") or "") & q_grams) / max(1, len(q_grams)) < LEXICAL_BAR):
             continue  # the query must be about the event itself, not just name its subject
         if mention or lexical >= LEXICAL_BAR:
-            scored.append((score, f["position"], f, mention))
+            scored.append((score, f["position"], f, mention, decayed))
     age = (lambda x: -x[1]) if oldest else (lambda x: x[1])  # equal scores: the newer, or the older with the cue
 
     def plain(f: dict[str, Any]) -> bool:  # not risky (PHASE-34 Q1): a disputed or contradicted line comes after the
@@ -2086,22 +2121,23 @@ def relevant_facts(facts: list[dict[str, Any]], query: str, previous_ai: str, in
         # keep their place
         return risky is None or not (f.get("disputed_by") or str(f["id"]) in risky) \
             or str(f["id"]) in (named or set()) or bool(f.get("hidden_from") or f.get("known_by"))
-    scored.sort(key=lambda x: (plain(x[2]), x[0], age(x)), reverse=True)
+    scored.sort(key=lambda x: (plain(x[2]), not x[4], x[0], age(x)), reverse=True)
     # Rest is decided after `named` is complete, but before the event quota chooses its winners.
     # Preserve the event-specific ordering below (especially the history cue's oldest-first rule).
     if keep is not None:
         scored = [x for x in scored if keep(x[2])]
     if oldest:
         events = sorted((x for x in scored if x[2]["predicate"] == "event"),
-                        key=lambda x: (plain(x[2]), x[3] > 0, -x[1], x[2].get("salience") == "major", x[0]),
+                        key=lambda x: (plain(x[2]), not x[4], x[3] > 0, -x[1], x[2].get("salience") == "major", x[0]),
                         reverse=True)
     else:
         events = sorted((x for x in scored if x[2]["predicate"] == "event"),
-                        key=lambda x: (plain(x[2]), x[3], x[2].get("salience") == "major", x[0], x[1]), reverse=True)
+                        key=lambda x: (plain(x[2]), not x[4], x[3], x[2].get("salience") == "major", x[0], x[1]),
+                        reverse=True)
     kept_events = {id(x[2]) for x in events[:events_limit]} if events_limit is not None else None
     sit_seen: dict[tuple[str, str], int] = {}
     out: list[dict[str, Any]] = []
-    for _, _, f, _ in scored:
+    for _, _, f, _, _ in scored:
         if len(out) >= limit:
             break
         if f["predicate"] == "event" and kept_events is not None and id(f) not in kept_events:

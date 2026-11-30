@@ -11,11 +11,11 @@ from test_packet_fill import secrets_chat
 
 
 def test_v19_inherits_v18_and_is_the_owner_selected_default():
-    assert packet.DEFAULT_POLICY == "packet-v19" and "packet-v19" in packet.POLICIES  # the owner, 2026-10-13
+    assert packet.DEFAULT_POLICY == "packet-v22" and "packet-v19" in packet.POLICIES  # PHASE-76 builds on v19–v21
     for name, policies in vars(packet).items():
         if name.endswith("_POLICIES") and "packet-v18" in policies:
             assert "packet-v19" in policies, name
-    assert packet.RELATED_FILL_POLICIES == {"packet-v19", "packet-v20", "packet-v21"}
+    assert packet.RELATED_FILL_POLICIES == {"packet-v19", "packet-v20", "packet-v21", "packet-v22"}
     assert packet.NON_ASCII["packet-v19"] == packet.NON_ASCII["packet-v18"]
     assert packet.fill(8000, "packet-v19") == packet.fill(8000, "packet-v18")  # the budget still grows excerpts
 

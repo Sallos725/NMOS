@@ -51,6 +51,7 @@ from .policies import (
     TURN_POLICIES,
     UNEXTRACTED_POLICIES,
     V21_POLICIES,
+    V22_POLICIES,
     PolicySpec,
     _V8,
     policy_spec,
@@ -229,8 +230,8 @@ def clean_text(content: str) -> str:
     return _BLANK_LINES.sub("\n", text).strip()
 
 
-# clean-v4 (`clean_text_v4`, for the next normalizer generation; nothing calls it yet). clean_text above is clean-v3
-# and stays exactly as it is: a change to it would rewrite every stored projection (D20, D21).
+# clean-v4 (`clean_text_v4`, default normalizer since PHASE-76). clean_text above is clean-v3 (LEGACY_NORMALIZER)
+# and stays exactly as it is: a change to it would rewrite every stored projection (D20, D21, ADR 0027).
 # More reasoning and out-of-character blocks than clean-v3 drops.
 _DROP_NAMES_V4 = ("style", "script", "thoughts", "think", "thinking", "reasoning", "scratchpad", "cot", "ooc")
 _DROP_OPEN_V4 = re.compile(r"<(" + "|".join(_DROP_NAMES_V4) + r")\b", re.IGNORECASE)
@@ -322,6 +323,30 @@ def anchor_rank(content: str, nouns: tuple[str, ...], words: list[str]) -> tuple
     `words`, it holds (packet-v15: a vector chunk against its whole message, PHASE-35 Q3)."""
     return max(((sum(1 for w in nouns if w.casefold() in s), sum(1 for w in words if w.casefold() in s))
                 for s in (p.casefold() for p in (sentences(content) or [content.strip()]))), default=(0, 0))
+
+
+def best_anchor_span(content: str, query: str, words: list[str],
+                     tie_words: tuple[str, ...] = ()) -> tuple[int, int] | None:
+    """packet-v22 (PHASE-76): character span `(start, end)` of the sentence in `content` matching most of `words`,
+    `tie_words`, and `query` trigrams (earliest on a tie). Returns None when no sentence shares any signal."""
+    spans_found = [(m.start(), m.end(), m.group(0)) for m in _SENTENCE.finditer(content) if m.group(0).strip()]
+    if not spans_found:
+        return None
+    query_grams = _trigrams(query)
+    best_span: tuple[int, int] | None = None
+    best_key = (0, 0, 0, 1)
+    for idx, (s_start, s_end, text) in enumerate(spans_found):
+        low = text.casefold()
+        key = (
+            sum(1 for w in words if w.casefold() in low),
+            sum(1 for w in tie_words if w.casefold() in low),
+            len(_trigrams(text) & query_grams),
+            -idx,
+        )
+        if key[:3] > (0, 0, 0) and (best_span is None or key > best_key):
+            best_span = (s_start, s_end)
+            best_key = key
+    return best_span
 
 
 def grown_excerpt(content: str, query: str, words: list[str], max_chars: int = MAX_EXCERPT_CHARS,
@@ -441,6 +466,18 @@ CONTENTS = re.compile(r"내용|\bcontents\b|\bcontent of\b", re.IGNORECASE)  # t
 FILL_BASE, FILL_MAX, FILL_FACTS_MAX = 2000, 4.0, 2.0  # the budget recall is sized for, and the largest factors
 STORY_SHARE = 0.3  # packet-v8: <Story> may take at most this share of the budget inside the frame (PHASE-12 Q5)
 RESTATES = 0.6  # packet-v4: a claim this close to a fact of the same head says it again (ADR 0019's match)
+RESTATES_FACT = 0.72  # packet-v22 (PHASE-76): overlap floor for fact<->fact near-duplicate folding
+RESTATES_FACT_JACCARD = 0.50  # packet-v22: Jaccard guard preventing short-string false merges
+RESTATES_FACT_MIN_CHARS = 6  # packet-v22: shorter distinct values are never fuzzy-folded
+# packet-v22 (PHASE-76): fixed per-intent (excerpt_share, state_share, story_share) ratios.
+# Every tuple is constant for a given intent so `fits_at()` bisection stays strictly monotonic.
+INTENT_SHARES: dict[str, tuple[float, float, float]] = {
+    "default": (0.30, 0.40, 0.30),
+    "forensic": (0.45, 0.30, 0.18),
+    "state": (0.25, 0.50, 0.20),
+    "history": (0.36, 0.30, 0.36),
+    "relational": (0.24, 0.32, 0.22),
+}
 # What the memory budget is for, and how far a suggested budget may go (ADR 0036).
 MEMORY_KINDS = frozenset({"state", "state_history", "thread", "fact", "claim", "secret", "summary",
                           "belief", "forgot"})  # the last two: packet-v21 only
@@ -641,17 +678,65 @@ def _head(line: Line) -> str:
     return line.text.split(": ", 1)[0] if ": " in line.text else line.text
 
 
-def restated(lines: list[Line]) -> dict[int, Line]:
+def _similar_fact_content(a: str, b: str) -> bool:
+    """packet-v22 (PHASE-76): guarded near-duplicate check for two fact bodies of the same entity/predicate."""
+    na = " ".join((a or "").casefold().split())
+    nb = " ".join((b or "").casefold().split())
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    if min(len(na), len(nb)) < RESTATES_FACT_MIN_CHARS:
+        return False
+    if re.findall(r"\d+", na) != re.findall(r"\d+", nb):
+        return False
+    if similarity(na, nb) < RESTATES_FACT:
+        return False
+    ga, gb = _trigrams(na), _trigrams(nb)
+    return len(ga & gb) / max(1, len(ga | gb)) >= RESTATES_FACT_JACCARD
+
+
+def _fact_dedup_compatible(a: Line, b: Line) -> bool:
+    """packet-v22: two fact lines may fuzzy-fold only when polarity, slot, guise, privacy, knowledge, and event-turn
+    boundaries match; owner entity_notes are never folded against other lines."""
+    if a.kind != "fact" or b.kind != "fact":
+        return False
+    if 'kind="entity_note"' in a.xml or 'kind="entity_note"' in b.xml:
+        return False
+    if a.private != b.private:
+        return False
+    if a.marks.get(SLOT_BUNDLE) != b.marks.get(SLOT_BUNDLE) or bool(a.marks.get("gone")) != bool(b.marks.get("gone")):
+        return False
+    if ('negated="true"' in a.xml) != ('negated="true"' in b.xml):
+        return False
+    if (GUISE_MARK in a.xml) != (GUISE_MARK in b.xml):
+        return False
+    if (a.marks.get("known_by") != b.marks.get("known_by")
+            or a.marks.get("hidden_from") != b.marks.get("hidden_from")):
+        return False
+    if ('kind="event"' in a.xml or 'kind="event"' in b.xml) and a.turn is not None and b.turn is not None:
+        if abs(a.turn - b.turn) > 1:
+            return False
+    return True
+
+
+def restated(lines: list[Line], *, v22: bool = False) -> dict[int, Line]:
     """packet-v4 (ADR 0036): {index: the earlier line} for each line that says it again, in offer order: the
     same head and content (a fact extracted twice, a claim of the same words), or a claim whose head a fact
-    has with content this close (RESTATES); the narration's line stays (ADR 0013)."""
+    has with content this close (RESTATES); the narration's line stays (ADR 0013).
+    Under packet-v22 (`v22=True`), also folds near-duplicate fact lines with matching head and compatible boundaries,
+    while never folding an owner `entity_note` against extracted lines."""
     out: dict[int, Line] = {}
     kept: list[Line] = []
     for n, line in enumerate(lines):
+        if v22 and 'kind="entity_note"' in line.xml:
+            kept.append(line)
+            continue
         head = _head(line)
         same = next((k for k in kept if _head(k) == head and (
-            k.content == line.content
-            or (line.kind == "claim" and k.kind == "fact" and similarity(k.content, line.content) >= RESTATES))), None)
+            (k.content == line.content and not (v22 and 'kind="entity_note"' in k.xml))
+            or (line.kind == "claim" and k.kind == "fact" and similarity(k.content, line.content) >= RESTATES)
+            or (v22 and _fact_dedup_compatible(k, line) and _similar_fact_content(k.content, line.content)))), None)
         if same is None:
             kept.append(line)
         else:
@@ -829,7 +914,7 @@ def compile_lines(ranked: list[Excerpt], budget_tokens: int, state: list[StateIt
                   named: frozenset[str] = frozenset(), risky: frozenset[str] = frozenset(),
                   gone: list[Line] | None = None, cast_marks: dict[str, str] | None = None,
                   settled: list[Line] | None = None, regression: list[Line] | None = None,
-                  regression_names: tuple[str, ...] = ()) -> Compiled:
+                  regression_names: tuple[str, ...] = (), *, intent: str = "default") -> Compiled:
     """Fill the budget and record every offered line in a ledger (ADR 0027).
 
     Budget order is fixed: state, lead facts (how the cast stand with each other, ADR 0026), open threads
@@ -915,10 +1000,14 @@ def compile_lines(ranked: list[Excerpt], budget_tokens: int, state: list[StateIt
                   if n not in repeats and not ranked[n].resting and not ranked[n].below_floor),
                  next((n for n in range(len(ranked)) if n not in repeats), None))
     v21 = spec.v21
+    v22 = spec.v22
+    excerpt_share, state_share, story_share = (
+        INTENT_SHARES.get(intent, INTENT_SHARES["default"]) if v22 else (EXCERPT_SHARE, STATE_SHARE, STORY_SHARE)
+    )
     if v21 and first is not None and ranked[first].quote and used < budget_tokens:
         # packet-v21: a <Quote> is never cut, so one longer than the reserved share kept no room at all and the best
         # excerpt went with it. The reserved, required place then goes to the first excerpt that fits the share.
-        share = int((budget_tokens - used) * EXCERPT_SHARE)
+        share = int((budget_tokens - used) * excerpt_share)
         if _fit_excerpt(ranked[first], share, est) is None:
             first = next((n for n in range(len(ranked))
                           if n not in repeats and not ranked[n].quote and not ranked[n].resting
@@ -944,10 +1033,10 @@ def compile_lines(ranked: list[Excerpt], budget_tokens: int, state: list[StateIt
                 spent += cost
     reserved: tuple[str, str] | None = None
     if reserving and first is not None:
-        reserved = _fit_excerpt(ranked[first], int(inner * EXCERPT_SHARE), est)
+        reserved = _fit_excerpt(ranked[first], int(inner * excerpt_share), est)
     reserve = est(excerpt_line(ranked[first], reserved[1]) + "\n") if reserved else 0
     limit = budget_tokens - reserve  # what state, threads and facts may use
-    state_cap = used + int(inner * STATE_SHARE) if reserving else budget_tokens
+    state_cap = used + int(inner * state_share) if reserving else budget_tokens
 
     kept_state: list[StateItem] = []
     for n, item in enumerate(state):
@@ -968,13 +1057,13 @@ def compile_lines(ranked: list[Excerpt], budget_tokens: int, state: list[StateIt
         return [text for mark, text in notes if mark in xml and text not in extras]
 
     privacy = spec.private
-    folded = restated(gone + lead + threads + settled + facts) if spec.fold else {}
+    folded = restated(gone + lead + threads + settled + facts, v22=v22) if spec.fold else {}
     # packet-v21: a supportive summary (a scene's, an earlier chat's) yields to how the cast stand (lead) and to what
     # only some of the scene know (Private, a strict Secret line): their cost is held back from it, so <Story> never
     # starves them. The story so far keeps its place (required continuity). Placement and output order are unchanged.
     held_back = _priority_cost(lead, threads + settled + facts, len(gone), folded, privacy, est) if v21 else 0
     kept_story: list[str] = []
-    story_cap = used + int(inner * STORY_SHARE)
+    story_cap = used + int(inner * story_share)
     for line in story:
         entry = ledger[offset]
         offset += 1

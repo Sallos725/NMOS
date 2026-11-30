@@ -70,11 +70,13 @@ def test_closing_a_thread_takes_it_out_of_memory_and_undo_brings_it_back(migrate
         assert out["applied"] == str(t["id"]) and out["repair"]["value"] == {"outcome": "achieved", "turn": 3}
         closed = thread(c, cid)
         assert closed["status"] == "achieved" and closed["closed_by"]["owner"] == out["repair"]["id"]
-        assert GOAL not in memory(packet(c, chat, "Hana, did you find the keeper?"))
+        closed_mem = memory(packet(c, chat, "Hana, did you find the keeper?"))
+        assert '<Thread kind="goal"' not in closed_mem and 'status="achieved"' in closed_mem
         page = c.get(f"/inspector/c/{cid}", params={"lang": "en"}).text
         assert "closed by the owner" in page and "Repairs (what the owner fixed)" in page and ">applied<" in page
         assert c.post(f"/v1/conversations/{cid}/repairs/{out['repair']['id']}/remove").status_code == 200
-        assert thread(c, cid)["status"] == "open" and GOAL in memory(packet(c, chat, "Hana, did you find the keeper?"))
+        reopened_mem = memory(packet(c, chat, "Hana, did you find the keeper?"))
+        assert thread(c, cid)["status"] == "open" and '<Thread kind="goal"' in reopened_mem and GOAL in reopened_mem
         listed = c.get(f"/v1/conversations/{cid}/repairs").json()["repairs"]
         assert listed[0]["removed_at"] is not None and listed[0]["applied"] is None
         assert ">taken back<" in c.get(f"/inspector/c/{cid}", params={"lang": "en"}).text

@@ -1,6 +1,6 @@
 """Declarative packet policy capability registry (Phase 74 W2-5).
 
-Single source of truth for every packet policy (`packet-v0`..`packet-v21`). All legacy
+Single source of truth for every packet policy (`packet-v0`..`packet-v22`). All legacy
 `*_POLICIES` frozensets, `POLICIES`, `NON_ASCII`, and `_V8` are derived directly from
 `POLICY_SPECS` and re-exported by `nmos_sidecar.packet` with zero behavior change.
 
@@ -57,10 +57,11 @@ class PolicySpec:
     carry: bool = False
     entity_note: bool = False
     v21: bool = False
+    v22: bool = False
 
 
 def _build_specs() -> tuple[PolicySpec, ...]:
-    """Construct the monotonic policy chain from `packet-v0` through `packet-v21`."""
+    """Construct the monotonic policy chain from `packet-v0` through `packet-v22`."""
     deltas: tuple[tuple[int, dict[str, object]], ...] = (
         (0, {}),
         (1, {"reserving": True}),
@@ -88,6 +89,7 @@ def _build_specs() -> tuple[PolicySpec, ...]:
             "carry": True, "entity_note": True,
         }),
         (21, {"v21": True}),
+        (22, {"v22": True}),
     )
     out: list[PolicySpec] = []
     cur = PolicySpec(name="packet-v0", version=0)
@@ -112,7 +114,7 @@ def _with_flag(attr: str) -> frozenset[str]:
 
 
 POLICIES: tuple[str, ...] = tuple(s.name for s in _SPECS)
-DEFAULT_POLICY = "packet-v19"  # the owner, 2026-10-13; PHASE-46 (packet-v18 2026-10-09, PHASE-40/41)
+DEFAULT_POLICY = "packet-v22"  # PHASE-76 (2026-11-30, zero-call 3-round replay gate; previous: packet-v19)
 NON_ASCII: dict[str, float] = {s.name: s.non_ascii for s in _SPECS}  # estimated tokens per non-ASCII char
 _V8: tuple[str, ...] = tuple(s.name for s in _SPECS if s.version >= 8)  # packet-v8 and what builds on it
 
@@ -149,5 +151,6 @@ SEM_QUERY_POLICIES = _with_flag("sem_query")  # a short message embeds with the 
 HAPPENED_POLICIES = _with_flag("happened")  # when it happened, beside the turn that told it (PHASE-60 S7)
 TOLD_POLICIES = _with_flag("told")  # at most two lines of who told whom (PHASE-60 S8)
 CARRY_POLICIES = _with_flag("carry")  # a request reads the chat's carry link and records it (PHASE-60 S6)
-V21_POLICIES = _with_flag("v21")  # packet-v21 (PHASE-65): opt-in frontier policy
-ENTITY_NOTE_POLICIES = _with_flag("entity_note")  # PHASE-70 (ADR 0096): owner entity notes under packet-v20/v21
+V21_POLICIES = _with_flag("v21")  # packet-v21 (PHASE-65) and later
+V22_POLICIES = _with_flag("v22")  # packet-v22 (PHASE-76): W1-1 + W2-2 next-gen recall
+ENTITY_NOTE_POLICIES = _with_flag("entity_note")  # PHASE-70 (ADR 0096): owner entity notes under packet-v20+

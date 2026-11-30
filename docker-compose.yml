@@ -25,7 +25,7 @@ x-nmos-env: &nmos-env
   NMOS_EXTRACT_HINTS: ${NMOS_EXTRACT_HINTS:-40}
   NMOS_EXTRACT_BACKFILL: ${NMOS_EXTRACT_BACKFILL:-100}
   NMOS_EXTRACT_COMPILER: ${NMOS_EXTRACT_COMPILER:-}  # empty: extract-v16 (extract-v15/-v17/-v18/-v19/-v20/-v21 selectable; switching among v16/v18/v19/v20/v21 queues nothing)
-  NMOS_NORMALIZER: ${NMOS_NORMALIZER:-}  # empty: clean-v3 (clean-v4 selectable; startup only)
+  NMOS_NORMALIZER: ${NMOS_NORMALIZER:-}  # empty: clean-v4 (clean-v3 selectable; startup only)
   NMOS_EXTRACT_ON_OUTPUT: ${NMOS_EXTRACT_ON_OUTPUT:-}  # empty: on (PHASE-67); 0 turns off
   NMOS_EXTRACT_TARGET_CHARS: ${NMOS_EXTRACT_TARGET_CHARS:-}  # empty: 6000, the cap as before (PHASE-62; 6000 to 36000; a change queues nothing)
   NMOS_SUMMARIES: ${NMOS_SUMMARIES:-}  # empty: on (the image's default); 0 turns summaries off

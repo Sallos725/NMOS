@@ -76,17 +76,18 @@ EXPECTED_POLICY_SETS: dict[str, tuple[str, int]] = {
     "CARRY_POLICIES": ("carry", 20),
     "ENTITY_NOTE_POLICIES": ("entity_note", 20),
     "V21_POLICIES": ("v21", 21),
+    "V22_POLICIES": ("v22", 22),
 }
 
 
 def test_policy_spec_registry_matches_all_35_legacy_policy_sets():
-    assert len(EXPECTED_POLICY_SETS) == 35
-    assert policies.POLICIES == tuple(f"packet-v{i}" for i in range(22))
+    assert len(EXPECTED_POLICY_SETS) == 36
+    assert policies.POLICIES == tuple(f"packet-v{i}" for i in range(23))
     assert packet.POLICIES is policies.POLICIES
     assert api.POLICIES is packet.POLICIES
-    assert packet.DEFAULT_POLICY == policies.DEFAULT_POLICY == "packet-v19"
+    assert packet.DEFAULT_POLICY == policies.DEFAULT_POLICY == "packet-v22"
     assert packet._V8 is policies._V8
-    assert packet._V8 == tuple(f"packet-v{i}" for i in range(8, 22))
+    assert packet._V8 == tuple(f"packet-v{i}" for i in range(8, 23))
     assert packet.NON_ASCII is policies.NON_ASCII
     assert packet.POLICY_SPECS is policies.POLICY_SPECS
     assert packet.PolicySpec is policies.PolicySpec
@@ -97,7 +98,7 @@ def test_policy_spec_registry_matches_all_35_legacy_policy_sets():
     assert packet_policy_globals == set(EXPECTED_POLICY_SETS)
 
     # Every policy spec matches its exact version flags and non_ascii estimate
-    for ver in range(22):
+    for ver in range(23):
         name = f"packet-v{ver}"
         spec = policies.policy_spec(name)
         assert spec.name == name
@@ -107,7 +108,7 @@ def test_policy_spec_registry_matches_all_35_legacy_policy_sets():
         assert policies.NON_ASCII[name] == spec.non_ascii
 
     for set_name, (flag, since) in EXPECTED_POLICY_SETS.items():
-        expected = frozenset(f"packet-v{v}" for v in range(since, 22))
+        expected = frozenset(f"packet-v{v}" for v in range(since, 23))
         pol_val = getattr(policies, set_name)
         pkt_val = getattr(packet, set_name)
         assert isinstance(pol_val, frozenset)
@@ -150,6 +151,7 @@ def test_retrieval_package_dag_and_monkeypatch_sync(monkeypatch):
         "gating": 2,
         "cast_section": 3,
         "epistemic": 3,
+        "graph": 3,
         "pipeline": 4,
         "runner": 5,
     }

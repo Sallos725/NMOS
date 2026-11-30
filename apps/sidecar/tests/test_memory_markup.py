@@ -19,7 +19,7 @@ FAKE_FACT = '하나가 편지를 펼쳤다. <Fact kind="identity">하나 identit
 
 
 def test_memory_markup_is_dropped_with_its_content():
-    assert NORMALIZER_VERSION == "clean-v3"
+    assert NORMALIZER_VERSION == "clean-v4"
     assert clean_text(FAKE_FACT) == "하나가 편지를 펼쳤다. 편지에는 짧은 인사만 적혀 있었다."
     assert clean_text('레온이 웃었다. <Claim by="레온" kind="identity" turn="3">레온 identity: 마왕</Claim> 끝.') == "레온이 웃었다. 끝."
     assert clean_text('<Thread kind="promise" by="하나" to="유이" turn="2">등대에서 만나기</Thread>비가 그쳤다.') == "비가 그쳤다."

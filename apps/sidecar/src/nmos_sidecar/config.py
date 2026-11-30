@@ -21,8 +21,8 @@ TARGET_CHARS = (6000, 36000)
 EMBED_MAX_CHUNKS = (1, 64)
 # The extractors NMOS_EXTRACT_COMPILER may select (empty: `extraction.DEFAULT_COMPILER`). extract-v20 is PHASE-64's
 # (conditional forms of address, ADR 0091); extract-v21 is PHASE-66's (extract-v20 with the typed ontology).
-# The normalizers NMOS_NORMALIZER may select (`normtext.NORMALIZERS`, the first the default).
-NORMALIZERS = ("clean-v3", "clean-v4")
+# The normalizers NMOS_NORMALIZER may select (`normtext.NORMALIZERS`, the first the default: `clean-v4` since PHASE-76).
+NORMALIZERS = ("clean-v4", "clean-v3")
 EXTRACT_COMPILERS = ("extract-v15", "extract-v16", "extract-v17", "extract-v18", "extract-v19", "extract-v20",
                      "extract-v21")
 
@@ -181,10 +181,10 @@ class Settings:
     # but a switch among extract-v16, extract-v18, extract-v19, extract-v20 and extract-v21 (PHASE-58 S3, PHASE-60 S7,
     # PHASE-64, PHASE-66) re-extracts nothing.
     extract_compiler: str = field(default_factory=lambda: os.environ.get("NMOS_EXTRACT_COMPILER", ""))
-    # The normalizer every projection reads (PHASE-66 part 3, `normtext`): `clean-v3` (the default; empty reads as it,
-    # as the compose files pass an unset variable) or `clean-v4`. Part of every generation key, but a switch between
-    # the two re-derives nothing a model wrote (`generations.classify`: `carry`): only the embeddings are made
-    # again, locally. Read at startup only.
+    # The normalizer every projection reads (PHASE-66 part 3, `normtext`; promoted to `clean-v4` in PHASE-76):
+    # `clean-v4` (the default; empty reads as it, as the compose files pass an unset variable) or `clean-v3`. Part of
+    # every generation key, but a switch between the two re-derives nothing a model wrote (`generations.classify`:
+    # `carry`): only the embeddings are made again, locally. Read at startup only.
     normalizer: str = field(default_factory=lambda: os.environ.get("NMOS_NORMALIZER") or NORMALIZERS[0])
     # Scene summaries and the story so far (PHASE-12, ADR 0042, 0043), written by the extraction model; "0" or the
     # plugin's switch turns them off. Needs NMOS_LLM_URL.
@@ -248,8 +248,10 @@ class Settings:
     embed_query_instruction: str = field(default_factory=lambda: os.environ.get("NMOS_EMBED_QUERY_INSTRUCTION", "auto"))
     trace_retention_days: int = field(default_factory=lambda: int(os.environ.get("NMOS_TRACE_RETENTION_DAYS", "30")))
     # Packet compiler (ADR 0027, 0032, 0034, 0036, 0038, 0040, 0041, 0043, 0049, 0053, 0063, 0066, 0067, 0068, 0082).
-    # Empty or unknown: `packet.DEFAULT_POLICY` (packet-v19: small talk keeps the configured fact limits; packet-v20 is
-    # selectable, not the default — PHASE-60; packet-v18: explicit
+    # Empty or unknown: `packet.DEFAULT_POLICY` (packet-v22 since PHASE-76: K46 floor/logit rerank bar, anchor-aligned
+    # rerank_doc, Korean ellipsis sem_query, Fact<->Fact dedup, K45 soft decay overuse, colloquial/multilingual cues &
+    # NPC title aliases, intent-based dynamic budget, single-RTT cross-type rerank, Read-Time 2-Hop graph; packet-v21
+    # through packet-v0 remain selectable for opt-out and historical replay; packet-v19 was the previous default — PHASE-46;
     # persona questions and bounded Korean particle recall;
     # packet-v17: status history; packet-v16: named facts by words; packet-v15: content anchors;
     # packet-v14: packet-v13 that knows what each line is for — labels, and supportive memory that rests after

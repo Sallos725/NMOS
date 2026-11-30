@@ -41,6 +41,18 @@ def connect_admin() -> psycopg.Connection:
 
 
 @pytest.fixture(autouse=True)
+def _reset_default_normalizer() -> Iterator[None]:
+    """Keep process-global normalizer isolated across tests."""
+    from nmos_sidecar import normtext
+
+    normtext.use(normtext.DEFAULT_NORMALIZER)
+    try:
+        yield
+    finally:
+        normtext.use(normtext.DEFAULT_NORMALIZER)
+
+
+@pytest.fixture(autouse=True)
 def _test_keyword_slice_budget(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Separate recall semantics from shared CI runner CPU scheduling jitter (same pattern as test_age76_scenarios.py).
 

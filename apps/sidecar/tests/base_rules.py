@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import pytest
 
-from nmos_sidecar import canonfacts, extraction, reveals, summaries
+from nmos_sidecar import canonfacts, extraction, normtext, reveals, summaries
 
 KINDS = (extraction, reveals, summaries, canonfacts)
 
@@ -15,7 +15,13 @@ KINDS = (extraction, reveals, summaries, canonfacts)
 @pytest.fixture(autouse=True)
 def base_rules():
     patch = pytest.MonkeyPatch()  # its own: a test's `monkeypatch.undo()` leaves it in place
+    prev_norm = normtext.active()
     for module in KINDS:
         patch.setattr(module, "REVISION", 0)
-    yield
-    patch.undo()
+    patch.setenv("NMOS_NORMALIZER", "clean-v3")
+    normtext.use("clean-v3")
+    try:
+        yield
+    finally:
+        normtext.use(prev_norm)
+        patch.undo()

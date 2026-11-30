@@ -60,7 +60,7 @@ def test_a_trace_from_before_the_keyword_route_replays_without_it(client, migrat
 
     chat = parrot_chat()
     sync(client, chat)
-    monkeypatch.setattr(retrieval, "keywords", lambda query: [])  # recorded as a request before the route
+    monkeypatch.setattr(retrieval, "keywords", lambda query, **kw: [])  # recorded as a request before the route
     out = recall(client, chat, QUESTION, in_context=[])
     monkeypatch.undo()
     with db(migrated) as conn:

@@ -21,9 +21,9 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 from .entities import norm
-from .facts import FIRST_CUE, HISTORY_CUE
+from .facts import FIRST_CUE, HISTORY_CUE, HISTORY_CUE_V22
 from .keywords import (_CLAUSE_END, _HANGUL, _QUESTION_STARTS, _VERBISH, _WORD, _stems, MIN_HANGUL, MIN_LATIN, STOP_WORDS,
-                       STOP_WORDS_V21, stems_v21, verbish_v21)
+                       STOP_WORDS_V21, STOP_WORDS_V22, stems_v21, stems_v22, verbish_v21)
 
 # A question about what was said (Q1). The words are recorded here and reported per case by the measurement.
 SPEECH_CUE = re.compile(
@@ -55,6 +55,15 @@ RECALL_CUE_V21 = re.compile(
     r"[?？]|기억|언제|누가|누구|뭐였|무슨|찾아|맞지|맞나|그때|처음|더라|던가|했지|었지|았지|였지|했나|했니|했냐|는지|은지|"
     r"\bremember|\brecall|\bwhen did\b|\bwho said\b|\bwhat did\b|\bwhat was\b|\bdid\b.{0,60}\bsay\b",
     re.IGNORECASE)
+# packet-v22 (PHASE-76): colloquial Korean, English, and Japanese speech/recall cues.
+SPEECH_CUE_V22 = re.compile(
+    SPEECH_CUE.pattern + r"|뭐랬|뭐라더|그랬잖아|그랬지|그랬어|했잖아|하던\s?말|했던\s?얘기|"
+    r"言った|言って|台詞|セリフ|\bquoted?\b|\bmentioned\b|\bwhat'?d\b.{0,40}\bsay\b",
+    re.IGNORECASE)
+RECALL_CUE_V22 = re.compile(
+    RECALL_CUE_V21.pattern + r"|잖아|거든|래요?|냐고|던데|어땠|뭐랬|覚えている|覚えてる|何て|なんて|"
+    r"\bwhat'?d\b|\bwho told\b",
+    re.IGNORECASE)
 _SENTENCE_END = re.compile(r"(?<=[.!?…。])\s+|\n+")
 QUOTES_MAX = 2  # quote lines per packet (Q2)
 QUOTE_CHARS = 600  # one quote line, with its narration (Q2)
@@ -72,6 +81,7 @@ _SPEAKING = re.compile(r"말했|말하|물었|묻|대답|답했|되물|외쳤|�
 # words a question uses to ask about speech; they say nothing about which line
 _SPEECH_WORDS = ("말했", "말한", "말하", "뭐라", "대답", "물었", "물어", "중얼", "외쳤", "소리쳤", "호통", "속삭", "대사", "한마디",
                  "했어", "했지", "했더", "했던", "said", "say", "says", "told", "asked", "answered", "words")
+_SPEECH_WORDS_V22 = _SPEECH_WORDS + ("뭐랬", "그랬", "했잖아", "quoted", "quote", "mentioned")
 _ABOUT = ("대해", "대한", "관해", "관한")  # "…에 대해": what the question is about follows; the word itself says nothing
 # What the question says the words did: asked ("뭐라고 물었어?") takes a line that is a question; answered ("뭐라고
 # 대답했어?") a line right after one that is.
@@ -107,19 +117,22 @@ class Quote:
 ADDRESS_CUE = re.compile(r"부르|불러|부름|호칭|\bcalls?\b|\bcalled\b", re.IGNORECASE)
 
 
-def asks_for_words(query: str, *, v21: bool = False) -> bool:
+def asks_for_words(query: str, *, v21: bool = False, v22: bool = False) -> bool:
     """Whether the message asks for the words someone said (Q1). `v21`: a verb of speaking or a quoted phrase asks only
     beside a question or a recall cue, both read outside the quoted words (`RECALL_CUE_V21`): narration with dialogue
     (`고개를 끄덕이며 말했다. "알겠어, 내일 광장에서 보자."`, `"어디 가?" 그가 물었다.`) and English contractions
-    ("I don't think he's right") ask for nothing."""
-    if ADDRESS_CUE.search(query) and not HISTORY_CUE.search(query):
+    ("I don't think he's right") ask for nothing. `v22`: colloquial/multilingual speech & recall cues."""
+    hist = HISTORY_CUE_V22 if v22 else HISTORY_CUE
+    if ADDRESS_CUE.search(query) and not hist.search(query):
         return False
-    if not v21:
+    if not v21 and not v22:
         return bool(SPEECH_CUE.search(query) or QUERY_QUOTE.search(query))
     outside = _QUOTED_SPAN_V21.sub(" ", query)
-    if not RECALL_CUE_V21.search(outside):
+    recall_cue = RECALL_CUE_V22 if v22 else RECALL_CUE_V21
+    speech_cue = SPEECH_CUE_V22 if v22 else SPEECH_CUE
+    if not recall_cue.search(outside):
         return False
-    return bool(SPEECH_CUE.search(outside) or QUERY_QUOTE_V21.search(query))
+    return bool(speech_cue.search(outside) or QUERY_QUOTE_V21.search(query))
 
 
 def named_turn(query: str) -> int | None:
@@ -129,10 +142,12 @@ def named_turn(query: str) -> int | None:
     return int(m.group(1) or m.group(2))
 
 
-def query_terms(query: str, *, v21: bool = False) -> dict[str, float]:
+def query_terms(query: str, *, v21: bool = False, v22: bool = False) -> dict[str, float]:
     """Every word of the question that can point at a line, with its weight: Korean stems (particles off) and Latin
     words; no question words, no stop words, no words about speaking; a verb-like word weighs VERB_WEIGHT. `v21`:
-    `keywords.stems_v21`, `verbish_v21` and `STOP_WORDS_V21`."""
+    `keywords.stems_v21`, `verbish_v21` and `STOP_WORDS_V21`. `v22`: `stems_v22`, `STOP_WORDS_V22`, `_SPEECH_WORDS_V22`."""
+    if v22:
+        return _query_terms_v22(query)
     if v21:
         return _query_terms_v21(query)
     out: dict[str, float] = {}
@@ -171,8 +186,27 @@ def _query_terms_v21(query: str) -> dict[str, float]:
     return out
 
 
-def query_words(query: str, *, v21: bool = False) -> list[str]:
-    return list(query_terms(query, v21=v21))
+def _query_terms_v22(query: str) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for m in _WORD.finditer(query):
+        word = m.group(0).lower()
+        if any(word.startswith(s) for s in _SPEECH_WORDS_V22) or FIRST_QUOTE.fullmatch(word):
+            continue
+        if _HANGUL.match(word):
+            if (word.startswith(_QUESTION_STARTS) or word.endswith("턴") or word.startswith(("처음", "첫"))
+                    or word.startswith(_ABOUT)):
+                continue
+            stem, _, noun = stems_v22(word, final=bool(_CLAUSE_END.match(query, m.end())))
+            if len(stem) >= MIN_HANGUL and stem not in STOP_WORDS_V22:
+                verb = not noun and (verbish_v21(stem) or verbish_v21(word))
+                out.setdefault(stem, VERB_WEIGHT if verb else 1.0)
+        elif word.isascii() and word.isalpha() and len(word) >= MIN_LATIN and word not in STOP_WORDS_V22:
+            out.setdefault(word, 1.0)
+    return out
+
+
+def query_words(query: str, *, v21: bool = False, v22: bool = False) -> list[str]:
+    return list(query_terms(query, v21=v21, v22=v22))
 
 
 def named(query: str, names: dict[str, str]) -> tuple[set[str], set[str]]:
@@ -348,14 +382,15 @@ def _speaker_v21(spoken: Spoken, names: dict[str, str]) -> str | None:
 
 def pick(candidates: list[dict[str, Any]], query: str, names: dict[str, str], last_position: int | None,
          first: bool, rarity: dict[str, float] | None = None, met: int | None = None,
-         known: dict[str, str] | None = None, *, v21: bool = False) -> list[Quote]:
+         known: dict[str, str] | None = None, *, v21: bool = False, v22: bool = False) -> list[Quote]:
     """The best quotes for the question among the messages recall found. `candidates` are message rows in recall's
     order (`clean`, `position`, `turn`, `id`, `role`, `name`); `names` maps a normalized character name to how the
     packet shows it; `rarity` weighs a word by how few of the chat's messages hold it (1 when unknown); `met` is the
     turn by which every character the question names had appeared, for a first cue; `known` maps normalized quoted
     words to the speaker an extraction named for them (PHASE-45 S3), read only where the text names nobody. `v21`:
-    packet-v21's terms, quotes and speakers (the module docstring)."""
-    terms = query_terms(query, v21=v21)
+    packet-v21's terms, quotes and speakers (the module docstring); `v22`: colloquial/multilingual terms."""
+    v21 = v21 or v22
+    terms = query_terms(query, v21=v21, v22=v22)
     wanted = [_words(m) for m in (QUERY_QUOTE_V21 if v21 else QUERY_QUOTE).finditer(query)]
     turn = named_turn(query)
     first = first and turn is None  # a named turn says where; "첫째 장" is no first cue then

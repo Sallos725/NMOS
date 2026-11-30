@@ -15,7 +15,7 @@ import pytest
 
 from base_rules import KINDS
 from conftest import active_generation, make_client
-from nmos_sidecar import canonfacts, extraction, generations, reveals, summaries, vectors
+from nmos_sidecar import canonfacts, extraction, generations, normtext, reveals, summaries, vectors
 from nmos_sidecar.config import Settings
 from simchat import SimChat
 from test_canon import push
@@ -39,11 +39,17 @@ BUILDERS = {"extract": extraction.extractor, "reveal": reveals.generation, "summ
 
 @contextlib.contextmanager
 def production_rules():
-    """Revision 0 for every marked kind, as the production image's builders are (no `revision` field)."""
+    """Revision 0 and clean-v3 for every marked kind, as the Phase 64 production image's builders are."""
+    prev_norm = normtext.active()
     with pytest.MonkeyPatch.context() as patch:
         for module in KINDS:
             patch.setattr(module, "REVISION", 0)
-        yield
+        patch.setenv("NMOS_NORMALIZER", "clean-v3")
+        normtext.use("clean-v3")
+        try:
+            yield
+        finally:
+            normtext.use(prev_norm)
 
 
 def keys(db) -> dict[str, str]:
@@ -75,12 +81,13 @@ def facts_of(v: dict) -> list[tuple]:
 
 
 def test_each_kind_moves_once_by_its_revision_alone_and_the_base_keys_are_productions():
-    s = Settings(**LLM, **EMB)
+    s = Settings(**LLM, **EMB, normalizer="clean-v3")
     with production_rules():
         base = {k: b(s) for k, b in BUILDERS.items()}
         embed = vectors.projection(s).key
     assert {k: g.key for k, g in base.items()} == PRODUCTION
     assert all("revision" not in g.spec for g in base.values())
+    normtext.use("clean-v3")
     for kind, build in BUILDERS.items():
         marked = build(s)
         assert marked.spec == {**base[kind].spec, "revision": 1}, kind
@@ -89,9 +96,10 @@ def test_each_kind_moves_once_by_its_revision_alone_and_the_base_keys_are_produc
     assert vectors.projection(s).key == embed  # embeddings have no marker: their rows are re-derived locally anyway
     # every compiler alike (the grid in the report covers 1,280 settings)
     for compiler in sorted(extraction.PROMPTS):
-        c = Settings(**LLM, **EMB, extract_compiler=compiler)
+        c = Settings(**LLM, **EMB, extract_compiler=compiler, normalizer="clean-v3")
         with production_rules():
             old = extraction.extractor(c)
+        normtext.use("clean-v3")
         assert extraction.extractor(c).spec == {**old.spec, "revision": 1}, compiler
 
 
@@ -158,7 +166,7 @@ def test_deploying_over_a_database_the_production_image_wrote_queues_nothing_and
         turns = db.execute("SELECT count(*) AS n FROM extraction WHERE extractor_key = %s", (old["extract"],)).fetchone()["n"]
         assert turns == 30
 
-    with make_client(migrated, embedder=emb, **LLM, **EMB) as c:  # the deploy: this build, same settings
+    with make_client(migrated, embedder=emb, **LLM, **EMB, normalizer="clean-v3") as c:  # the deploy: this build, same normalizer
         new = {k: active_generation(db, k) for k in old}
         # what the deploy checks read: four new generations, each the production one plus `revision`, all a carry-on
         assert new["embed"].key == old["embed"]
@@ -207,13 +215,13 @@ def test_a_checked_chat_needs_no_check_again_after_the_bump(migrated, db):
     """The reveal check's "seen" rule is keyed by generation: a check of another reveal generation needs one again. A
     check of a generation that differs only in `revision` counts as the new one's (`generations.peers`), so the bump
     queues no paid check, now or when the owner presses "extract all history" for the checks."""
-    with production_rules(), make_client(migrated, **LLM) as c:
+    with production_rules(), make_client(migrated, **LLM, normalizer="clean-v3") as c:
         model, conv = checked(c, migrated, db)
         ex, rv = active_generation(db, "extract"), active_generation(db, "reveal")
         assert reveals.unchecked(db, ex.key, rv.key, conv) == []
         made = db.execute("SELECT count(*) AS n FROM extraction WHERE window_hash LIKE 'reveal:%%'").fetchone()["n"]
         assert made == 2
-    with make_client(migrated, **LLM) as c:
+    with make_client(migrated, **LLM, normalizer="clean-v3") as c:
         ex2, rv2 = active_generation(db, "extract"), active_generation(db, "reveal")
         assert rv2.key != rv.key and generations.classify(db, rv.key, rv2) == "carry"
         assert queued(db) == {}

@@ -45,6 +45,7 @@ def main() -> None:
     ap.add_argument("--conversation")
     ap.add_argument("--limit", type=int, default=200)
     ap.add_argument("--policies", default=",".join(POLICIES))
+    ap.add_argument("--normalizer", help="override normalizer (e.g. clean-v3, clean-v4) for zero-call A/B replay")
     ap.add_argument("--no-vectors", action="store_true")
     ap.add_argument("--json", action="store_true", help="print the raw report")
     args = ap.parse_args()
@@ -60,7 +61,7 @@ def main() -> None:
             params.append(args.conversation)
         ids = [r["id"] for r in conn.execute(f"SELECT id FROM retrieval_trace WHERE {where}"
                                              " ORDER BY created_at DESC LIMIT %s", (*params, args.limit))]
-        report = audit.compare(conn, ids, options(conn, not args.no_vectors), policies)
+        report = audit.compare(conn, ids, options(conn, not args.no_vectors), policies, normalizer=args.normalizer)
     if args.json:
         print(json.dumps(report, indent=2, default=str))
         return

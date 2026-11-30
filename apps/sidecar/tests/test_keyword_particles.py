@@ -60,7 +60,7 @@ def test_default_api_records_the_correction_and_new_trace_replays(client, migrat
     sync(client, chat)
     out = recall(client, chat, "차건혁이 닫은 것은 무엇이었지?", budget=4000)
     trace = client.get(f"/v1/trace/{out['trace_id']}").json()
-    assert trace["policy"] == "packet-v19"
+    assert trace["policy"] == "packet-v22"
     with psycopg.connect(migrated, row_factory=dict_row) as conn:
         row = conn.execute("SELECT recall_options FROM retrieval_trace WHERE id=%s", (out["trace_id"],)).fetchone()
         assert row["recall_options"]["keyword_particles"] is True
@@ -330,6 +330,7 @@ def test_supplement_sql_has_only_the_legacy_words_remaining_slice_and_keeps_lega
 
 @pytest.mark.parametrize("word", ["민지", "나나"])
 def test_coarse_envelope_covers_unicode_boundaries_and_repeated_syllables(client, migrated, word):
+    from nmos_sidecar import normtext
     from nmos_sidecar.packet import clean_text
 
     positives = [f"{word}는 나침반을 감췄다.", f"어느 날 {word}는 나침반을 감췄다.",
@@ -349,8 +350,8 @@ def test_coarse_envelope_covers_unicode_boundaries_and_repeated_syllables(client
         oracle = conn.execute("SELECT rt.clean_content AS clean, word_similarity(%s,rt.clean_content)>=0.8::real AS fuzzy"
                               " FROM active_membership am JOIN source_revision sr"
                               " ON sr.id=am.source_revision_id JOIN revision_text rt ON rt.source_revision_id=sr.id"
-                              " AND rt.normalizer='clean-v3' WHERE am.commit_id=%s AND sr.lifecycle='accepted'",
-                              (word, head)).fetchall()
+                              " AND rt.normalizer=%s WHERE am.commit_id=%s AND sr.lifecycle='accepted'",
+                              (word, normtext.active(), head)).fetchall()
     rows, mode = keyword_rows(migrated, [word], particles=True)
     # The fuzzy SQL result plus authored exact-source gold is independent of
     # PostgreSQL locale classification and the production boundary representation.

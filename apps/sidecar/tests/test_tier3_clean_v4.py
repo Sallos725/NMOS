@@ -26,6 +26,7 @@ from test_phase57_carry_on import drain, queued, served
 from test_sidecar_integration import recall, sync
 from test_vectors import FakeEmbedder, drain_embeddings
 
+V3 = {"normalizer": "clean-v3"}
 V4 = {"normalizer": "clean-v4"}
 # Text the two normalizers read apart: Korean angle-bracket prose (clean-v3 drops it, clean-v4 keeps it), so every
 # offset after it differs between the two texts.
@@ -80,8 +81,10 @@ def coverage(c, chat) -> dict:
 
 def test_the_setting_defaults_to_clean_v3_and_refuses_another_name(monkeypatch):
     monkeypatch.delenv("NMOS_NORMALIZER", raising=False)
-    assert Settings().normalizer == "clean-v3"
+    assert Settings().normalizer == "clean-v4"
     monkeypatch.setenv("NMOS_NORMALIZER", "")  # as the compose files pass an unset variable
+    assert Settings().normalizer == "clean-v4"
+    monkeypatch.setenv("NMOS_NORMALIZER", "clean-v3")
     assert Settings().normalizer == "clean-v3"
     monkeypatch.setenv("NMOS_NORMALIZER", "clean-v4")
     assert Settings().normalizer == "clean-v4"
@@ -89,6 +92,7 @@ def test_the_setting_defaults_to_clean_v3_and_refuses_another_name(monkeypatch):
     with pytest.raises(ValueError, match="NMOS_NORMALIZER"):
         Settings()
     assert config.NORMALIZERS == normtext.NORMALIZERS and normtext.NORMALIZERS[0] == normtext.DEFAULT_NORMALIZER
+    assert normtext.LEGACY_NORMALIZER == "clean-v3"
     with pytest.raises(ValueError):
         normtext.use("clean-v5")
 
@@ -98,7 +102,7 @@ def test_under_the_default_the_text_is_clean_text_and_every_key_is_the_base_key(
     for text in (ORACLE, "<table><tr><th>위치</th><td>북부 성채</td></tr></table>", "<reasoning>plan</reasoning>답",
                  "<think>생각\n\n본문", "<Quote>q</Quote>x", "plain text"):
         assert normtext.clean(text) == clean_text(text)
-    s = Settings(**LLM, **EMB)
+    s = Settings(**LLM, **EMB, **V3)
     pj = vectors.projection(s)
     # the key the base wrote: chunk-v1, no overlap field (as test_long_messages pins it)
     assert pj.key == generations.make("embed", EMB["embed_url"], EMB["embed_model"], normalizer="clean-v3",
@@ -113,11 +117,13 @@ def test_under_clean_v4_the_projection_says_what_cut_its_chunks():
     assert pj.spec["normalizer"] == "clean-v4" and pj.spec["chunker"] == "chunk-v2"
     assert pj.spec["chunk_overlap"] == vectors.CHUNK_OVERLAP == 100
     normtext.use("clean-v3")
-    assert vectors.projection(Settings(**EMB)).key != pj.key
+    assert vectors.projection(Settings(**EMB, **V3)).key != pj.key
 
 
 def test_the_config_says_which_normalizer_is_active(migrated):
     with make_client(migrated) as c:
+        assert c.get("/v1/config").json()["extraction"]["normalizer"] == "clean-v4"
+    with make_client(migrated, **V3) as c:
         assert c.get("/v1/config").json()["extraction"]["normalizer"] == "clean-v3"
     with make_client(migrated, **V4) as c:
         assert c.get("/v1/config").json()["extraction"]["normalizer"] == "clean-v4"
@@ -159,7 +165,7 @@ def test_a_normalizer_only_change_is_its_own_carry_on_class(db, monkeypatch):
 
 def test_switching_to_clean_v4_and_back_queues_embed_jobs_only(migrated, db):
     model = Model()
-    with make_client(migrated, embedder=FakeEmbedder(), **LLM, **EMB) as c:
+    with make_client(migrated, embedder=FakeEmbedder(), **LLM, **EMB, **V3) as c:
         chat = played(migrated, c, oracle_chat(), model)
         assert kinds(db) == {}
         before_cov, before_sum = coverage(c, chat), served(migrated, c, chat)
@@ -198,7 +204,7 @@ def test_switching_to_clean_v4_and_back_queues_embed_jobs_only(migrated, db):
         unseen = embedded_by(db, now["embed"].key) - embedded_by(db, old["embed"])
         assert unseen > 0
 
-    with make_client(migrated, embedder=FakeEmbedder(), **LLM, **EMB) as c:  # and back: clean-v3 serves again
+    with make_client(migrated, embedder=FakeEmbedder(), **LLM, **EMB, **V3) as c:  # and back: clean-v3 serves again
         assert {k: active_generation(db, k).key for k in old} == old
         assert text_rows(db) == {"clean-v3": texts, "clean-v4": texts}
         assert kinds(db) == {"embed": unseen}  # the messages clean-v3's projection never saw, and nothing else
@@ -206,7 +212,7 @@ def test_switching_to_clean_v4_and_back_queues_embed_jobs_only(migrated, db):
 
 
 def test_a_version_change_with_the_switch_still_re_extracts(migrated, db):
-    with make_client(migrated, embedder=FakeEmbedder(), **LLM, **EMB) as c:
+    with make_client(migrated, embedder=FakeEmbedder(), **LLM, **EMB, **V3) as c:
         played(migrated, c, oracle_chat(12))
     with make_client(migrated, embedder=FakeEmbedder(), **LLM, **EMB, **V4, extract_turns=4) as c:
         got = kinds(db)
@@ -221,7 +227,7 @@ def head_of(db) -> UUID:
 
 
 def test_a_vector_span_is_never_cut_from_the_other_normalizers_text(migrated, db):
-    with make_client(migrated, embedder=FakeEmbedder(), **EMB) as c:
+    with make_client(migrated, embedder=FakeEmbedder(), **EMB, **V3) as c:
         sync(c, oracle_chat(3))
         drain_embeddings(migrated)
         v3 = active_generation(db, "embed").key
@@ -260,7 +266,7 @@ def test_a_request_replays_as_the_normalizer_it_was_served_from(migrated, db):
     chat = oracle_chat(3)
     chat.user("그 열쇠 어디다 숨겼더라?")
     emb = FakeEmbedder()
-    with make_client(migrated, embedder=emb, **EMB) as c:
+    with make_client(migrated, embedder=emb, **EMB, **V3) as c:
         sync(c, chat)
         drain_embeddings(migrated)
         v3_key = active_generation(db, "embed").key
@@ -277,10 +283,10 @@ def test_a_request_replays_as_the_normalizer_it_was_served_from(migrated, db):
         # a request served under clean-v3, replayed while clean-v4 is active, reads clean-v3 as it was served
         old = audit.replay(db, UUID(served_v3["trace_id"]), RecallOptions(embedder=emb, embed_projection=v3_key))
         assert old["reproduced"] is True and old["text"] == served_v3["packet"]["text"]
-    with make_client(migrated, embedder=emb, **EMB) as c:  # and the other way around
+    with make_client(migrated, embedder=emb, **EMB, **V3) as c:  # and the other way around
         trace_v3 = db.execute("SELECT recall_options FROM retrieval_trace WHERE id = %s",
                               (served_v3["trace_id"],)).fetchone()["recall_options"]
-        assert "normalizer" not in trace_v3  # the default is not recorded: its traces are the base's
+        assert "normalizer" not in trace_v3  # legacy clean-v3 traces omit normalizer (ADR 0027)
         new = audit.replay(db, UUID(served_v4["trace_id"]), RecallOptions(embedder=emb, embed_projection=v4_key))
         assert new["reproduced"] is True and new["text"] == served_v4["packet"]["text"]
         assert normtext.active() == "clean-v3"
@@ -309,7 +315,7 @@ def test_the_query_the_prefetch_and_a_probe_are_cleaned_by_the_active_normalizer
     monkeypatch.setattr(audit, "gather", lambda conn, head, query, *a, **k: probes.append(query) or real(
         conn, head, query, *a, **k))
     served = {}
-    for name, over in (("clean-v3", {}), ("clean-v4", V4)):
+    for name, over in (("clean-v3", V3), ("clean-v4", V4)):
         emb, chat = Counting(), oracle_chat(3)
         with make_client(migrated, embedder=emb, **EMB, **over) as c:
             sync(c, chat)
@@ -317,12 +323,14 @@ def test_the_query_the_prefetch_and_a_probe_are_cleaned_by_the_active_normalizer
             before = len(emb.texts)
             chat.user(QUESTION)
             sync(c, chat)  # the bodies carry the question: its embedding is asked for now, cleaned as the retrieve will
-            out = recall(c, chat, QUESTION, previous_ai=QUESTION)
+            prev_ai = chat.messages[-2]["data"]
+            out = recall(c, chat, QUESTION, previous_ai=prev_ai)
             assert out["vectors"] == "on" and len(emb.texts) == before + 1  # the retrieve took the prefetched one
             row = db.execute("SELECT query, previous_ai FROM retrieval_trace WHERE id = %s",
                              (out["trace_id"],)).fetchone()
             cleaned = normtext.CLEANERS[name](QUESTION)
-            assert emb.texts[-1].endswith(cleaned) and (row["query"], row["previous_ai"]) == (cleaned, cleaned)
+            cleaned_prev = normtext.CLEANERS[name](prev_ai)
+            assert emb.texts[-1].endswith(cleaned) and (row["query"], row["previous_ai"]) == (cleaned, cleaned_prev)
             served[name] = (UUID(out["trace_id"]), active_generation(db, "embed").key, emb)
             probes.clear()
             audit.replay(db, served[name][0], RecallOptions(embedder=emb, embed_projection=served[name][1]),
@@ -363,7 +371,7 @@ def test_excerpts_and_quotes_come_from_the_active_normalizers_text(migrated, db)
 
 
 def test_retention_keeps_both_normalizers_and_prunes_older_ones(migrated, db):
-    with make_client(migrated) as c:
+    with make_client(migrated, **V3) as c:
         sync(c, oracle_chat(2))
     n = text_rows(db)["clean-v3"]
     rid = db.execute("SELECT source_revision_id FROM revision_text LIMIT 1").fetchone()["source_revision_id"]
@@ -378,7 +386,7 @@ def test_retention_keeps_both_normalizers_and_prunes_older_ones(migrated, db):
 
 
 def test_rebuild_rewrites_both_normalizers_text(migrated, db):
-    with make_client(migrated) as c:
+    with make_client(migrated, **V3) as c:
         sync(c, oracle_chat(2))
     n = text_rows(db)["clean-v3"]
     db.execute("UPDATE revision_text SET clean_content = 'stale'")

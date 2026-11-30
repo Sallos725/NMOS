@@ -65,9 +65,12 @@ def _stems(word: str) -> tuple[str, list[str]]:
     return current, fallback
 
 
-def keywords(query: str, *, v21: bool = False) -> list[str]:
+def keywords(query: str, *, v21: bool = False, v22: bool = False) -> list[str]:
     """At most KEYWORDS_MAX words to look up on their own: stems first, longest first (ties keep the message's order),
-    then the fallback forms if room is left. `v21`: `keywords_v21` (the default is `packet-v20`'s, unchanged)."""
+    then the fallback forms if room is left. `v21`: `keywords_v21`; `v22`: `keywords_v22` (the default is
+    `packet-v20`'s, unchanged)."""
+    if v22:
+        return keywords_v22(query)
     if v21:
         return keywords_v21(query)
     primary: list[str] = []
@@ -225,6 +228,94 @@ def keywords_v21(query: str) -> list[str]:
     return chosen
 
 
+# --- packet-v22 (PHASE-76): colloquial Korean endings/particles and English/Korean discourse fillers ------------------
+# Multi-syllable colloquial sentence/clause endings that never end a noun stem and may also appear mid-sentence
+# ("열쇠잖아 정말", "그거 열쇠거든 왜 숨겨"). Single-syllable endings stay clause-final only so "강아지" stays intact.
+_MID_CLAUSE_ENDINGS_V22 = tuple(sorted({
+    "잖아요", "잖아", "거든요", "거든", "냐고", "이라고", "라고", "래요", "대요", "던데", "는데", "인데", "걸요",
+}, key=len, reverse=True))
+_QUESTION_ENDINGS_V22 = tuple(sorted({
+    *_QUESTION_ENDINGS_V21,
+    *_MID_CLAUSE_ENDINGS_V22,
+    "래", "대", "군요", "구나", "네요", "네", "지요", "죠", "걸",
+}, key=len, reverse=True))
+_PARTICLES_V22 = tuple(sorted({
+    *_PARTICLES_V21,
+    "께서", "께", "한테도", "에게도", "한테만", "에게만", "까지는", "부터는",
+}, key=len, reverse=True))
+_NOUN_PARTICLES_V22 = _NOUN_PARTICLES_V21 | frozenset({"께서", "께", "한테도", "에게도", "한테만", "에게만", "까지는", "부터는"})
+_AFTER_FINAL_V22 = {**_AFTER_FINAL, "이라고": True}
+STOP_WORDS_V22 = STOP_WORDS_V21 | frozenset({
+    "완전", "솔직히", "아무튼", "어쨌든", "일단", "잠깐", "혹시나", "갑자기", "왠지",
+    "have", "has", "had", "been", "from", "they", "them", "their", "she", "her", "his", "him",
+    "would", "could", "should", "just", "like", "there", "here", "really", "well", "then",
+    "also", "very", "some", "more", "into",
+})
+
+
+def _fits_v22(stem: str, suffix: str) -> bool:
+    need = _AFTER_FINAL_V22.get(suffix)
+    final = _final_consonant(stem[-1]) if stem else None
+    if need is None or final is None:
+        return True
+    if suffix in ("로", "로는"):
+        return final in (0, 8)
+    return bool(final) == need
+
+
+def _strip_v22(word: str, suffixes: tuple[str, ...], least: int = MIN_HANGUL) -> str | None:
+    return next((s for s in suffixes if word.endswith(s) and len(word) - len(s) >= least and _fits_v22(word[:-len(s)], s)),
+                None)
+
+
+def stems_v22(word: str, *, final: bool = True) -> tuple[str, list[str], bool]:
+    """`packet-v22`'s stem: `stems_v21` with colloquial Korean sentence endings (multi-syllable colloquial endings also
+    stripped mid-clause) and honorific/stacked particles."""
+    fallback: list[str] = []
+    current = word
+    ending_pool = _QUESTION_ENDINGS_V22 if final else _MID_CLAUSE_ENDINGS_V22
+    if ending := _strip_v22(current, ending_pool):
+        if len(ending) == 1:
+            fallback.insert(0, current)
+        current = current[:-len(ending)]
+    noun = False
+    if particle := _strip_v22(current, _PARTICLES_V22):
+        if len(particle) == 1:
+            fallback.insert(0, current)
+        current = current[:-len(particle)]
+        noun = particle in _NOUN_PARTICLES_V22
+    return current, fallback, noun
+
+
+def keywords_v22(query: str) -> list[str]:
+    """`packet-v22`'s keywords: `keywords_v21` with colloquial Korean endings, stacked particles, and English/Korean
+    filler stop words."""
+    primary: list[str] = []
+    fallback: list[str] = []
+    for m in _WORD.finditer(query):
+        word = m.group(0).lower()
+        if _HANGUL.match(word):
+            if word.startswith(_QUESTION_STARTS):
+                continue
+            stem, longer, noun = stems_v22(word, final=bool(_CLAUSE_END.match(query, m.end())))
+            if len(stem) >= MIN_HANGUL and stem not in STOP_WORDS_V22:
+                (fallback if not noun and verbish_v21(stem) else primary).append(stem)
+                fallback.extend(longer)
+        elif word.isascii() and word.isalpha() and len(word) >= MIN_LATIN and word not in STOP_WORDS_V22:
+            primary.append(word)
+        elif (named := _alnum_v21(word)) is not None:
+            primary.append(named)
+    primary = list(dict.fromkeys(primary))
+    order = {w: i for i, w in enumerate(primary)}
+    chosen = sorted(primary, key=lambda w: (-len(w), order[w]))[:KEYWORDS_MAX]
+    for w in dict.fromkeys(fallback):
+        if len(chosen) >= KEYWORDS_MAX:
+            break
+        if w not in chosen:
+            chosen.append(w)
+    return chosen
+
+
 # Source-side suffixes are particles only, not question/verb endings. The exact
 # word boundary is checked after an indexed candidate prefilter (PHASE-41).
 # A word of n syllables shares n of its n + 1 trigrams with the same word plus a particle, so a word of four or more
@@ -238,6 +329,8 @@ _SOURCE_PARTICLES = (
 )
 # `packet-v21`: the plural and its stacks first ("들에게서" before "들"), then the particles above.
 _SOURCE_PARTICLES_V21 = _PLURAL_STACKS + _SOURCE_PARTICLES
+# `packet-v22`: adds honorific/stacked Korean particles ("께서", "한테도", "에게도", "까지는", "부터는").
+_SOURCE_PARTICLES_V22 = ("한테도", "에게도", "한테만", "에게만", "까지는", "부터는", "께서", "께") + _SOURCE_PARTICLES_V21
 
 
 # PostgreSQL's locale-dependent word boundaries exclude CJK letters on macOS,
@@ -263,16 +356,16 @@ _CJK_WORD_RANGES = (
 _NON_WORD = "[^[:alnum:]_" + _CJK_WORD_RANGES + "]"
 
 
-def particle_lookup(word: str, *, v21: bool = False) -> tuple[list[str], str] | None:
+def particle_lookup(word: str, *, v21: bool = False, v22: bool = False) -> tuple[list[str], str] | None:
     """Cheap index guards and the exact PostgreSQL word/particle boundary check.
 
     The coarse trigram branch also covers every other word boundary. These two
     LIKE guards avoid repeatedly scoring long messages at common start/space
     occurrences; neither their prefix matches nor the coarse score admits a row.
-    `v21` also accepts the plural "들" and its particle stacks ("열쇠들을").
+    `v21` also accepts the plural "들" and its particle stacks ("열쇠들을"); `v22` adds honorific/stacked particles.
     """
     if not MIN_HANGUL <= len(word) <= PARTICLE_MAX or not _HANGUL.fullmatch(word):
         return None
-    particles = _SOURCE_PARTICLES_V21 if v21 else _SOURCE_PARTICLES
+    particles = _SOURCE_PARTICLES_V22 if v22 else (_SOURCE_PARTICLES_V21 if v21 else _SOURCE_PARTICLES)
     return ([word + "%", "% " + word + "%"],
             "(^|" + _NON_WORD + ")" + word + "(" + "|".join(particles) + ")($|" + _NON_WORD + ")")

@@ -77,6 +77,9 @@ def test_the_prompt_asks_for_a_place_and_a_role_both_with_synthetic_names():
 
 
 def test_the_extractor_generation_changes_and_canon_only_by_its_predicates():
+    from nmos_sidecar import normtext
+
+    normtext.use("clean-v3")
     ex = extraction.extractor(SETTINGS).spec
     assert extraction.COMPILER_VERSION == "extract-v15"
     assert {k for k in V14_EXTRACT if ex[k] != V14_EXTRACT[k]} == {"compiler", "prompt", "predicates"}

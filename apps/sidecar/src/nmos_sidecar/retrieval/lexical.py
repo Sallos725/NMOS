@@ -8,14 +8,14 @@ import math
 import re
 import time
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from psycopg import sql
 import psycopg
 
 from ..facts import FIRST_CUE, FUNCTION_SYLLABLES, HISTORY_CUE
 from ..keywords import particle_lookup
-from ..packet import EXCERPT_FLOOR
+from ..packet import EXCERPT_FLOOR, anchor_rank, best_anchor_span
 from .. import generations, normtext, rerank
 
 from .options import CANDIDATE_LIMIT, RecallOptions
@@ -227,7 +227,7 @@ def _lexical_candidates(conn: psycopg.Connection, head: UUID, ids: list[UUID], q
 def _keyword_lexical(conn: psycopg.Connection, head: UUID, words: list[str], cut: int, timeout_ms: int,
                      upto: int | None = None, *, particles: bool = False,
                      head_ids: list[UUID] | None = None, replies: bool = False,
-                     v21: bool = False) -> tuple[list[dict[str, Any]], str]:
+                     v21: bool = False, v22: bool = False) -> tuple[list[dict[str, Any]], str]:
     """The keyword route (ADR 0052): messages holding the message's keywords, scored by the keywords' rarity
     (log of messages over matches, summed), best first, and the trace mode: "on", "none" (no keyword), "too_broad"
     (every keyword dropped as too common) or "timeout". All keywords share one budget of `timeout_ms`.
@@ -307,7 +307,8 @@ def _keyword_lexical(conn: psycopg.Connection, head: UUID, words: list[str], cut
                     supplements.append((word, set(ids), remaining))
             if particles and len(weights) < CANDIDATE_LIMIT:
                 for word, legacy_ids, remaining in supplements:
-                    particle = particle_lookup(word, v21=True) if v21 else particle_lookup(word)
+                    particle = (particle_lookup(word, v22=True) if v22
+                                else (particle_lookup(word, v21=True) if v21 else particle_lookup(word)))
                     if particle is None or remaining < 1:
                         continue
                     prefixes, pattern = particle
@@ -449,6 +450,63 @@ def reranked_above(eligible: list[dict[str, Any]]) -> frozenset[str]:
     if best > 0 and all(float(c["rerank"]) >= 0 for c in scored):
         out |= {str(c["id"]) for c in scored if float(c["rerank"]) >= EXCERPT_FLOOR * best}
     return frozenset(out)
+
+
+SINGLE_ROUTE_PEAK_RRF = 1.0 / (RRF_K + 1)  # packet-v22 (K46): single-route rank-0 RRF cap
+
+
+def _sigmoid(x: float) -> float:
+    return 1.0 / (1.0 + math.exp(-max(-60.0, min(60.0, x))))
+
+
+def excerpt_floor_v22(eligible: list[dict[str, Any]],
+                      resting_fn: Callable[[dict[str, Any]], bool]) -> tuple[float, float]:
+    """packet-v22 (PHASE-76, K46): returns `(rrf_floor, sim_floor)` where `rrf_floor` caps the RRF peak at a single
+    route (`1 / (RRF_K + 1)`) so multi-route rank-0 overlap never starves pure-vector semantic hits, while `sim_floor`
+    provides a mild relative vector quality guard (`EXCERPT_FLOOR * best_sim`) when un-reranked."""
+    awake = [c for c in eligible if not resting_fn(c)]
+    best_rrf = max((float(c["rrf"]) for c in awake), default=0.0)
+    best_sim = max((float(c["sim"]) for c in awake if c.get("sim") is not None), default=0.0)
+    return EXCERPT_FLOOR * min(best_rrf, SINGLE_ROUTE_PEAK_RRF), EXCERPT_FLOOR * best_sim
+
+
+def reranked_above_v22(eligible: list[dict[str, Any]]) -> frozenset[str]:
+    """packet-v22 (PHASE-76): `reranked_above` extended for mixed/negative cross-encoder logits via logistic sigmoid
+    (`sig(s) >= EXCERPT_FLOOR * sig(best)`), preserving exact linear ratio for non-negative probability rerankers."""
+    scored = [c for c in eligible if "rerank" in c]
+    if not scored:
+        return frozenset()
+    best = float(scored[0]["rerank"])
+    out = {str(scored[0]["id"])}
+    if best > 0 and all(float(c["rerank"]) >= 0 for c in scored):
+        out |= {str(c["id"]) for c in scored if float(c["rerank"]) >= EXCERPT_FLOOR * best}
+    else:
+        best_sig = _sigmoid(best)
+        out |= {str(c["id"]) for c in scored if _sigmoid(float(c["rerank"])) >= EXCERPT_FLOOR * best_sig}
+    return frozenset(out)
+
+
+def rerank_doc_v22(c: Mapping[str, Any], anchor: str, words: list[str],
+                   tie: tuple[str, ...] = (), nouns: tuple[str, ...] = ()) -> str:
+    """packet-v22 (PHASE-76): anchor-centered reranker document window (`<= MAX_DOC_CHARS`).
+    Uses the matched vector chunk unless the full turn outranks it on `anchor_rank`; for lexical/keyword hits (and
+    chunk-outranked hybrids), centers the window around `best_anchor_span` instead of truncating `clean[:1000]`."""
+    clean = c.get("clean") or ""
+    if len(clean) <= rerank.MAX_DOC_CHARS:
+        return clean
+    start, end = c.get("text_start"), c.get("text_end")
+    if isinstance(start, int) and isinstance(end, int) and 0 <= start < end <= len(clean):
+        chunk = clean[start:end]
+        if not ((words or nouns) and anchor_rank(clean, nouns, words) > anchor_rank(chunk, nouns, words)):
+            room = max(0, rerank.MAX_DOC_CHARS - (end - start))
+            lo = max(0, start - min(RERANK_DOC_PAD, room // 2))
+            return clean[lo:lo + rerank.MAX_DOC_CHARS]
+    span = best_anchor_span(clean, anchor, words, tie)
+    if span is None:
+        return clean[:rerank.MAX_DOC_CHARS]
+    mid = (span[0] + span[1]) // 2
+    lo = max(0, min(len(clean) - rerank.MAX_DOC_CHARS, mid - rerank.MAX_DOC_CHARS // 2))
+    return clean[lo:lo + rerank.MAX_DOC_CHARS]
 
 
 def _unextracted(conn: psycopg.Connection, head: UUID, ids: list[Any], extractor_key: str,

@@ -129,7 +129,7 @@ def retrieve(client, chat: SimChat, text: str) -> dict[str, Any]:
     return {"text": out["packet"]["text"], "policy": trace["policy"]}
 
 
-@pytest.mark.parametrize("policy", [None, "packet-v20"])
+@pytest.mark.parametrize("policy", ["packet-v19", "packet-v20", None])
 def test_a3_the_packet_is_the_same_with_or_without_told_rows_and_when_happened(migrated, policy):
     """The told turn leaves the prompt's window (8 filler turns), so the packet carries what it reads of it."""
     settings = {} if policy is None else {"packet_policy": policy}
@@ -141,10 +141,10 @@ def test_a3_the_packet_is_the_same_with_or_without_told_rows_and_when_happened(m
             assert conn.execute("UPDATE assertion SET when_happened = NULL WHERE when_happened IS NOT NULL"
                                 ).rowcount == 1
         without = retrieve(client, chat, QUESTION)
-    assert with_rows["policy"] == without["policy"] == (policy or "packet-v19")
+    assert with_rows["policy"] == without["policy"] == (policy or "packet-v22")
     assert "고마움" in with_rows["text"]  # the packet does carry facts of the told turn: the feeling and the event
     plain = '<Fact kind="event" turn="0">유나 event: 성을 떠났다</Fact>'
-    if policy is None:
+    if policy == "packet-v19":
         assert plain in with_rows["text"]
         assert TOLD_VALUE not in with_rows["text"] and 'predicate="told"' not in with_rows["text"]
         assert with_rows["text"] == without["text"]

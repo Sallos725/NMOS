@@ -99,7 +99,7 @@ def test_a_request_recorded_with_packet_v9_replays_as_it_was(migrated, monkeypat
         chat = parrot_chat()
         sync(c, chat)
         if before_keywords:
-            monkeypatch.setattr(retrieval, "keywords", lambda query: [])
+            monkeypatch.setattr(retrieval, "keywords", lambda query, **kw: [])
         out = recall(c, chat, QUESTION, in_context=[])
         monkeypatch.undo()
     with db(migrated) as conn:
@@ -127,7 +127,8 @@ def test_a_vector_only_hit_grows_within_its_chunk_only(migrated):
         chat.user(f"Idle chatter {i}.")
         chat.reply(f"Idle reply {i}.")
     chat.user("next")
-    with make_client(migrated, embedder=FakeEmbedder(), embed_url="http://fake/v1", embed_model="fake-embed") as c:
+    with make_client(migrated, embedder=FakeEmbedder(), embed_url="http://fake/v1", embed_model="fake-embed",
+                     normalizer="clean-v3") as c:
         sync(c, chat)
         drain_embeddings(migrated)
         out = recall(c, chat, "등대 불빛 기억나?", in_context=[])  # no word of it is in the message

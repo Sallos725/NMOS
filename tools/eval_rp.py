@@ -162,7 +162,7 @@ def evaluate(conn: psycopg.Connection, cases: list[dict[str, Any]], opts: Recall
              extractor: str | None = None, budget: int | None = None, summarizer: str | None = None,
              canon: str | None = None, projection: str | None = None,
              embed_timeout_ms: int | None = None, keywords: bool | None = None,
-             anchor: str | None = None) -> dict[str, Any]:
+             anchor: str | None = None, normalizer: str | None = None) -> dict[str, Any]:
     """Every case's numbers, and a summary per category and overall. Read-only."""
     results: list[dict[str, Any]] = []
     overrides: dict[str, Any] = {"extractor_key": extractor} if extractor else {}
@@ -176,6 +176,8 @@ def evaluate(conn: psycopg.Connection, cases: list[dict[str, Any]], opts: Recall
         overrides["lexical_keywords"] = keywords
     if anchor:  # packet-v11's tie-break anchor (PHASE-27 Q1b, ADR 0063): "focus" (today's) or "keywords"
         overrides["excerpt_anchor"] = anchor
+    if normalizer is not None:
+        overrides["normalizer"] = normalizer
     known_at = datetime.now(timezone.utc) if extractor or summarizer or canon else None
     for case in cases:
         out = audit.replay(conn, UUID(case["trace"]), opts, policy, known_at=known_at, query=case.get("query"),
@@ -253,6 +255,7 @@ def main() -> None:
                          " or the question's keywords alone")
     ap.add_argument("--keywords", choices=("on", "off"),
                     help="the keyword route (ADR 0052) in place of what each request recorded (before it: off)")
+    ap.add_argument("--normalizer", help="override normalizer (e.g. clean-v3, clean-v4) for zero-call A/B replay")
     ap.add_argument("--json", action="store_true", help="per-case numbers as JSON (names and counts only)")
     args = ap.parse_args()
     cases = json.loads((args.dir / "cases.json").read_text(encoding="utf-8"))
@@ -262,7 +265,8 @@ def main() -> None:
         warm(opts)
         report = evaluate(conn, cases, opts, args.policy, args.extractor, args.budget, args.summarizer, args.canon,
                           args.projection, args.embed_timeout_ms,
-                          None if args.keywords is None else args.keywords == "on", anchor=args.anchor)
+                          None if args.keywords is None else args.keywords == "on", anchor=args.anchor,
+                          normalizer=args.normalizer)
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:

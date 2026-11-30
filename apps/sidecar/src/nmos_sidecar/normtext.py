@@ -3,10 +3,10 @@
 Lexical recall, embedding, extraction and excerpting read `revision_text.clean_content`, so they share
 one normalization. The projection is derived: it can be dropped and rebuilt from the source ledger.
 
-Which normalizer that is (PHASE-66 part 3) is a startup setting, `NMOS_NORMALIZER`: `clean-v3` (the default,
-`packet.clean_text`) or `clean-v4` (`packet.clean_text_v4`). Every reader asks `active()`; nothing binds the name at
-import. Rows are keyed by normalizer, so both are kept side by side and a switch back serves the other's rows again.
-A replay reads the normalizer its request was served from (`reading`, ADR 0027).
+Which normalizer that is (PHASE-66 part 3; default promoted in PHASE-76) is a startup setting, `NMOS_NORMALIZER`:
+`clean-v4` (the default, `packet.clean_text_v4`) or `clean-v3` (`packet.clean_text`). Every reader asks `active()`;
+nothing binds the name at import. Rows are keyed by normalizer, so both are kept side by side and a switch back serves
+the other's rows again. A replay reads the normalizer its request was served from (`reading`, ADR 0027).
 """
 
 from __future__ import annotations
@@ -22,13 +22,17 @@ from psycopg.rows import tuple_row
 from .packet import clean_text, clean_text_v4
 
 # Bump whenever clean_text() output can change; embedding and extractor generations include it. Since PHASE-66 part 3
-# the default's name: the normalizer in force is `active()`.
-NORMALIZER_VERSION = "clean-v3"
+# the default's name: the normalizer in force is `active()`. Promoted to `clean-v4` in PHASE-76 (2026-11-30).
+NORMALIZER_VERSION = "clean-v4"
 DEFAULT_NORMALIZER = NORMALIZER_VERSION
-# Every normalizer NMOS_NORMALIZER may select, with its cleaner. Their rows are kept side by side (`retention.prune_text`
-# prunes only other normalizers'), and a switch among them re-derives nothing a model wrote (`generations.classify`:
-# `carry`).
-CLEANERS: dict[str, Callable[[str], str]] = {"clean-v3": clean_text, "clean-v4": clean_text_v4}
+# Frozen fallback for historical traces recorded before `recall_options["normalizer"]` existed (ADR 0027):
+# decoupling LEGACY_NORMALIZER from DEFAULT_NORMALIZER guarantees old clean-v3 traces always replay under clean-v3
+# even after DEFAULT_NORMALIZER advances to clean-v4 (PHASE-76).
+LEGACY_NORMALIZER = "clean-v3"
+# Every normalizer NMOS_NORMALIZER may select, with its cleaner (the first is the default). Their rows are kept side by
+# side (`retention.prune_text` prunes only other normalizers'), and a switch among them re-derives nothing a model wrote
+# (`generations.classify`: `carry`).
+CLEANERS: dict[str, Callable[[str], str]] = {"clean-v4": clean_text_v4, "clean-v3": clean_text}
 NORMALIZERS = tuple(CLEANERS)
 
 _configured = DEFAULT_NORMALIZER  # the process's setting (`use`), as each entry point reads it at startup
@@ -51,8 +55,8 @@ def active() -> str:
 @contextlib.contextmanager
 def reading(normalizer: str | None) -> Iterator[str]:
     """Read as `normalizer` within the block (a replay of a request served under it, ADR 0027); None or an unknown
-    name reads the default, which is what every request recorded before the setting was served from."""
-    token = _reading.set(normalizer if normalizer in CLEANERS else DEFAULT_NORMALIZER)
+    name reads `LEGACY_NORMALIZER` (`clean-v3`), which is what every request recorded before the setting was served from."""
+    token = _reading.set(normalizer if normalizer in CLEANERS else LEGACY_NORMALIZER)
     try:
         yield _reading.get()  # type: ignore[misc]
     finally:
