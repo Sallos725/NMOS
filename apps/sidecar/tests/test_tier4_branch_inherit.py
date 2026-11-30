@@ -45,7 +45,7 @@ class Model:
 
     def __call__(self, system: str, user: str) -> tuple[dict, str]:
         self.calls += 1
-        if system in (summaries.SCENE_PROMPT, summaries.STORY_PROMPT):
+        if system in (summaries.SCENE_PROMPT, summaries.ARC_PROMPT, summaries.STORY_PROMPT):
             return summary_stub(system, user)
         out, raw = fake_complete(system, user)
         target = user.split("TARGET", 1)[1]

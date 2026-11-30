@@ -361,6 +361,27 @@ def _plan_summaries(c: _Copier) -> None:
         c.planned.append((r["created_at"], "scene_summaries", scene(r)))
     if not scenes:
         return
+    arcs = c.conn.execute(
+        "SELECT * FROM summary WHERE conversation_id = %s AND level = 'arc' AND discarded_at IS NULL"
+        " AND cardinality(members) > 0 AND members <@ %s::uuid[] ORDER BY created_at, id",
+        (p.origin, list(ids))).fetchall()
+    for r in arcs:
+        ids[r["id"]] = uuid7()
+
+    def arc(r: dict[str, Any]) -> Callable[[datetime], bool]:
+        def write(at: datetime) -> bool:
+            if not all(m in written for m in r["members"]):
+                return False
+            members = [ids[m] for m in r["members"]]
+            if not c.insert("summary", {**common(r, at), "id": ids[r["id"]], "window_key": members_key(members),
+                                        "members": members}):
+                return False
+            written.add(r["id"])
+            return True
+        return write
+
+    for r in arcs:
+        c.planned.append((r["created_at"], "arc_summaries", arc(r)))
     stories = c.conn.execute(
         "SELECT * FROM summary WHERE conversation_id = %s AND level = 'story' AND discarded_at IS NULL"
         " AND cardinality(members) > 0 AND members <@ %s::uuid[] ORDER BY created_at, id",

@@ -47,11 +47,14 @@ log = logging.getLogger("nmos.summaries")
 VERSION = "summarize-v3"  # v2: OPEN SECRETS in the prompt, checked when read (PHASE-12 Q3); v3: late secrets, story
 WINDOW = 8  # turns per scene (PHASE-12 Q1)
 LAG = 4  # replied turns after a window before it is summarized: the last turns still change
+ARC_SIZE = 5  # consecutive complete scenes per immutable arc rollup (40 turns/arc, PHASE-78 W2-4 K35)
 MESSAGE_CHARS = 6000  # normalized chars of each message the model sees, as extraction's target turn: the default; a
 #                        generation's own is its spec's `message_chars` (`NMOS_EXTRACT_TARGET_CHARS`, PHASE-62 S1b)
 MIN_CONTENT_CHARS = 12
 SCENE_CHARS = 1200  # a stored scene summary's cap
+ARC_CHARS = 1800  # a stored arc summary's cap (PHASE-78 W2-4)
 STORY_CHARS = 2400
+STORY_INPUT_CHARS = 24000  # hard cap on total arc+scene text fed to story_prompt (PHASE-78 K35)
 OPEN_SECRETS = 12  # listed in a summary's prompt, newest first
 # Secrets stated up to this many turns after a window can be about it: a character's knowledge of an event is often
 # extracted a few turns after the event (Phase 12 step 5: one and five turns after, on the owner's chat). A summary
@@ -95,6 +98,19 @@ object or act it is about: the story is read with the characters it is kept from
 
 Answer with JSON only: {"summary": "..."}"""
 
+ARC_PROMPT = """You summarize one story arc of a role-play chat for its long-term memory, from consecutive scene
+summaries given in order.
+
+Keep what shapes the longer story: the key events in order, character arrivals and departures, major changes in
+relationships, possessions, locations or status, and unresolved promises or goals. Plain past-tense narration in the
+language of the chat, at most 6 sentences. Only what the scenes say: no guesses, no judgments, no formatting.
+
+If OPEN SECRETS are listed, each is something the characters it is kept from do not know. Never write a secret's
+content, not even in other words or as a hint, and leave out the object or act it is about: the arc summary is read
+with those characters present.
+
+Answer with JSON only: {"summary": "..."}"""
+
 
 @dataclass(frozen=True)
 class Window:
@@ -102,6 +118,16 @@ class Window:
     first_turn: int
     last_turn: int
     members: tuple[UUID, ...]  # member revisions, oldest first
+    key: str
+
+
+@dataclass(frozen=True)
+class ArcChunk:
+    """One complete block of ARC_SIZE consecutive scene summaries rolled up into an immutable arc (PHASE-78)."""
+    index: int
+    first_turn: int
+    last_turn: int
+    members: tuple[UUID, ...]  # ARC_SIZE scene summary ids, oldest first
     key: str
 
 
@@ -208,18 +234,57 @@ def _scenes(conn: psycopg.Connection, conv: UUID, key: str, ws: list[Window],
     return {r["window_key"]: r for r in rows}
 
 
+def _arc_chunks(scenes: list[dict[str, Any]]) -> list[ArcChunk]:
+    """Each complete block of ARC_SIZE consecutive scene windows whose scene summaries all exist (PHASE-78)."""
+    chunks: list[ArcChunk] = []
+    n_blocks = len(scenes) // ARC_SIZE
+    for idx in range(n_blocks):
+        block = scenes[idx * ARC_SIZE : (idx + 1) * ARC_SIZE]
+        if not all(x["summary"] is not None for x in block):
+            continue
+        mids = tuple(x["summary"]["id"] for x in block)
+        first = block[0]["summary"]["first_turn"]
+        last = block[-1]["summary"]["last_turn"]
+        chunks.append(
+            ArcChunk(
+                index=idx,
+                first_turn=block[0]["window"].first_turn if first is None else first,
+                last_turn=block[-1]["window"].last_turn if last is None else last,
+                members=mids,
+                key=members_key(mids),
+            )
+        )
+    return chunks
+
+
+def _arcs(conn: psycopg.Connection, conv: UUID, key: str, chunks: list[ArcChunk],
+          known_at: datetime | None = None, fallback: bool = True) -> dict[str, dict[str, Any]]:
+    """The arc summary each complete block of ARC_SIZE scenes is served by, by window key (PHASE-78)."""
+    if not chunks:
+        return {}
+    rows = conn.execute(
+        "SELECT DISTINCT ON (s.window_key) " + _COLUMNS_S + " FROM summary s"
+        " JOIN projection_generation g ON g.key = s.generation"
+        " WHERE s.conversation_id = %(conv)s AND s.level = 'arc' AND s.window_key = ANY(%(keys)s) AND " + _SERVES
+        + " AND " + _AS_OF_Q.replace("%s", "%(at)s") + " ORDER BY s.window_key, " + _PREFER
+        + ", s.created_at DESC, s.id DESC",
+        {"conv": conv, "keys": [ch.key for ch in chunks], "key": key, "fallback": fallback, "at": known_at}).fetchall()
+    return {r["window_key"]: r for r in rows}
+
+
 def _story(conn: psycopg.Connection, conv: UUID, key: str, have: list[UUID],
            known_at: datetime | None = None, fallback: bool = True) -> dict[str, Any] | None:
-    """The newest story made only from these scene summaries. A story is written each time a window is summarized,
-    so a long chat has hundreds: the database picks the one. Per generation the newest; of those (PHASE-57 A2) the
-    one made from the most scenes, `key`'s first, then the most recently activated generation's."""
+    """The newest story made only from current scene and/or arc summaries (`have`). Per generation the newest; of those
+    (PHASE-57 A2, PHASE-78) the one covering the most scenes (`coverage->>'scenes'`, else `cardinality(members)`),
+    `key`'s first, then the most recently activated generation's."""
     row = conn.execute(
         "SELECT * FROM (SELECT DISTINCT ON (s.generation) " + _COLUMNS_S + ", g.activated_at AS served_by_at"
         " FROM summary s JOIN projection_generation g ON g.key = s.generation"
         " WHERE s.conversation_id = %(conv)s AND s.level = 'story' AND cardinality(s.members) > 0"
         " AND s.members <@ %(have)s::uuid[] AND " + _SERVES + " AND " + _AS_OF_Q.replace("%s", "%(at)s")
         + " ORDER BY s.generation, s.created_at DESC, s.id DESC) t"
-        " ORDER BY cardinality(t.members) DESC, t.generation = %(key)s DESC, t.served_by_at DESC LIMIT 1",
+        " ORDER BY coalesce((t.coverage->>'scenes')::int, cardinality(t.members)) DESC,"
+        " t.generation = %(key)s DESC, t.served_by_at DESC, t.created_at DESC LIMIT 1",
         {"conv": conv, "have": list(have), "key": key, "fallback": fallback, "at": known_at}).fetchone()
     if row is not None:
         row.pop("served_by_at")
@@ -230,21 +295,48 @@ def current(conn: psycopg.Connection, conv: UUID, head: UUID, key: str | None,
             secrets: list[dict[str, Any]] | None = None, upto: int | None = None,
             known_at: datetime | None = None, present: frozenset[str] = frozenset(),
             fallback: bool = True, *, include_story: bool = True) -> dict[str, Any]:
-    """What the head's summaries are: each due window with its current summary (or None), and the newest story made
-    only from current scene summaries (it may not cover the newest windows yet). With the head's `secrets`
-    (facts.memory_view), each summary that repeats one still kept from someone is marked `held`: no packet may use
-    it. `upto` and `known_at` read them as an earlier request saw them (ADR 0027 replay). A window `key` has not
-    summarized is served by an earlier summarizer's summary of it (PHASE-57 A2) unless `fallback` is off."""
+    """What the head's summaries are: each due scene window with its current summary (or None), each complete block of
+    ARC_SIZE scenes with its immutable arc summary (PHASE-78), and the newest story made only from current scene/arc
+    summaries (it may not cover the newest windows yet). With the head's `secrets` (facts.memory_view), each summary
+    that repeats one still kept from someone is marked `held`: no packet may use it. `upto` and `known_at` read them
+    as an earlier request saw them (ADR 0027 replay). A window `key` has not summarized is served by an earlier
+    summarizer's summary of it (PHASE-57 A2) unless `fallback` is off."""
     ws = windows(conn, head, upto=upto) if key else []
     by_key = _scenes(conn, conv, key, ws, known_at, fallback) if key else {}
     scenes = [{"window": w, "summary": by_key.get(w.key)} for w in ws]
     ids = [s["summary"]["id"] for s in scenes if s["summary"]]
-    story = _story(conn, conv, key, ids, known_at, fallback) if (ids and include_story) else None
+    chunks = _arc_chunks(scenes) if key else []
+    arcs_by_key = _arcs(conn, conv, key, chunks, known_at, fallback) if (key and chunks) else {}
+    arcs = [{"chunk": ch, "summary": arcs_by_key.get(ch.key)} for ch in chunks]
+    arc_ids = [a["summary"]["id"] for a in arcs if a["summary"]]
+    have_ids = ids + arc_ids
+    story = _story(conn, conv, key, have_ids, known_at, fallback) if (have_ids and include_story) else None
     for x in scenes:
         x["held"] = held(x["summary"], secrets, present) if x["summary"] and secrets else []
-    return {"scenes": scenes, "story": story, "due": len(ws), "done": len(ids),
-            "story_current": bool(story) and len(story["members"]) == len(ids) == len(ws),
-            "story_held": held(story, secrets, present) if story and secrets else []}
+    for a in arcs:
+        a["held"] = held(a["summary"], secrets, present) if a["summary"] and secrets else []
+    arcs_due = len(ws) // ARC_SIZE
+    expected_members: list[UUID] = []
+    if ids and len(ids) == len(ws) and len(arcs) == arcs_due and len(arc_ids) == arcs_due:
+        tail_ids = [s["summary"]["id"] for s in scenes[arcs_due * ARC_SIZE :]]
+        expected_members = arc_ids + tail_ids
+    story_current = (
+        bool(story)
+        and bool(expected_members)
+        and [str(m) for m in story["members"]] == [str(m) for m in expected_members]
+    )
+    return {
+        "scenes": scenes,
+        "arcs": arcs,
+        "story": story,
+        "due": len(ws),
+        "done": len(ids),
+        "arcs_due": arcs_due,
+        "arcs_done": len(arc_ids),
+        "story_members": expected_members,
+        "story_current": story_current,
+        "story_held": held(story, secrets, present) if story and secrets else [],
+    }
 
 
 _HELD_LOCK = threading.Lock()
@@ -389,6 +481,10 @@ def inspect(conn: psycopg.Connection, conv: UUID, head: UUID, key: str,
         x.update(why(x["summary"]), job=jobs.get(("scene", w.key)),
                  changed=x["summary"] is None and w.first_turn in earlier,
                  older=x["summary"] is not None and x["summary"]["generation"] != key)  # PHASE-57 A2
+    for a in view.get("arcs") or []:
+        ch = a["chunk"]
+        a.update(why(a["summary"]), job=jobs.get(("arc", ch.key)), changed=False,
+                 older=a["summary"] is not None and a["summary"]["generation"] != key)
     story = view["story"]
     view["story_why"] = {**why(story), "older": story is not None and story["generation"] != key}
     # The story job that matters: one for the story that would replace the shown one, or the only one there is.
@@ -450,51 +546,83 @@ _CURRENT = (
     " f AS (SELECT min(am.turn) AS t FROM active_membership am JOIN source_revision sr ON sr.id = am.source_revision_id"
     " JOIN source_object so ON so.id = sr.source_object_id WHERE am.commit_id = %(head)s"
     " AND so.conversation_id = (SELECT id FROM c) AND so.host_logical_id = ANY(%(ctx)s) AND " + _UPTO.format("am.") + "),"
-    " scenes AS (SELECT DISTINCT ON (w.i) s.id, s.level, s.first_turn, s.last_turn, (w.i + 1) * %(w)s - 1 AS window_last"
+    " scenes AS (SELECT DISTINCT ON (w.i) s.id, s.level, s.first_turn, s.last_turn, w.i AS scene_idx,"
+    " (w.i + 1) * %(w)s - 1 AS window_last"
     " FROM summary s JOIN w ON s.members = w.members JOIN projection_generation g ON g.key = s.generation"
     " WHERE s.conversation_id = (SELECT id FROM c) AND " + _SERVES + " AND s.level = 'scene' AND " + _AS_OF_S
-    + " ORDER BY w.i, " + _PREFER + ", s.created_at DESC, s.id DESC)"
+    + " ORDER BY w.i, " + _PREFER + ", s.created_at DESC, s.id DESC),"
+    " arc_groups AS (SELECT scene_idx / %(arc_n)s AS ai, array_agg(id ORDER BY scene_idx) AS members"
+    " FROM scenes GROUP BY 1 HAVING count(*) = %(arc_n)s),"
+    " arcs AS (SELECT DISTINCT ON (ag.ai) s.id, s.level, s.first_turn, s.last_turn,"
+    " (ag.ai + 1) * %(arc_n)s * %(w)s - 1 AS window_last"
+    " FROM summary s JOIN arc_groups ag ON s.members = ag.members JOIN projection_generation g ON g.key = s.generation"
+    " WHERE s.conversation_id = (SELECT id FROM c) AND " + _SERVES + " AND s.level = 'arc' AND " + _AS_OF_S
+    + " ORDER BY ag.ai, " + _PREFER + ", s.created_at DESC, s.id DESC),"
+    " valid_members AS (SELECT id FROM scenes UNION ALL SELECT id FROM arcs)"
     " SELECT id::text, level, first_turn, last_turn, window_last, NULL::text AS text, NULL::jsonb AS coverage,"
-    " (SELECT t FROM f) AS before FROM scenes UNION ALL (SELECT t.id::text, t.level, t.first_turn, t.last_turn, NULL,"
+    " (SELECT t FROM f) AS before FROM scenes"
+    " UNION ALL SELECT id::text, level, first_turn, last_turn, window_last, NULL::text AS text, NULL::jsonb AS coverage,"
+    " NULL FROM arcs"
+    " UNION ALL (SELECT t.id::text, t.level, t.first_turn, t.last_turn, NULL,"
     " t.text, t.coverage, NULL FROM (SELECT DISTINCT ON (s.generation) s.*, g.activated_at AS served_by_at"
     " FROM summary s JOIN projection_generation g ON g.key = s.generation"
     " WHERE s.conversation_id = (SELECT id FROM c) AND " + _SERVES + " AND s.level = 'story'"
-    " AND cardinality(s.members) > 0 AND s.members <@ ARRAY(SELECT id FROM scenes) AND " + _AS_OF_S
+    " AND cardinality(s.members) > 0 AND s.members <@ ARRAY(SELECT id FROM valid_members) AND " + _AS_OF_S
     + " ORDER BY s.generation, s.created_at DESC, s.id DESC) t"
-    " ORDER BY cardinality(t.members) DESC, t.generation = %(key)s DESC, t.served_by_at DESC LIMIT 1)")
+    " ORDER BY coalesce((t.coverage->>'scenes')::int, cardinality(t.members)) DESC,"
+    " t.generation = %(key)s DESC, t.served_by_at DESC, t.created_at DESC LIMIT 1)")
 
 
 def packet_lines(conn: psycopg.Connection, head: UUID, key: str, secrets: list[dict[str, Any]], query: str,
                  in_context: set[str], upto: int | None = None, known_at: datetime | None = None,
                  present: frozenset[str] = frozenset(),
-                 hidden_entries: list[dict[str, Any]] | None = None) -> list[Line]:
-    """What a request offers <Story> (ADR 0043): the story so far, and the scene summary the message is about among
-    windows that begin before the prompt's own messages (`in_context`, host ids): one the prompt holds only in part
-    counts too, since a trim's cut can fall inside a window and its earlier turns are told nowhere else. A summary
-    that repeats a secret still kept from someone is never offered (PHASE-12 Q3). The same choice as `current`, made
-    for the request path: one query finds the current summaries, and only what it would offer is checked against the
-    secrets."""
-    rows = conn.execute(_CURRENT, {"w": WINDOW, "lag": LAG, "head": head, "key": key, "at": known_at, "upto": upto,
-                                   "ctx": list(in_context), "fallback": True}).fetchall()
+                 hidden_entries: list[dict[str, Any]] | None = None,
+                 *, mask_sentences: bool = False) -> list[Line]:
+    """What a request offers <Story> (ADR 0043, PHASE-78): the story so far, and the scene summary (or under
+    `mask_sentences`, an arc fallback when no scene matches) the message is about among windows that begin before the
+    prompt's own messages (`in_context`, host ids). A summary written before a late secret (`unlisted`) is always held.
+    Under `mask_sentences=True` (`packet-v22`, K30), multi-sentence summaries strip only leaking sentences instead of
+    blacking out `<Story>` while guaranteeing `leaks(cleaned, secrets, present) == []`; if 0 safe sentences remain,
+    the summary is held as before."""
+    rows = conn.execute(_CURRENT, {"w": WINDOW, "lag": LAG, "arc_n": ARC_SIZE, "head": head, "key": key,
+                                   "at": known_at, "upto": upto, "ctx": list(in_context), "fallback": True}).fetchall()
     scenes = [x for x in rows if x["level"] == "scene"]
+    arcs = [x for x in rows if x["level"] == "arc"]
     story = next((x for x in rows if x["level"] == "story"), None)
     before_turn = scenes[0]["before"] if scenes else None
 
-    def usable(row: dict[str, Any]) -> bool:
-        if row["level"] == "scene":  # its text and coverage are read only when it would be offered
+    def usable(row: dict[str, Any]) -> dict[str, Any] | None:
+        if row["level"] in ("scene", "arc"):  # text and coverage are read only when offered
             row.update(conn.execute("SELECT text, coverage FROM summary WHERE id = %s::uuid", (row["id"],)).fetchone())
         if not row["text"]:
-            return False
-        if secrets and held(row, secrets, present):
-            if hidden_entries is not None:
-                hidden_entries.append(hidden_entry("summary", {"summary": str(row["id"])},
-                                                   row["last_turn"], "secret_gate"))
-            return False
-        return True
+            return None
+        if secrets:
+            if not mask_sentences or held is not _ORIG_HELD:
+                if held(row, secrets, present):
+                    if hidden_entries is not None:
+                        hidden_entries.append(hidden_entry("summary", {"summary": str(row["id"])},
+                                                           row["last_turn"], "secret_gate"))
+                    return None
+            else:
+                if unlisted(row, secrets):
+                    if hidden_entries is not None:
+                        hidden_entries.append(hidden_entry("summary", {"summary": str(row["id"])},
+                                                           row["last_turn"], "secret_gate"))
+                    return None
+                cleaned, leaked = mask_leaks(row["text"], secrets, present)
+                if leaked:
+                    if cleaned:
+                        return {**row, "text": cleaned}
+                    if hidden_entries is not None:
+                        hidden_entries.append(hidden_entry("summary", {"summary": str(row["id"])},
+                                                           row["last_turn"], "secret_gate"))
+                    return None
+        return row
 
     out: list[Line] = []
-    if story and usable(story):
-        out.append(summary_line("story", story))
+    if story and (served_story := usable(story)) is not None:
+        out.append(summary_line("story", served_story))
+    scene_added = False
     if query.strip() and scenes:
         asked, grams = _grams(query), _scene_grams(conn, scenes)
         scored = sorted(((_overlap(asked, grams[x["id"]]), x["last_turn"], x) for x in scenes
@@ -504,8 +632,22 @@ def packet_lines(conn: psycopg.Connection, head: UUID, key: str, secrets: list[d
         for score, _, x in scored:
             if score < SCENE_MIN:
                 break
-            if usable(x):
-                out.append(summary_line("scene", x))
+            if (served := usable(x)) is not None:
+                out.append(summary_line("scene", served))
+                scene_added = True
+                break
+    if mask_sentences and not scene_added and query.strip() and arcs:
+        asked, grams = _grams(query), _scene_grams(conn, arcs)
+        arc_span = ARC_SIZE * WINDOW
+        scored_arcs = sorted(((_overlap(asked, grams[x["id"]]), x["last_turn"], x) for x in arcs
+                              if grams.get(x["id"]) and (before_turn is None
+                                                         or x["window_last"] - arc_span + 1 < before_turn)),
+                             key=lambda t: (t[0], t[1]), reverse=True)
+        for score, _, x in scored_arcs:
+            if score < SCENE_MIN:
+                break
+            if (served := usable(x)) is not None:
+                out.append(summary_line("arc", served))
                 break
     return out
 
@@ -522,9 +664,16 @@ def _scene_job(conv: UUID, key: str, w: Window, priority: int, again: str = "") 
                    "last_turn": w.last_turn}), priority)
 
 
+def _arc_job(conv: UUID, key: str, ch: ArcChunk, priority: int, again: str = "") -> tuple:
+    return ("summarize", f"summarize:{key}:{conv}:arc:{ch.key}{again}", conv,
+            Jsonb({"generation": key, "level": "arc", "window_key": ch.key,
+                   "members": [str(i) for i in ch.members],
+                   "first_turn": ch.first_turn, "last_turn": ch.last_turn}), priority)
+
+
 def schedule(conn: psycopg.Connection, conv: UUID, head: UUID, key: str, full: bool = True,
              priority: int = LIVE_PRIORITY, since: int | None = None) -> int:
-    """Queue the due windows that have no summary, and the story once every due window has one. Idempotent.
+    """Queue the due windows that have no summary, and the arcs/story once due windows are ready. Idempotent.
 
     `full=False` (an append of the messages from position `since` on) looks only at the windows it can have made due:
     an append changes no earlier window, but a long one can complete several. Any other commit, and a generation's
@@ -551,17 +700,40 @@ def _again(missing: list[dict[str, Any]]) -> str:
     return ":" + members_key(sorted(secret_key(s) for s in missing))[:12] if missing else ""
 
 
+def schedule_arcs(conn: psycopg.Connection, conv: UUID, head: UUID, key: str, priority: int = LIVE_PRIORITY,
+                  secrets: list[dict[str, Any]] | None = None, *, view: dict[str, Any] | None = None) -> int:
+    """Queue immutable arc summaries for any complete ARC_SIZE scene blocks missing one or written before a late
+    secret (`unlisted`). Idempotent (PHASE-78)."""
+    v = view if view is not None else current(conn, conv, head, key, include_story=False)
+    rows = []
+    for a in v.get("arcs") or []:
+        if a["summary"] is None:
+            rows.append(_arc_job(conv, key, a["chunk"], priority))
+        elif secrets and (missing := unlisted(a["summary"], secrets)):
+            rows.append(_arc_job(conv, key, a["chunk"], priority, _again(missing)))
+    if rows:
+        with conn.cursor() as cur:
+            cur.executemany(_INSERT, rows)
+    return len(rows)
+
+
 def schedule_story(conn: psycopg.Connection, conv: UUID, head: UUID, key: str, priority: int = LIVE_PRIORITY,
                    secrets: list[dict[str, Any]] | None = None) -> int:
-    """Queue the story of the current scene summaries when every due window has one and no story of them exists, or
-    the one that does was written before a secret it must keep (`unlisted`)."""
+    """Queue missing/stale arcs first, then the story of the current arcs + trailing scenes (or all scenes when
+    fewer than ARC_SIZE scenes are due) when every due scene and arc exists and no current story covers them."""
     view = current(conn, conv, head, key)
     if not view["due"] or view["done"] < view["due"]:
+        return 0
+    if arc_n := schedule_arcs(conn, conv, head, key, priority, secrets, view=view):
+        return arc_n
+    if view["arcs_done"] < view["arcs_due"]:
         return 0
     missing = unlisted(view["story"], secrets) if view["story_current"] and secrets else []
     if view["story_current"] and not missing:
         return 0
-    ids = [s["summary"]["id"] for s in view["scenes"]]
+    ids = view["story_members"]
+    if not ids:
+        return 0
     story_key = members_key(ids)
     conn.execute(_INSERT, ("summarize", f"summarize:{key}:{conv}:story:{story_key}{_again(missing)}", conv,
                            Jsonb({"generation": key, "level": "story", "window_key": story_key,
@@ -571,7 +743,7 @@ def schedule_story(conn: psycopg.Connection, conv: UUID, head: UUID, key: str, p
 
 def schedule_stale(conn: psycopg.Connection, conv: UUID, key: str, priority: int = LIVE_PRIORITY) -> int:
     """Queue the summaries written before a secret they must keep, again with it listed (after an extraction that
-    may have stated one)."""
+    may have stated one): scenes first, then arcs, then the story."""
     row = conn.execute("SELECT head_commit_id FROM conversation WHERE id = %s", (conv,)).fetchone()
     if row is None or row["head_commit_id"] is None:
         return 0
@@ -585,7 +757,13 @@ def schedule_stale(conn: psycopg.Connection, conv: UUID, key: str, priority: int
     if rows:
         with conn.cursor() as cur:
             cur.executemany(_INSERT, rows)
-        return len(rows)  # the story follows once they are written
+        return len(rows)  # arcs and the story follow once they are written
+    arc_rows = [_arc_job(conv, key, a["chunk"], priority, _again(missing)) for a in view.get("arcs") or []
+                if a["summary"] and (missing := unlisted(a["summary"], secrets))]
+    if arc_rows:
+        with conn.cursor() as cur:
+            cur.executemany(_INSERT, arc_rows)
+        return len(arc_rows)
     return schedule_story(conn, conv, head, key, priority, secrets)
 
 
@@ -797,6 +975,75 @@ def leaks(text: str, secrets: list[dict[str, Any]], present: frozenset[str] = fr
     return out
 
 
+_SENT_SPLIT = re.compile(
+    r'(?<=[.!?])\s+'
+    r'|(?<=[.!?]["\'”’)\]])\s+'
+    r'|(?<=[。！？])(?![」』"\'”’)\]])\s*'
+    r'|(?<=[。！？][」』"\'”’)\]])\s*'
+    r'|\n+'
+)
+
+
+def split_sentences(text: str) -> list[str]:
+    """Split summary prose into non-empty sentences (KO/EN/JA + newlines) for K30 sentence-level secret masking."""
+    if not text or not text.strip():
+        return []
+    return [s.strip() for s in _SENT_SPLIT.split(text.strip()) if s.strip()]
+
+
+def mask_leaks(
+    text: str,
+    secrets: list[dict[str, Any]],
+    present: frozenset[str] = frozenset(),
+) -> tuple[str, list[dict[str, Any]]]:
+    """Strip only sentences that repeat a kept secret (PHASE-78 K30), guaranteeing `leaks(cleaned, secrets, present) == []`.
+
+    Returns `(cleaned_text, leaked_secrets)`. Clean text returns `(text, [])` with no regex split. If every sentence
+    leaks (including single-sentence summaries) or cross-sentence fragments drain all sentences, returns `("", leaked)`.
+    """
+    if not text or not secrets:
+        return text, []
+    whole = leaks(text, secrets, present)
+    if not whole:
+        return text, []
+    sents = split_sentences(text)
+    if len(sents) <= 1:
+        return "", whole
+    kept = [s for s in sents if not leaks(s, secrets, present)]
+    while kept:
+        cleaned = " ".join(kept)
+        still = leaks(cleaned, secrets, present)
+        if not still:
+            return cleaned, whole
+        worst_idx = max(
+            range(len(kept)),
+            key=lambda i: max(leak_score(sec, kept[i]) for sec in still),
+        )
+        kept.pop(worst_idx)
+    return "", whole
+
+
+def _sanitize_inputs(items: list[dict[str, Any]], secrets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sanitize scene/arc summaries before feeding them into arc_prompt or story_prompt (PHASE-78 K30).
+
+    Uses sentence-level masking at LEAK_NEAR (for all kept-from characters) so non-leaking sentences survive into
+    rollups; falls back to the placeholder only when 0 safe sentences remain.
+    """
+    if not secrets:
+        return items
+    everyone = frozenset(norm(n) for s in secrets if s.get("open") for n in s["open"])
+    out = []
+    for item in items:
+        cleaned, leaked = mask_leaks(item["text"], secrets, everyone)
+        if not leaked:
+            out.append(item)
+        elif cleaned:
+            out.append({**item, "text": cleaned})
+        else:
+            out.append({**item, "text": "(left out: it repeats a secret)"})
+    return out
+
+
 def secrets_block(secrets: list[dict[str, Any]]) -> list[str]:
     if not secrets:
         return []
@@ -812,9 +1059,52 @@ def scene_prompt(rows: list[dict[str, Any]], w: Window, secrets: list[dict[str, 
     return "\n".join(lines)
 
 
-def story_prompt(scenes: list[dict[str, Any]], secrets: list[dict[str, Any]] | None = None) -> str:
-    return "\n".join(secrets_block(secrets or []) + ["SCENES:", ""]
-                     + [f"[turns {s['first_turn']}–{s['last_turn']}] {s['text']}" for s in scenes])
+def arc_prompt(scenes: list[dict[str, Any]], secrets: list[dict[str, Any]] | None = None) -> str:
+    """Prompt rolling ARC_SIZE consecutive scene summaries into one immutable arc summary (PHASE-78)."""
+    return "\n".join(
+        secrets_block(secrets or [])
+        + ["SCENES:", ""]
+        + [f"[turns {s['first_turn']}–{s['last_turn']}] {s['text']}" for s in scenes]
+    )
+
+
+def story_prompt(
+    scenes: list[dict[str, Any]],
+    secrets: list[dict[str, Any]] | None = None,
+    *,
+    max_chars: int | None = STORY_INPUT_CHARS,
+) -> str:
+    """Build the story-so-far prompt from scenes or hierarchical arcs + trailing scenes, bounded by `max_chars` (K35)."""
+    has_arcs = any(s.get("level") == "arc" for s in scenes)
+    header = "ARCS AND SCENES:" if has_arcs else "SCENES:"
+    lines = [f"[turns {s['first_turn']}–{s['last_turn']}] {s['text']}" for s in scenes]
+    if max_chars is not None and max_chars > 0 and sum(len(x) + 1 for x in lines) > max_chars:
+        marker = "... (earlier arcs omitted for length)"
+        # Always preserve the newest entries; keep the earliest origin entry when space permits.
+        first_line = lines[0] if len(lines) > 1 else ""
+        reserve_first = (len(first_line) + len(marker) + 2) if first_line else 0
+        budget = max_chars - reserve_first if max_chars > reserve_first + 200 else max_chars
+        tail: list[str] = []
+        used = 0
+        start_idx = 1 if (first_line and budget < max_chars) else 0
+        for line in reversed(lines[start_idx:]):
+            cost = len(line) + 1
+            if tail and used + cost > budget:
+                break
+            if not tail and cost > budget:
+                tail.append(_cut(line, max(60, budget)))
+                used += len(tail[-1]) + 1
+                break
+            tail.append(line)
+            used += cost
+        tail.reverse()
+        if start_idx == 1 and len(tail) < len(lines) - 1:
+            lines = [first_line, marker, *tail]
+        elif start_idx == 1:
+            lines = [first_line, *tail]
+        else:
+            lines = [marker, *tail] if len(tail) < len(lines) else tail
+    return "\n".join(secrets_block(secrets or []) + [header, ""] + lines)
 
 
 def _insert(conn: psycopg.Connection, conv: UUID, gen: Generation, level: str, window_key: str, members: list[UUID],
@@ -891,30 +1181,66 @@ def process(conn: psycopg.Connection, job: dict[str, Any], complete: Callable[[s
                     usage)
         log.info("summarized scene conversation=%s turns=%d-%d chars=%d", conv, w.first_turn, w.last_turn, len(text))
         with conn.transaction():
+            queued_arcs = schedule_arcs(conn, conv, head, gen.key, job["priority"], secrets)
+            if not queued_arcs:
+                schedule_story(conn, conv, head, gen.key, job["priority"], secrets)
+        return "done"
+    if payload["level"] == "arc":
+        view = current(conn, conv, head, gen.key, include_story=False)
+        entry = next((a for a in view.get("arcs") or [] if a["chunk"].key == payload["window_key"]), None)
+        if entry is None or [str(i) for i in entry["chunk"].members] != payload.get("members"):
+            return "obsolete"  # a scene inside this arc changed; a newer arc job covers it
+        ch = entry["chunk"]
+        secrets = head_secrets(conn, head)
+        old = _arcs(conn, conv, gen.key, [ch], fallback=False).get(ch.key)
+        if old is not None and not unlisted(old, secrets):
+            with conn.transaction():
+                schedule_story(conn, conv, head, gen.key, job["priority"], secrets)
+            return "done"
+        scene_by_id = {s["summary"]["id"]: s["summary"] for s in view["scenes"] if s["summary"]}
+        block_scenes = [scene_by_id[mid] for mid in ch.members if mid in scene_by_id]
+        if len(block_scenes) != len(ch.members):
+            return "obsolete"
+        kept = window_secrets(secrets, ch.last_turn)
+        if not any((s.get("text") or "").strip() for s in block_scenes):
+            text, raw, usage = "", "", NO_CALL
+        else:
+            told = _sanitize_inputs(block_scenes, secrets)
+            parsed, raw, usage = metered(complete, ARC_PROMPT, arc_prompt(told, kept))
+            text = reply_text(parsed, ARC_CHARS)
+        with conn.transaction():
+            if old is not None:
+                conn.execute("UPDATE summary SET discarded_at = now() WHERE id = %s", (old["id"],))
+            _insert(conn, conv, gen, "arc", ch.key, list(ch.members), ch.first_turn, ch.last_turn,
+                    text, raw, {"scenes": len(block_scenes), "secrets": [secret_key(s) for s in kept]}, usage)
+        log.info("summarized arc conversation=%s turns=%d-%d scenes=%d chars=%d",
+                 conv, ch.first_turn, ch.last_turn, len(block_scenes), len(text))
+        with conn.transaction():
             schedule_story(conn, conv, head, gen.key, job["priority"], secrets)
         return "done"
     view = current(conn, conv, head, gen.key)
-    ids = [s["summary"]["id"] for s in view["scenes"] if s["summary"]]
-    if view["done"] < view["due"] or [str(i) for i in ids] != payload["members"]:
-        return "obsolete"  # the scenes changed; a newer story job covers them
+    ids = view["story_members"]
+    if view["done"] < view["due"] or view["arcs_done"] < view["arcs_due"] or [str(i) for i in ids] != payload["members"]:
+        return "obsolete"  # the scenes or arcs changed; a newer story job covers them
     secrets = head_secrets(conn, head)
     if view["story_current"] and not unlisted(view["story"], secrets):
         return "done"
-    scenes = [s["summary"] for s in view["scenes"]]
-    kept = window_secrets(secrets, scenes[-1]["last_turn"])
-    # A scene that repeats a secret gives the story nothing of its text (it would pass the secret on); its turns stay
-    # in the story's range, told by the scenes around them.
-    # The bar is LEAK_NEAR, as a scene is checked where one it is kept from is present: the story is read in every
-    # scene, so a secret its scene told in other words would reach it.
-    everyone = frozenset(norm(n) for s in secrets if s.get("open") for n in s["open"])
-    told = [{**s, "text": "(left out: it repeats a secret)"} if leaks(s["text"], secrets, everyone) else s
-            for s in scenes]
+    all_scenes = [s["summary"] for s in view["scenes"]]
+    arcs = [a["summary"] for a in view["arcs"]]
+    tail_scenes = all_scenes[len(arcs) * ARC_SIZE :]
+    story_inputs = arcs + tail_scenes
+    kept = window_secrets(secrets, all_scenes[-1]["last_turn"])
+    told = _sanitize_inputs(story_inputs, secrets)
     parsed, raw, usage = metered(complete, STORY_PROMPT, story_prompt(told, kept))
     text = reply_text(parsed, STORY_CHARS)
+    cov_meta: dict[str, Any] = {"scenes": len(all_scenes), "secrets": [secret_key(s) for s in kept]}
+    if arcs:
+        cov_meta["arcs"] = len(arcs)
+        cov_meta["tail_scenes"] = len(tail_scenes)
     with conn.transaction():
         conn.execute("UPDATE summary SET discarded_at = now() WHERE conversation_id = %s AND generation = %s"
                      " AND level = 'story' AND window_key = %s AND discarded_at IS NULL", (conv, gen.key, payload["window_key"]))
-        _insert(conn, conv, gen, "story", payload["window_key"], ids, scenes[0]["first_turn"], scenes[-1]["last_turn"],
-                text, raw, {"scenes": len(scenes), "secrets": [secret_key(s) for s in kept]}, usage)
-    log.info("summarized story conversation=%s scenes=%d chars=%d", conv, len(scenes), len(text))
+        _insert(conn, conv, gen, "story", payload["window_key"], ids, all_scenes[0]["first_turn"], all_scenes[-1]["last_turn"],
+                text, raw, cov_meta, usage)
+    log.info("summarized story conversation=%s scenes=%d arcs=%d chars=%d", conv, len(all_scenes), len(arcs), len(text))
     return "done"
