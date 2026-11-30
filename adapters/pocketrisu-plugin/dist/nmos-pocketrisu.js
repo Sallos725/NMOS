@@ -19,7 +19,7 @@
 "use strict";
 (() => {
   // src/build.ts
-  var PLUGIN_BUILD = true ? "nmos-build:ee18b12c221c".replace("nmos-build:", "") : "dev";
+  var PLUGIN_BUILD = true ? "nmos-build:d3078b70cda7".replace("nmos-build:", "") : "dev";
 
   // src/canonical.ts
   function normalizeText(value) {
@@ -4087,34 +4087,6 @@ ${GUARD_LINE}` : "";
     }
   }
 
-  // src/parser-form.ts
-  function parserDraft(text2) {
-    if (!text2.trim()) return { ok: false, error: "blank" };
-    let spec;
-    try {
-      spec = JSON.parse(text2);
-    } catch {
-      return { ok: false, error: "json" };
-    }
-    if (!spec || typeof spec !== "object" || Array.isArray(spec) || !("rules" in spec) || !Array.isArray(spec.rules) || spec.rules.some((r) => !r || typeof r !== "object" || Array.isArray(r))) {
-      return { ok: false, error: "shape" };
-    }
-    return { ok: true, rules: spec.rules };
-  }
-  function presetRules(rules) {
-    return rules.map(({ card: _card, ...rule }) => rule);
-  }
-  function parserBindings(spec) {
-    const parsed = parserDraft(JSON.stringify(spec) ?? "");
-    const cards = /* @__PURE__ */ new Map();
-    let unbound = 0;
-    if (parsed.ok) for (const rule of parsed.rules) {
-      if (typeof rule.card !== "string" || !rule.card.trim()) unbound += 1;
-      else cards.set(rule.card, (cards.get(rule.card) ?? 0) + 1);
-    }
-    return { cards: [...cards].map(([name, count2]) => ({ name, count: count2 })), unbound };
-  }
-
   // src/icons.ts
   var SVG_NS = "http://www.w3.org/2000/svg";
   var SHAPES = {
@@ -4607,10 +4579,1621 @@ ${GUARD_LINE}` : "";
     return out;
   }
 
+  // src/carrytext.ts
+  var CARRY_MAX_NAMES = 8;
+  var REFUSAL_MARKER = /^(?:\/v1\/\S+ -> HTTP 422:\s*)?too_many_rows:\s*rows=(\d+)\s+max=(\d+)\b/;
+  function carryRefusal(message) {
+    const m = REFUSAL_MARKER.exec(message.trim());
+    if (!m) return null;
+    return { rows: Number(m[1]), max: Number(m[2]) };
+  }
+  function rawMessage(error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+  function isCarryNotFound(error) {
+    return /\bHTTP 404\b|^404\b/.test(rawMessage(error));
+  }
+  function isCarryConflict(error) {
+    return /\bHTTP 409\b|^409\b/.test(rawMessage(error));
+  }
+  function parseCutoffTurn(raw) {
+    const trimmed = raw.trim();
+    if (!trimmed) return { ok: true, value: null };
+    if (!/^\d+$/.test(trimmed)) return { ok: false };
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) ? { ok: true, value: n } : { ok: false };
+  }
+  function carrySourceLabel(source) {
+    const ch = (source.character ?? "").trim();
+    const chat = (source.chat ?? "").trim();
+    return ch && chat && chat !== ch ? `${ch} \xB7 ${chat}` : ch || chat || source.id.slice(0, 8);
+  }
+  function carryCutoffLabel(lang, turn) {
+    return typeof turn === "number" && Number.isFinite(turn) ? t(lang, "carry.cutoff_turn", { t: turn }) : t(lang, "carry.cutoff_end");
+  }
+  function carryCountsLine(lang, counts) {
+    return t(lang, "carry.pv_counts", {
+      f: counts.facts,
+      a: counts.aliases,
+      th: counts.threads,
+      story: t(lang, counts.story ? "carry.story_yes" : "carry.story_no")
+    });
+  }
+  function carryErrorText(lang, error, fallback) {
+    const raw = rawMessage(error);
+    const refusal = carryRefusal(raw);
+    if (refusal) return t(lang, "carry.too_large", { n: refusal.rows, m: refusal.max });
+    if (isCarryNotFound(error)) {
+      return /no link in force/i.test(raw) ? t(lang, "carry.err_no_link") : t(lang, "carry.err_not_found");
+    }
+    if (/^\/v1\/\S+ -> HTTP 422: /.test(raw)) return fallback(lang, error);
+    const http = /^(?:\/v1\/\S+ -> )?HTTP \d{3}(?::\s*(.*))?$/.exec(raw.trim());
+    if (http) {
+      const detail = (http[1] ?? "").trim();
+      return detail && detail !== "[object Object]" ? `${t(lang, "sidecar_error")}${detail}` : t(lang, "carry.err_failed");
+    }
+    return fallback(lang, error);
+  }
+
+  // src/ui-dom.ts
+  var GROUPS = ["chat", "connection", "models", "memory", "rules", "display", "backup"];
+  function createPreviewTracker() {
+    const rounds = /* @__PURE__ */ new WeakMap();
+    return {
+      next(spot) {
+        const n = (rounds.get(spot) ?? 0) + 1;
+        rounds.set(spot, n);
+        return n;
+      },
+      current(spot) {
+        return rounds.get(spot);
+      }
+    };
+  }
+  var LLM_PRESETS = [
+    { label: "preset.off", url: "" },
+    { label: "preset.ollama", url: OLLAMA_DOCKER },
+    { label: "OpenRouter", url: "https://openrouter.ai/api/v1" },
+    { label: "OpenAI", url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+    { label: "Google Gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash" },
+    { label: "Google Vertex AI", url: VERTEX_URL, model: "google/gemini-3.8-flash" },
+    // checked on real Vertex (ADR 0022)
+    { label: "preset.custom", url: "custom" }
+  ];
+  var EMBED_PRESETS = [
+    { label: "preset.off", url: "" },
+    { label: "preset.ollama", url: OLLAMA_DOCKER, model: "qwen3-embedding:0.6b", minSim: 0.42 },
+    { label: "OpenAI", url: "https://api.openai.com/v1", model: "text-embedding-3-small" },
+    { label: "Voyage AI", url: "https://api.voyageai.com/v1", model: "voyage-4-large", minSim: 0.3, hint: "emb.voyage_hint" },
+    { label: "preset.custom", url: "custom" }
+  ];
+  var PARSER_EXAMPLE = {
+    rules: [
+      { id: "roster", kind: "block", role: "char", start: "<status>", end: "</status>", entity_line: "\\[(?P<entity>[^\\]]+)\\]" },
+      { id: "hp", kind: "regex", pattern: "HP\\s*[:\uFF1A]\\s*(?P<value>\\d+\\s*/\\s*\\d+)", key: "HP" }
+    ]
+  };
+  var SECTION_TITLE = {
+    conn: "conn.title",
+    llm: "llm.title",
+    emb: "emb.title",
+    rerank: "rerank.title",
+    tune: "tune.title",
+    trim: "trimset.title"
+  };
+  function el(tag, attrs = {}, ...children) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === void 0 || v === false) continue;
+      if (k === "class") node.className = String(v);
+      else if (k === "text") node.textContent = String(v);
+      else node.setAttribute(k, v === true ? "" : String(v));
+    }
+    for (const child of children) node.append(child);
+    return node;
+  }
+  function repairTone(kind) {
+    if (kind === "fact_retract" || kind === "told_retract" || kind === "entity_exclude" || kind === "state_dismiss" || kind === "attention_dismiss") return "danger";
+    if (kind === "undo" || kind === "undo_batch") return "undo";
+    return "act";
+  }
+  function repairIcon(kind) {
+    if (kind === "fact_retract" || kind === "told_retract" || kind === "entity_exclude" || kind === "state_dismiss" || kind === "attention_dismiss") return "close";
+    if (kind === "fact_correct" || kind === "entity_note" || kind === "fact_add") return "edit";
+    if (kind === "fact_lock") return "lock";
+    if (kind === "fact_hidden") return "eyeOff";
+    if (kind === "undo" || kind === "undo_batch" || kind === "fact_restore" || kind === "thread_reopen") return "undo";
+    if (kind === "thread_close" || kind === "alias_join" || kind === "secret_found_out" || kind === "secret_keep" || kind === "branch_inherit") return "check";
+    return null;
+  }
+  function archiveName(kind, at) {
+    const p = (n) => String(n).padStart(2, "0");
+    const stamp = `${at.getFullYear()}${p(at.getMonth() + 1)}${p(at.getDate())}-${p(at.getHours())}${p(at.getMinutes())}${p(at.getSeconds())}`;
+    return `nmos-${kind}-${stamp}.nmos.zip`;
+  }
+  function say(target, text2, kind = "muted") {
+    target.className = `${target.classList.contains("text") ? "text" : "msg"} ${kind}`;
+    target.textContent = text2;
+  }
+  function field(labelText, input) {
+    return el("div", {}, el("label", { text: labelText }), input);
+  }
+  function presetIndex(presets, url) {
+    if (!url) return 0;
+    const i = presets.findIndex((p) => presetMatches(p.url, url));
+    return i >= 0 ? i : presets.length - 1;
+  }
+  function fixFor(error) {
+    const kind = failureKind(error);
+    return kind === "unauthorized" ? "status.fix_token" : kind === "host_refused" ? "status.fix_host" : "status.fix";
+  }
+  function errorText(lang, error) {
+    const text2 = error instanceof Error ? error.message : String(error);
+    return text2.replace(/^\/v1\/\S+ -> HTTP 422: /, t(lang, "invalid")).replace(/^\/v1\/\S+ -> /, t(lang, "sidecar_error"));
+  }
+
+  // src/ui-carry.ts
+  function createCarryPins(ctx) {
+    const { deps, lang, L, preview } = ctx;
+    async function showCarry(conversation, card, said) {
+      const carryHead = () => [
+        el("h2", { text: L("carry.title") }),
+        el("p", { class: "sub", text: L("carry.sub") }),
+        el("p", { class: "sub", text: L("carry.policy_note") })
+      ];
+      let state;
+      try {
+        const res = await deps.api("GET", `/v1/conversations/${conversation}/carry`, void 0, 15e3);
+        if (!res || typeof res !== "object" || !("in_force" in res)) {
+          card.style.display = "none";
+          card.replaceChildren();
+          return;
+        }
+        state = res;
+      } catch (error) {
+        if (!card.isConnected || ctx.getActionConversation() !== conversation) return;
+        if (isCarryNotFound(error)) {
+          card.style.display = "none";
+          card.replaceChildren();
+          return;
+        }
+        const errMsg = el("div", { class: "msg", role: "status" });
+        say(errMsg, carryErrorText(lang, error, errorText), "err");
+        card.replaceChildren(...carryHead(), errMsg);
+        card.style.display = "";
+        return;
+      }
+      if (!card.isConnected || ctx.getActionConversation() !== conversation) return;
+      const msg = el("div", { class: "msg", role: "status" });
+      if (said) say(msg, L(said), "ok");
+      const previewSpot = el("div");
+      const carryCharacters = (rows) => rows.filter((e) => e && e.type === "character" && !e.persona && e.excluded !== "memory" && typeof e.name === "string").map((e, i) => ({ name: String(e.name), mentions: Number(e.mentions) || 0, i })).sort((a, b) => b.mentions - a.mentions || a.i - b.i).map((e) => e.name);
+      async function openPreview(trigger, req, changed = false) {
+        const round = preview.next(previewSpot);
+        say(msg, "");
+        trigger.disabled = true;
+        const discover = req.mode === "regression" && req.entity_names.length === 0;
+        const body = {
+          source_conversation_id: req.source_conversation_id,
+          mode: discover ? "continue" : req.mode,
+          entity_names: discover ? [] : [...req.entity_names],
+          cutoff_turn: req.cutoff_turn
+        };
+        let first = null;
+        let chars = [];
+        try {
+          first = await deps.api("POST", `/v1/conversations/${conversation}/carry/preview`, body, 15e3);
+          chars = first.characters ?? [];
+        } catch (error) {
+          if (preview.current(previewSpot) !== round) return;
+          const refused = () => {
+            say(msg, carryErrorText(lang, error, errorText), "err");
+            trigger.disabled = false;
+          };
+          if (!discover || !carryRefusal(error instanceof Error ? error.message : String(error))) {
+            refused();
+            return;
+          }
+          let rows;
+          try {
+            rows = await deps.api("GET", `/v1/conversations/${req.source_conversation_id}/entities`, void 0, 15e3);
+          } catch {
+            rows = null;
+          }
+          if (preview.current(previewSpot) !== round) return;
+          if (!Array.isArray(rows)) {
+            refused();
+            return;
+          }
+          chars = carryCharacters(rows);
+        }
+        if (preview.current(previewSpot) !== round) return;
+        let active = discover ? null : first;
+        let pickedNames = discover ? [] : [...req.entity_names];
+        const detailsSpot = el("div");
+        const ok = el("button", { class: "primary", text: L("carry.link_btn") });
+        const cancel = el("button", { text: L("cancel") });
+        ok.disabled = active === null;
+        function renderDetails(pv, loading = false) {
+          if (loading) {
+            detailsSpot.replaceChildren(el("div", { class: "muted", text: L("carry.loading") }));
+            return;
+          }
+          if (!pv) {
+            const hint = chars.length ? L("carry.pv_chars_pick") : L("carry.pv_chars_none");
+            detailsSpot.replaceChildren(el("div", { class: "muted", text: hint }));
+            return;
+          }
+          const modeText = L(pv.mode === "regression" ? "carry.mode_regression" : "carry.mode_continue");
+          const headLine = L("carry.pv_source", {
+            source: carrySourceLabel(pv.source),
+            mode: modeText,
+            cutoff: carryCutoffLabel(lang, pv.cutoff.turn)
+          });
+          const items = [
+            el("div", { text: headLine }),
+            el("div", { text: carryCountsLine(lang, pv.counts) })
+          ];
+          if (pv.first_lines.length) {
+            items.push(
+              el("div", { class: "muted", style: "margin-top:6px", text: L("carry.pv_lines") }),
+              ...pv.first_lines.map((line) => el("div", { text: `\xB7 ${line}` }))
+            );
+          } else {
+            items.push(el("div", { class: "muted", text: L("carry.pv_lines_empty") }));
+          }
+          if (pv.replaces) items.push(el("div", { class: "warn", style: "margin-top:6px", text: L("carry.pv_replaces") }));
+          detailsSpot.replaceChildren(...items);
+        }
+        const box = el("div", { class: "preview" }, el("b", { text: L("carry.pv_title") }));
+        if (changed) box.append(el("div", { class: "warn", text: L("carry.changed") }));
+        if (req.mode === "regression") {
+          const allChars = [...chars, ...pickedNames.filter((n) => !chars.includes(n))];
+          box.append(el("div", { style: "margin-top:6px;font-weight:500", text: L("carry.pv_chars") }));
+          if (allChars.length) {
+            const boxes = [];
+            const syncCap = () => {
+              const count2 = boxes.filter((b) => b.checked).length;
+              for (const b of boxes) b.disabled = !b.checked && count2 >= CARRY_MAX_NAMES;
+            };
+            const charList = el("div", { class: "pins" }, ...allChars.map((name) => {
+              const cb = el("input", { type: "checkbox", value: name });
+              cb.checked = pickedNames.includes(name);
+              boxes.push(cb);
+              cb.addEventListener("change", async () => {
+                syncCap();
+                const chosen = boxes.filter((b) => b.checked).map((b) => b.value);
+                pickedNames = chosen;
+                say(msg, "");
+                if (chosen.length === 0) {
+                  preview.next(previewSpot);
+                  active = null;
+                  ok.disabled = true;
+                  renderDetails(null);
+                  return;
+                }
+                const subRound = preview.next(previewSpot);
+                active = null;
+                ok.disabled = true;
+                renderDetails(null, true);
+                try {
+                  const pv = await deps.api("POST", `/v1/conversations/${conversation}/carry/preview`, {
+                    source_conversation_id: req.source_conversation_id,
+                    mode: "regression",
+                    entity_names: chosen,
+                    cutoff_turn: req.cutoff_turn
+                  }, 15e3);
+                  if (preview.current(previewSpot) !== subRound) return;
+                  active = pv;
+                  renderDetails(pv);
+                  ok.disabled = false;
+                } catch (error) {
+                  if (preview.current(previewSpot) !== subRound) return;
+                  renderDetails(null);
+                  say(msg, carryErrorText(lang, error, errorText), "err");
+                }
+              });
+              return el("label", { class: "check" }, cb, el("span", { text: name }));
+            }));
+            syncCap();
+            box.append(charList);
+          }
+        }
+        renderDetails(active);
+        cancel.addEventListener("click", () => {
+          preview.next(previewSpot);
+          previewSpot.replaceChildren();
+          trigger.disabled = false;
+          say(msg, "");
+        });
+        ok.addEventListener("click", async () => {
+          if (!active) return;
+          const chosenNames = req.mode === "regression" ? [...pickedNames] : [];
+          if (req.mode === "regression" && chosenNames.length === 0) return;
+          ok.disabled = true;
+          say(msg, "");
+          const linkBody = {
+            source_conversation_id: req.source_conversation_id,
+            mode: req.mode,
+            entity_names: chosenNames,
+            cutoff_turn: req.cutoff_turn,
+            expect: active.fingerprint
+          };
+          try {
+            await deps.api("POST", `/v1/conversations/${conversation}/carry`, linkBody, 15e3);
+            previewSpot.replaceChildren();
+            await showCarry(conversation, card, "carry.linked");
+          } catch (error) {
+            if (isCarryConflict(error)) {
+              void openPreview(trigger, {
+                source_conversation_id: req.source_conversation_id,
+                mode: req.mode,
+                entity_names: chosenNames,
+                cutoff_turn: req.cutoff_turn
+              }, true);
+              return;
+            }
+            say(msg, carryErrorText(lang, error, errorText), "err");
+            ok.disabled = false;
+          }
+        });
+        box.append(
+          detailsSpot,
+          el("p", { class: "sub", style: "margin-top:8px", text: L("carry.pv_notice") }),
+          el("div", { class: "btns" }, ok, cancel)
+        );
+        previewSpot.replaceChildren(box);
+      }
+      if (state.in_force) {
+        const link = state.in_force;
+        const modeText = L(link.mode === "regression" ? "carry.mode_regression" : "carry.mode_continue");
+        const lt = localTime(link.created_at, lang);
+        const takenEl = el("div", { class: "muted", text: L("carry.taken_at", { time: lt ? lt.text : link.created_at }) });
+        if (lt) takenEl.title = lt.title;
+        const sourceText = carrySourceLabel(link.source);
+        const summaryLines = [
+          el(
+            "div",
+            { class: "line" },
+            el("span", { class: "badge b-info", text: L("carry.linked_badge") }),
+            el("strong", { text: sourceText })
+          ),
+          el("div", { text: `${modeText} \xB7 ${carryCutoffLabel(lang, link.cutoff_turn)}` }),
+          el("div", {
+            text: link.mode === "regression" ? L("carry.only_remember", { names: link.entity_names.join(", ") }) : L("carry.linked_continue", { source: sourceText })
+          }),
+          takenEl
+        ];
+        const readAgainBtn = el("button", { text: L("carry.read_again") });
+        const unlinkBtn = el("button", { text: L("carry.unlink") });
+        let unlinkArmed = false;
+        let unlinkTimer = 0;
+        const disarmUnlink = () => {
+          window.clearTimeout(unlinkTimer);
+          unlinkArmed = false;
+          unlinkBtn.textContent = L("carry.unlink");
+          unlinkBtn.className = "";
+        };
+        readAgainBtn.addEventListener("click", () => {
+          disarmUnlink();
+          void openPreview(readAgainBtn, {
+            source_conversation_id: link.source_conversation_id,
+            mode: link.mode,
+            entity_names: [...link.entity_names],
+            cutoff_turn: link.cutoff_turn
+          });
+        });
+        unlinkBtn.addEventListener("click", async () => {
+          if (!unlinkArmed) {
+            unlinkArmed = true;
+            unlinkBtn.textContent = L("carry.unlink_confirm");
+            unlinkBtn.className = "danger";
+            unlinkTimer = window.setTimeout(disarmUnlink, 6e3);
+            return;
+          }
+          disarmUnlink();
+          preview.next(previewSpot);
+          previewSpot.replaceChildren();
+          readAgainBtn.disabled = true;
+          unlinkBtn.disabled = true;
+          say(msg, "");
+          try {
+            await deps.api("DELETE", `/v1/conversations/${conversation}/carry`, void 0, 15e3);
+            await showCarry(conversation, card, "carry.unlinked");
+          } catch (error) {
+            readAgainBtn.disabled = false;
+            unlinkBtn.disabled = false;
+            say(msg, carryErrorText(lang, error, errorText), "err");
+          }
+        });
+        card.replaceChildren(
+          ...carryHead(),
+          ...summaryLines,
+          el("div", { class: "btns" }, readAgainBtn, unlinkBtn),
+          previewSpot,
+          msg
+        );
+        card.style.display = "";
+        return;
+      }
+      if (!ctx.getKnownChats().length) {
+        try {
+          const rows = await deps.api("GET", "/v1/conversations?host=pocketrisu", void 0, 5e3);
+          if (Array.isArray(rows) && rows.length) {
+            ctx.setKnownChats(rows.map((r) => {
+              const ch = (r.host_character_name ?? "").trim();
+              const ti = (r.host_chat_name ?? r.title ?? "").trim();
+              const name = ch && ti && ti !== ch ? `${ch} \xB7 ${ti}` : ch || ti || r.id.slice(0, 8);
+              const turns = typeof r.messages === "number" ? r.messages : typeof r.message_count === "number" ? r.message_count : void 0;
+              return { id: r.id, name, character: ch, title: ti, turns };
+            }));
+          }
+        } catch {
+        }
+        if (!card.isConnected || ctx.getActionConversation() !== conversation) return;
+      }
+      const choices = ctx.getKnownChats().filter((c) => c.id !== conversation);
+      if (!choices.length) {
+        card.replaceChildren(
+          ...carryHead(),
+          el("div", { class: "muted", text: L("carry.no_other") }),
+          msg
+        );
+        card.style.display = "";
+        return;
+      }
+      const sourceSelect = el(
+        "select",
+        { "aria-label": L("carry.source") },
+        ...choices.map((c) => el("option", { value: c.id, text: c.name }))
+      );
+      const radioName = `nmos-carry-mode-${conversation}`;
+      const continueRadio = el("input", { type: "radio", name: radioName, value: "continue" });
+      continueRadio.checked = true;
+      const regressionRadio = el("input", { type: "radio", name: radioName, value: "regression" });
+      const cutoffInput = el("input", {
+        type: "number",
+        min: "0",
+        step: "1",
+        placeholder: L("carry.cutoff_placeholder"),
+        "aria-label": L("carry.cutoff")
+      });
+      const previewBtn = el("button", { class: "primary", text: L("carry.preview_btn") });
+      const resetPreview = () => {
+        preview.next(previewSpot);
+        previewSpot.replaceChildren();
+        previewBtn.disabled = false;
+        say(msg, "");
+      };
+      sourceSelect.addEventListener("change", resetPreview);
+      continueRadio.addEventListener("change", resetPreview);
+      regressionRadio.addEventListener("change", resetPreview);
+      cutoffInput.addEventListener("input", resetPreview);
+      previewBtn.addEventListener("click", () => {
+        const parsed = parseCutoffTurn(cutoffInput.value);
+        if (cutoffInput.validity?.badInput || !parsed.ok) {
+          say(msg, L("carry.cutoff_invalid"), "err");
+          return;
+        }
+        const mode = regressionRadio.checked ? "regression" : "continue";
+        void openPreview(previewBtn, {
+          source_conversation_id: sourceSelect.value,
+          mode,
+          entity_names: [],
+          cutoff_turn: parsed.value
+        });
+      });
+      card.replaceChildren(
+        ...carryHead(),
+        field(L("carry.source"), sourceSelect),
+        el("label", { text: L("carry.mode") }),
+        el("label", { class: "check" }, continueRadio, el("strong", { text: L("carry.mode_continue") })),
+        el("p", { class: "sub", text: L("carry.mode_continue_desc") }),
+        el("label", { class: "check" }, regressionRadio, el("strong", { text: L("carry.mode_regression") })),
+        el("p", { class: "sub", text: L("carry.mode_regression_desc") }),
+        field(L("carry.cutoff"), cutoffInput),
+        el("div", { class: "btns" }, previewBtn),
+        previewSpot,
+        msg
+      );
+      card.style.display = "";
+    }
+    async function showPins(conversation, card, said) {
+      const head = [el("h2", { text: L("pins.title") }), el("p", { class: "sub", text: L("pin.sub") })];
+      const msg = el("div", { class: "msg", role: "status" });
+      if (said) say(msg, L(said), "ok");
+      let rows;
+      try {
+        const list = await deps.api("GET", `/v1/conversations/${conversation}/entities`, void 0, 15e3);
+        if (!Array.isArray(list)) throw new Error("not a list");
+        rows = list;
+      } catch {
+        card.replaceChildren(...head, el("div", { class: "muted", text: L("pins.failed") }));
+        return;
+      }
+      const lines = rows.filter((e) => typeof e.pinned === "string" && e.pinned).map((e) => {
+        const unpin = el("button", { class: "mini", text: L("pins.unpin") });
+        unpin.addEventListener("click", async () => {
+          unpin.disabled = true;
+          say(msg, "");
+          try {
+            await deps.api("POST", `/v1/conversations/${conversation}/repairs/${e.pinned}/remove`, {}, 15e3);
+            await showPins(conversation, card, "pin.undone");
+          } catch (error) {
+            unpin.disabled = false;
+            say(msg, errorText(lang, error), "err");
+          }
+        });
+        return el("div", { class: "btns" }, el("span", { text: e.name }), unpin);
+      });
+      card.replaceChildren(...head, ...lines.length ? lines : [el("div", { class: "muted", text: L("pins.none") })], msg);
+    }
+    return { showCarry, showPins };
+  }
+
+  // src/usage.ts
+  var count = (n) => n.toLocaleString("en-US");
+  var calls = (n, lang) => lang === "en" ? `${count(n)} call${n === 1 ? "" : "s"}` : count(n);
+  function usageText(u, lang) {
+    const older = u.not_recorded ?? 0;
+    if (!u.calls) return t(lang, older ? "usage.older_only" : "usage.none");
+    const before = older ? t(lang, "usage.older", { n: count(older) }) : "";
+    if (!u.reported) return t(lang, "usage.unreported", { calls: calls(u.calls, lang) }) + before;
+    const cached = u.cached ? t(lang, "usage.cached", { n: count(u.cached) }) : "";
+    const partial = u.reported < u.calls ? t(lang, "usage.partial", { r: count(u.reported), calls: calls(u.calls, lang) }) : "";
+    const sides = [
+      u.input_reported === 0 ? "" : t(lang, "usage.input", { n: count(u.input) }),
+      u.output_reported === 0 ? "" : t(lang, "usage.output", { n: count(u.output) })
+    ].filter(Boolean).join(" \xB7 ");
+    if (!sides) {
+      const only = u.cached ? ` \xB7 ${t(lang, "usage.cached_side", { n: count(u.cached) })}` : "";
+      return t(lang, "usage.calls", { calls: calls(u.calls, lang) }) + only + partial + before;
+    }
+    return t(lang, "usage.line", { calls: calls(u.calls, lang), sides, cached }) + partial + before;
+  }
+
+  // src/workertext.ts
+  var DISMISS_KEY = "nmos_worker_dismiss_v1";
+  function workerDismissalOf(s) {
+    const calls2 = validCalls(s.calls);
+    return {
+      lastErrorAt: s.last_error?.at ?? null,
+      dead: s.dead_recent,
+      retrying: s.retrying,
+      callsFailed: calls2 ? calls2.failed : 0
+    };
+  }
+  function isWorkerDismissed(s, dismissed) {
+    if (!dismissed) return false;
+    if (s.dead_recent > dismissed.dead) return false;
+    if (s.retrying > dismissed.retrying) return false;
+    const calls2 = validCalls(s.calls);
+    if ((calls2 ? calls2.failed : 0) > dismissed.callsFailed) return false;
+    if (s.last_error) {
+      if (!dismissed.lastErrorAt) return false;
+      const curAt = Date.parse(s.last_error.at);
+      const oldAt = Date.parse(dismissed.lastErrorAt);
+      if (Number.isNaN(curAt) || Number.isNaN(oldAt) || curAt > oldAt) return false;
+    }
+    return true;
+  }
+  function validDismissal(raw) {
+    if (!isObject(raw)) return false;
+    if (raw.lastErrorAt !== null && (typeof raw.lastErrorAt !== "string" || Number.isNaN(Date.parse(raw.lastErrorAt)))) {
+      return false;
+    }
+    return isCount(raw.dead) && isCount(raw.retrying) && isCount(raw.callsFailed);
+  }
+  function loadWorkerDismissal(scope, storage) {
+    try {
+      const raw = (storage ?? globalThis.localStorage)?.getItem(DISMISS_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!isObject(parsed)) return null;
+      const entry = parsed[scope || "_"];
+      return validDismissal(entry) ? entry : null;
+    } catch {
+      return null;
+    }
+  }
+  function saveWorkerDismissal(scope, value, storage) {
+    try {
+      const store = storage ?? globalThis.localStorage;
+      if (!store) return;
+      let map = {};
+      try {
+        const prev = JSON.parse(store.getItem(DISMISS_KEY) ?? "{}");
+        if (isObject(prev)) {
+          for (const [k, v] of Object.entries(prev)) {
+            if (validDismissal(v)) map[k] = v;
+          }
+        }
+      } catch {
+        map = {};
+      }
+      const key = scope || "_";
+      if (value) map[key] = value;
+      else delete map[key];
+      store.setItem(DISMISS_KEY, JSON.stringify(map));
+    } catch {
+    }
+  }
+  var KINDS = /* @__PURE__ */ new Set(["extract", "reveal", "summarize", "canon", "embed"]);
+  var COUNTS = ["queued_total", "running", "retrying", "dead_recent", "done_recent", "recent_minutes", "dead_hours"];
+  var isCount = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+  var isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+  function valid(s) {
+    if (!isObject(s) || !COUNTS.every((k) => isCount(s[k])) || !isObject(s.queued)) return false;
+    if (!Object.values(s.queued).every(isCount)) return false;
+    const e = s.last_error;
+    return e === null || isObject(e) && ["kind", "status", "at", "text"].every((k) => typeof e[k] === "string") && !Number.isNaN(Date.parse(e.at));
+  }
+  function validCalls(c) {
+    if (!isObject(c) || !["minutes", "total", "ok", "failed"].every((k) => isCount(c[k])) || c.minutes < 1)
+      return null;
+    if (!isObject(c.by_fault) || !Object.values(c.by_fault).every(isCount)) return null;
+    return c.median_ms === null || isCount(c.median_ms) ? c : null;
+  }
+  var num2 = (n) => n.toLocaleString("en-US");
+  var two = (n) => String(n).padStart(2, "0");
+  var kindName = (lang, kind) => KINDS.has(kind) ? t(lang, `worker.kind.${kind}`) : kind;
+  var FAULTS = /* @__PURE__ */ new Set(["timeout", "transport", "bad_reply", "http_other"]);
+  var faultName = (lang, fault) => FAULTS.has(fault) ? t(lang, `worker.fault.${fault}`) : fault;
+  function callsLine(lang, c) {
+    const faults = Object.entries(c.by_fault).filter(([, n]) => n > 0).sort(([a, x], [b, y]) => y - x || (a < b ? -1 : a > b ? 1 : 0)).map(([f, n]) => `${faultName(lang, f)} ${num2(n)}`);
+    const parts = [t(lang, "worker.calls.ok", { n: num2(c.ok) })];
+    if (c.failed > 0) {
+      parts.push(t(lang, "worker.calls.failed", { n: num2(c.failed) }) + (faults.length ? ` (${faults.join(" \xB7 ")})` : ""));
+    }
+    if (c.median_ms !== null) {
+      const s = (c.median_ms / 1e3).toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+      parts.push(t(lang, "worker.calls.median", { s }));
+    }
+    return c.minutes === 60 ? t(lang, "worker.calls.hour", { parts: parts.join(" \xB7 ") }) : t(lang, "worker.calls.minutes", { m: num2(c.minutes), parts: parts.join(" \xB7 ") });
+  }
+  function workerLines(lang, status, now = /* @__PURE__ */ new Date()) {
+    if (!valid(status)) return { level: "idle", lines: [] };
+    const s = status;
+    const kinds = Object.entries(s.queued).filter(([, n]) => n > 0).map(([k, n]) => `${kindName(lang, k)} ${num2(n)}`);
+    const queue = [
+      s.queued_total > 0 ? t(lang, "worker.waiting", { n: num2(s.queued_total), kinds: kinds.join(" \xB7 ") }) : "",
+      s.running > 0 ? t(lang, "worker.running", { n: num2(s.running) }) : ""
+    ].filter(Boolean);
+    const lines = [queue.length ? queue.join(" \xB7 ") : t(lang, "worker.idle")];
+    const calls2 = validCalls(s.calls);
+    if (calls2 && calls2.total > 0) lines.push(callsLine(lang, calls2));
+    const recent = [
+      s.done_recent > 0 ? t(lang, "worker.done", { n: num2(s.done_recent) }) : "",
+      s.retrying > 0 ? t(lang, "worker.retrying", { n: num2(s.retrying) }) : "",
+      s.dead_recent > 0 ? t(lang, "worker.dead", { n: num2(s.dead_recent), h: s.dead_hours }) : ""
+    ].filter(Boolean);
+    if (recent.length) lines.push(t(lang, "worker.recent", { m: s.recent_minutes, parts: recent.join(" \xB7 ") }));
+    if (s.last_error) {
+      const at = new Date(s.last_error.at);
+      const day = at.toDateString() === now.toDateString() ? "" : `${two(at.getMonth() + 1)}-${two(at.getDate())} `;
+      lines.push(t(lang, "worker.error", {
+        at: `${day}${two(at.getHours())}:${two(at.getMinutes())}`,
+        kind: kindName(lang, s.last_error.kind),
+        text: s.last_error.text
+      }));
+    }
+    const failing = calls2 !== null && calls2.failed > 0 && calls2.failed >= calls2.ok;
+    const level = s.retrying > 0 || s.dead_recent > 0 || failing ? "trouble" : s.queued_total + s.running > 0 ? "working" : "idle";
+    return { level, lines };
+  }
+
+  // src/ui-chat-cards.ts
+  function createChatCards(ctx) {
+    const { deps, lang, L, statusView, modeCard, statusCard, actionMsg } = ctx;
+    let usageRound = 0;
+    let workerRound = 0;
+    let workerAutoOn = false;
+    let workerAutoTimer = null;
+    function stopWorkerAuto() {
+      if (workerAutoTimer !== null) {
+        clearInterval(workerAutoTimer);
+        workerAutoTimer = null;
+      }
+    }
+    const workerDismissMem = /* @__PURE__ */ new Map();
+    function getWorkerDismissal(scope) {
+      return workerDismissMem.get(scope) ?? loadWorkerDismissal(scope);
+    }
+    function setWorkerDismissal(scope, d) {
+      if (d) workerDismissMem.set(scope, d);
+      else workerDismissMem.delete(scope);
+      saveWorkerDismissal(scope, d);
+    }
+    async function fetchWorkerStatus() {
+      try {
+        return await deps.api("GET", "/v1/worker/status", void 0, 5e3);
+      } catch {
+        return null;
+      }
+    }
+    function onboardingCard() {
+      const goConn = el("button", { class: "primary mini", text: L("onboard.step1_btn") });
+      goConn.addEventListener("click", () => ctx.onGoConnection());
+      const goModels = el("button", { class: "mini", text: L("onboard.step2_btn") });
+      goModels.addEventListener("click", () => ctx.onGoModels());
+      return el(
+        "div",
+        { class: "onboard-card" },
+        el("h2", { text: L("onboard.title") }),
+        el("p", { class: "sub", text: L("onboard.sub") }),
+        el(
+          "div",
+          { class: "onboard-step" },
+          el("div", {}, el("b", { text: L("onboard.step1") }), el("div", { class: "sub", style: "margin:2px 0 0", text: L("onboard.step1_sub") })),
+          goConn
+        ),
+        el(
+          "div",
+          { class: "onboard-step" },
+          el("div", {}, el("b", { text: L("onboard.step2") }), el("div", { class: "sub", style: "margin:2px 0 0", text: L("onboard.step2_sub") })),
+          goModels
+        ),
+        el(
+          "div",
+          { class: "onboard-step" },
+          el("div", {}, el("b", { text: L("onboard.step3") }), el("div", { class: "sub", style: "margin:2px 0 0", text: L("onboard.step3_sub") })),
+          el("span", { class: "badge", text: L("onboard.waiting") })
+        )
+      );
+    }
+    function buildWorkerCard(raw, scope) {
+      const { level, lines } = workerLines(lang, raw);
+      if (!lines.length) return null;
+      const ws = raw;
+      const dismissed = level === "trouble" && isWorkerDismissed(ws, getWorkerDismissal(scope));
+      const effLevel = dismissed ? ws.queued_total + ws.running > 0 ? "working" : "idle" : level;
+      const errorLine = ws.last_error && effLevel === "trouble" ? lines.length - 1 : -1;
+      const card = el(
+        "div",
+        { class: "card" },
+        el("h2", { text: L("worker.title") }),
+        ...lines.map((text2, i) => el("div", { class: i === errorLine ? "warn" : "muted", text: text2 }))
+      );
+      if (effLevel === "trouble") {
+        const dismissBtn = el("button", { class: "mini ghost", text: L("worker.dismiss") });
+        dismissBtn.addEventListener("click", () => {
+          setWorkerDismissal(scope, workerDismissalOf(ws));
+          card.remove();
+        });
+        card.append(el("p", { class: "btns" }, dismissBtn));
+      }
+      return card;
+    }
+    function appendHomeWorkerCard(opts) {
+      const { rawWorker, homeQuickBar, status: s, cid } = opts;
+      const wShown = workerLines(lang, rawWorker);
+      const workerScope = s?.sidecarUrl ?? "";
+      const ws = rawWorker;
+      const dismissed = wShown.lines.length > 0 && wShown.level === "trouble" && isWorkerDismissed(ws, getWorkerDismissal(workerScope));
+      const effLevel = dismissed ? ws.queued_total + ws.running > 0 ? "working" : "idle" : wShown.level;
+      if (wShown.lines.length && (effLevel === "working" || effLevel === "trouble")) {
+        const errIdx = ws.last_error && effLevel === "trouble" ? wShown.lines.length - 1 : -1;
+        const autoBtn = el("button", {
+          class: `mini${workerAutoOn ? " primary" : ""}`,
+          text: L(workerAutoOn ? "worker.auto_on" : "worker.auto_off")
+        });
+        autoBtn.addEventListener("click", () => {
+          workerAutoOn = !workerAutoOn;
+          if (workerAutoOn) {
+            stopWorkerAuto();
+            workerAutoTimer = setInterval(() => {
+              if (opts.isHomeVisible()) opts.onRefresh();
+              else stopWorkerAuto();
+            }, 5e3);
+          } else stopWorkerAuto();
+          autoBtn.classList.toggle("primary", workerAutoOn);
+          autoBtn.textContent = L(workerAutoOn ? "worker.auto_on" : "worker.auto_off");
+        });
+        const callsBtn = el("button", { class: "mini", text: L("worker.open_calls") });
+        callsBtn.addEventListener("click", () => ctx.onOpenCalls());
+        const actBtns = [callsBtn];
+        if (effLevel === "trouble") {
+          if (cid && (ws.dead_recent > 0 || ws.retrying > 0)) {
+            const retry = el("button", { class: "primary mini", text: L("act.retry") });
+            retry.addEventListener("click", () => void retryFrom(cid));
+            actBtns.unshift(retry);
+          }
+          const modelsBtn = el("button", { class: "mini", text: L("worker.open_models") });
+          modelsBtn.addEventListener("click", () => ctx.onGoModels());
+          const dismissBtn = el("button", { class: "mini ghost", "data-worker-dismiss": "1", text: L("worker.dismiss") });
+          dismissBtn.addEventListener("click", () => {
+            setWorkerDismissal(workerScope, workerDismissalOf(ws));
+            opts.onUpdateStatusPill(s);
+            opts.onRefresh();
+          });
+          actBtns.push(modelsBtn, dismissBtn);
+        }
+        const wCard = el(
+          "div",
+          { class: `worker-home${effLevel === "trouble" ? " trouble" : ""}` },
+          el(
+            "div",
+            { class: "worker-home-head" },
+            el(
+              "span",
+              { class: "worker-home-title" },
+              el("span", { class: `dot ${effLevel === "trouble" ? "warn" : "ok"}` }),
+              el("span", { text: L("worker.title") })
+            ),
+            el("div", { style: "display:flex;gap:6px;flex-wrap:wrap" }, autoBtn, ...actBtns)
+          ),
+          el(
+            "div",
+            { class: "worker-home-lines" },
+            ...wShown.lines.map((line, i) => el("div", { class: i === errIdx ? "warn" : "muted", text: line }))
+          )
+        );
+        homeQuickBar.append(wCard);
+        if (effLevel === "trouble") opts.onUpdateStatusPill(s, { state: "failed", failed: ws.dead_recent + ws.retrying });
+      } else {
+        stopWorkerAuto();
+      }
+    }
+    async function usageLine(hostChatId) {
+      try {
+        const chats = await deps.api(
+          "GET",
+          `/v1/conversations?host=pocketrisu&host_chat_ref=${encodeURIComponent(hostChatId)}`,
+          void 0,
+          5e3
+        );
+        const chat = chats.find((c) => c.host_chat_ref === hostChatId);
+        if (!chat) return null;
+        const cov = await deps.api(
+          "GET",
+          `/v1/conversations/${encodeURIComponent(chat.id)}/coverage?usage=true`,
+          void 0,
+          5e3
+        );
+        const lines = [
+          cov.usage?.total ? el("div", { class: "muted", text: usageText(cov.usage.total, lang) }) : null,
+          // the facts a re-extraction dropped (PHASE-22 Q6), when there are any
+          typeof cov.dropped === "number" && cov.dropped > 0 ? el("div", { class: "muted", text: L("chat.dropped", { n: cov.dropped }) }) : null
+        ].filter((x) => x !== null);
+        return lines.length ? el("div", {}, ...lines) : null;
+      } catch {
+        return null;
+      }
+    }
+    async function chatCard(enabled, connected, onChanged) {
+      const card = el("div", { class: "card" }, el("h2", { text: L("chat.title") }));
+      let state;
+      try {
+        state = await deps.chat.current();
+      } catch (error) {
+        card.append(el("div", { class: "err", text: errorText(lang, error) }));
+        return card;
+      }
+      if (state.id === null) {
+        card.append(el("div", { class: "muted", text: L("chat.none") }));
+        return card;
+      }
+      const id = state.id;
+      const off = state.off;
+      const flip = el("button", { class: off ? "primary" : "", text: L(off ? "chat.turn_on" : "chat.turn_off") });
+      const msg = el("div", { class: "msg" });
+      flip.addEventListener("click", async () => {
+        flip.disabled = true;
+        try {
+          await deps.chat.set(id, !off);
+          await refreshStatus();
+          onChanged?.();
+        } catch (error) {
+          flip.disabled = false;
+          say(msg, errorText(lang, error), "err");
+        }
+      });
+      card.append(
+        el(
+          "div",
+          { class: off ? "line warn" : "line" },
+          el("span", { class: off ? "dot warn" : "dot ok" }),
+          el("span", { text: L(off ? "chat.off" : "chat.on") })
+        ),
+        el("p", { class: "sub", text: L(off ? "chat.off_sub" : "chat.on_sub") }),
+        el("div", { class: "btns" }, flip),
+        msg
+      );
+      if (connected) {
+        const shownFor = ++usageRound;
+        void usageLine(id).then((spent) => {
+          if (spent && shownFor === usageRound && card.isConnected) card.insertBefore(spent, card.querySelector("p.sub"));
+        });
+      }
+      if (!enabled) card.insertBefore(el(
+        "div",
+        { class: "line warn" },
+        el("span", { class: "dot warn" }),
+        el("span", { text: L("chat.all_off") })
+      ), card.children[1] ?? null);
+      return card;
+    }
+    async function refreshStatus() {
+      statusView.replaceChildren(el("div", { class: "card muted", text: L("status.checking") }));
+      const round = ++workerRound;
+      const workerReq = fetchWorkerStatus();
+      const s = await deps.status();
+      const base = s.sidecarUrl.replace(/\/+$/, "");
+      const conn = el("div", { class: "card" }, el("h2", { text: L("status.sidecar") }));
+      if (s.connected) {
+        conn.append(
+          el(
+            "div",
+            { class: "line" },
+            el("span", { class: "dot ok" }),
+            el("span", { text: `${L("status.connected")} \xB7 NMOS ${s.version ?? ""}` })
+          ),
+          el("div", { class: "mono muted", text: base })
+        );
+        if (s.pluginExpected && s.pluginExpected !== PLUGIN_BUILD) {
+          const get = el("button", { class: "mini", text: L("status.plugin_file") });
+          const got = el("div", { class: "msg" });
+          get.addEventListener("click", async () => {
+            get.disabled = true;
+            try {
+              await deps.download("/v1/plugin/nmos-pocketrisu.js", "nmos-pocketrisu.js");
+              say(got, L("status.plugin_saved", { name: "nmos-pocketrisu.js" }), "ok");
+            } catch (error) {
+              say(got, errorText(lang, error), "err");
+            } finally {
+              get.disabled = false;
+            }
+          });
+          conn.append(
+            el(
+              "div",
+              { class: "line warn" },
+              el("span", { class: "dot warn" }),
+              el("span", { text: L("status.plugin_mismatch", { mine: PLUGIN_BUILD, theirs: s.pluginExpected }) })
+            ),
+            el("div", { class: "btns" }, get),
+            got
+          );
+        } else if (s.pluginExpected) {
+          conn.append(el("div", { class: "muted", text: L("status.plugin_ok", { b: PLUGIN_BUILD }) }));
+        }
+        if (s.enabled && !s.last) conn.append(el("div", { class: "muted", text: L("status.no_requests") }));
+      } else {
+        conn.append(
+          el(
+            "div",
+            { class: "line" },
+            el("span", { class: "dot err" }),
+            el("span", { class: "err", text: `${L("status.unreachable")}: ${base}` })
+          ),
+          el("div", { class: "muted", text: s.error ?? "" }),
+          el("p", { class: "sub", text: L(fixFor(s.error)) })
+        );
+      }
+      if (!s.enabled) conn.append(el(
+        "div",
+        { class: "line warn" },
+        el("span", { class: "dot warn" }),
+        el("span", { text: L("status.memory_off") })
+      ));
+      const features = el("div", { class: "card" }, el("h2", { text: L("status.features") }));
+      const pills = el("div", { class: "pills" });
+      for (const [key, name] of [["state", "feature.state"], ["extraction", "feature.extraction"], ["vectors", "feature.vectors"]]) {
+        const on = Boolean(s.features?.[key]);
+        pills.append(el("span", { class: on ? "pill on" : "pill", text: `${L(name)} ${on ? L("on") : L("off")}` }));
+      }
+      features.append(s.connected ? pills : el("div", { class: "muted", text: "\u2014" }));
+      const lastCard = el("div", { class: "card" }, el("h2", { text: L("status.last") }));
+      if (s.last) {
+        const kind = s.last.outcome === "injected" ? "ok" : s.last.outcome === "failed" ? "err" : "muted";
+        const what = s.last.outcome === "injected" ? L("outcome.injected", { n: s.last.packetChars }) : s.last.outcome === "nothing-relevant" ? L("outcome.nothing") : s.last.outcome === "skipped" ? L("outcome.skipped") : L("outcome.failed");
+        lastCard.append(
+          el("div", { class: "line" }, el("span", { class: `dot ${kind}` }), el("span", { text: what })),
+          el("div", { class: "muted", text: `${L("status.ago", { n: Math.round((Date.now() - s.last.at) / 1e3) })} \xB7 ${s.last.ms}ms` })
+        );
+        const trimmed = trimStatusLine(lang, s.last.trim);
+        if (trimmed !== null) lastCard.append(el("div", { class: "muted", text: trimmed }));
+        const recorded = coverageLine(lang, s.last.coverage);
+        if (recorded !== null) lastCard.append(el("div", { class: "muted", text: recorded }));
+        if (s.last.packet) lastCard.append(el(
+          "details",
+          { class: "help" },
+          el("summary", { text: L("status.packet") }),
+          el("pre", { class: "packet", text: s.last.packet })
+        ));
+        if (s.last.error) lastCard.append(el("div", { class: "mono muted", text: s.last.error }));
+      } else {
+        lastCard.append(el("div", { class: "muted", text: L("status.none") }));
+      }
+      const cards = [conn, features, lastCard];
+      if (s.insecure) cards.unshift(el("div", { class: "card err" }, el("div", { text: L("status.insecure") })));
+      const advice = deadlineAdvice(s.last);
+      if (advice) {
+        const open = el("button", { text: L("deadline.open_settings") });
+        open.addEventListener("click", () => ctx.onOpenSettings());
+        const took = advice.tookMs === null ? "" : L("deadline.took", { n: formatMs(advice.tookMs) });
+        const text2 = advice.level === "over" ? L("deadline.over", { d: formatMs(advice.deadlineMs), took, s: formatMs(advice.suggestMs) }) : L("deadline.near", { d: formatMs(advice.deadlineMs), n: formatMs(advice.tookMs ?? 0), s: formatMs(advice.suggestMs) });
+        cards.unshift(el(
+          "div",
+          { class: "card" },
+          el("h2", { class: advice.level === "over" ? "err" : "warn", text: L(`deadline.${advice.level}.title`) }),
+          el("p", { class: "sub", text: text2 }),
+          el("div", { class: "btns" }, open)
+        ));
+      }
+      const current2 = Number(await deps.getArg("reserved_memory_tokens")) || DEFAULT_RESERVED_TOKENS;
+      const budget = budgetAdvice(s.last, current2);
+      if (budget) {
+        const apply = el("button", { class: "primary", text: L("budget.apply", { n: budget.suggest }) });
+        const msg = el("div", { class: "msg" });
+        apply.addEventListener("click", async () => {
+          apply.disabled = true;
+          try {
+            await deps.setArg("reserved_memory_tokens", budget.suggest);
+            say(msg, L("budget.applied", { n: budget.suggest, d: budget.suggest - current2 }), "ok");
+          } catch (error) {
+            apply.disabled = false;
+            say(msg, errorText(lang, error), "err");
+          }
+        });
+        const text2 = L(budget.all ? "budget.text" : "budget.text_more", {
+          m: budget.offered,
+          c: budget.cut,
+          b: budget.budget,
+          s: budget.suggest,
+          d: budget.suggest - current2
+        });
+        cards.splice(1, 0, el(
+          "div",
+          { class: "card" },
+          el("h2", { class: "warn", text: L("budget.title", { c: budget.cut }) }),
+          el("p", { class: "sub", text: text2 }),
+          el("div", { class: "btns" }, apply),
+          msg
+        ));
+      }
+      if (s.last?.vectors === "fallback") {
+        cards.splice(1, 0, el(
+          "div",
+          { class: "card" },
+          el("h2", { class: "warn", text: L("vectors.title") }),
+          el("p", { class: "sub", text: L("vectors.text") })
+        ));
+      }
+      const problem = deps.hud.problem();
+      if (Number(await deps.getArg("hud")) !== 1) {
+        const turnOn = el("button", { text: L("hud.enable") });
+        const msg = el("div", { class: "msg" });
+        turnOn.addEventListener("click", async () => {
+          turnOn.disabled = true;
+          const result = await deps.hud.enable();
+          if (result === "on") return void refreshStatus();
+          turnOn.disabled = false;
+          say(msg, L(result === "denied" ? "hud.denied" : "hud.unsupported"), "warn");
+        });
+        cards.push(el(
+          "div",
+          { class: "card" },
+          el("h2", { text: L("hud.title") }),
+          el("div", { class: "muted", text: L("hud.hint") }),
+          el("div", { class: "btns" }, turnOn),
+          msg
+        ));
+      } else if (problem) {
+        cards.push(el(
+          "div",
+          { class: "card" },
+          el("h2", { text: L("hud.title") }),
+          el("div", { class: "warn", text: L("hud.broken", { e: problem }) })
+        ));
+      }
+      cards.unshift(await chatCard(s.enabled, s.connected));
+      if (!s.connected && !ctx.isViewsOn()) cards.unshift(onboardingCard());
+      const refresh = el("button", { text: L("refresh") });
+      refresh.addEventListener("click", () => void refreshStatus());
+      statusView.replaceChildren(...cards, el("div", { class: "btns" }, refresh));
+      void workerReq.then((raw) => {
+        const card = buildWorkerCard(raw, s.sidecarUrl);
+        if (card && s.connected && round === workerRound && conn.isConnected) conn.after(card);
+      });
+    }
+    async function repliesOnly(conversation) {
+      let on;
+      try {
+        on = (await deps.api("GET", `/v1/conversations/${conversation}/replies-only`, void 0, 15e3)).on;
+      } catch {
+        return [];
+      }
+      const box = el("input", { type: "checkbox", "aria-label": L("ro.title") });
+      box.checked = on;
+      const msg = el("div", { class: "msg" });
+      box.addEventListener("change", async () => {
+        box.disabled = true;
+        try {
+          const r = await deps.api(
+            "PUT",
+            `/v1/conversations/${conversation}/replies-only`,
+            { on: box.checked },
+            15e3
+          );
+          box.checked = r.on;
+          say(msg, L(r.on ? "ro.on" : "ro.off"), "ok");
+        } catch (error) {
+          box.checked = !box.checked;
+          say(msg, errorText(lang, error), "err");
+        } finally {
+          box.disabled = false;
+        }
+      });
+      return [
+        el("div", { class: "check" }, box, el("span", { text: L("ro.title") })),
+        el("p", { class: "sub", text: L("ro.sub") }),
+        msg
+      ];
+    }
+    async function showMode(conversation, load) {
+      let mode;
+      try {
+        mode = await deps.api("GET", `/v1/conversations/${conversation}/memory-mode`, void 0, 15e3);
+      } catch {
+        modeCard.style.display = "none";
+        return;
+      }
+      if (load !== ctx.getLoads()) return;
+      const strict = el("input", { type: "checkbox" });
+      strict.checked = mode.strict;
+      const narrators = [
+        ["", L("mode.narrator_none")],
+        ["{{user}}", L("mode.narrator_user")],
+        ...mode.characters.map((n) => [n, n])
+      ];
+      if (mode.narrator && !narrators.some(([v]) => v === mode.narrator)) narrators.push([mode.narrator, mode.narrator]);
+      const narrator = el(
+        "select",
+        { "aria-label": L("mode.narrator") },
+        ...narrators.map(([value, text2]) => el("option", { value, text: text2 }))
+      );
+      narrator.value = mode.narrator ?? "";
+      const save = el("button", { class: "primary", text: L("mode.save") });
+      const msg = el("div", { class: "msg" });
+      save.addEventListener("click", async () => {
+        save.disabled = true;
+        try {
+          const r = await deps.api(
+            "PUT",
+            `/v1/conversations/${conversation}/memory-mode`,
+            { strict: strict.checked, narrator: narrator.value || null },
+            15e3
+          );
+          say(msg, L("mode.saved", { s: L(r.strict ? "mode.on" : "mode.off"), n: r.narrator ?? L("mode.narrator_none") }), "ok");
+        } catch (error) {
+          say(msg, errorText(lang, error), "err");
+        } finally {
+          save.disabled = false;
+        }
+      });
+      modeCard.replaceChildren(
+        el("h2", { text: L("mode.title") }),
+        el("p", { class: "sub", text: L("mode.sub") }),
+        el("div", { class: "check" }, strict, el("span", { text: L("mode.strict") })),
+        el("p", { class: "sub", text: L("mode.strict_sub") }),
+        el("div", { class: "row" }, field(L("mode.narrator"), narrator)),
+        el("p", { class: "sub", text: L("mode.narrator_sub") }),
+        el("div", { class: "btns" }, save),
+        msg,
+        ...await repliesOnly(conversation)
+      );
+      modeCard.style.display = "";
+    }
+    async function showStatusWindows(conversation, load) {
+      let found;
+      try {
+        found = await deps.api("GET", `/v1/conversations/${conversation}/status/candidates`, void 0, 15e3);
+      } catch {
+        statusCard.style.display = "none";
+        return;
+      }
+      if (load !== ctx.getLoads()) return;
+      if (!found || !Array.isArray(found.candidates)) {
+        statusCard.style.display = "none";
+        return;
+      }
+      const msg = el("div", { class: "msg", role: "status" });
+      const card = found.card;
+      const cardLabel = found.card_name || card || "";
+      const act = async (button, method, path, body, done) => {
+        button.disabled = true;
+        try {
+          await deps.api(method, path, body, 3e4);
+          await showStatusWindows(conversation, load);
+          say(statusCard.querySelector(".msg"), done, "ok");
+        } catch (error) {
+          say(msg, errorText(lang, error), "err");
+          button.disabled = false;
+        }
+      };
+      const rows = found.candidates.map((c) => {
+        const preview = c.keys.slice(0, 8).map((k) => `${k}: ${c.values[k] ?? ""}`).join(" \xB7 ") + (c.keys.length > 8 ? " \u2026" : "");
+        const head = el(
+          "div",
+          { class: "line" },
+          el("span", { class: `dot ${c.tracked ? "ok" : "muted"}` }),
+          el("span", { text: L(c.tracked ? "sw.tracked" : "sw.found", { n: c.keys.length, c: c.count }) })
+        );
+        const box = el("div", { class: "sw-window" }, head, el("div", { class: "sub", text: preview }));
+        if (!card) return box;
+        if (!c.tracked) {
+          const track = el("button", { class: "primary", text: L("sw.track") });
+          track.addEventListener("click", () => void act(
+            track,
+            "POST",
+            "/v1/parsers/card/track",
+            { card, conversation_id: conversation, keys: c.keys },
+            L("sw.tracked_now", { card: cardLabel })
+          ));
+          box.append(el("div", { class: "btns" }, track));
+          return box;
+        }
+        const pins = c.keys.map((k) => {
+          const box2 = el("input", { type: "checkbox", value: k });
+          box2.checked = found.pins.includes(k);
+          return el("label", { class: "check" }, box2, el("span", { text: `\u{1F4CC} ${k}` }));
+        });
+        const savePins = el("button", { text: L("sw.save_pins") });
+        savePins.addEventListener("click", () => void act(savePins, "PUT", "/v1/parsers/card/pins", {
+          card,
+          conversation_id: conversation,
+          keys: pins.map((p) => p.querySelector("input")).filter((i) => i.checked).map((i) => i.value)
+        }, L("sw.pins_saved")));
+        const buttons = el("div", { class: "btns" }, savePins);
+        if (c.rule_id) {
+          const untrack = el("button", { text: L("sw.untrack") });
+          untrack.addEventListener("click", () => void act(
+            untrack,
+            "POST",
+            "/v1/parsers/card/untrack",
+            { card, conversation_id: conversation, rule_id: c.rule_id },
+            L("sw.untracked")
+          ));
+          buttons.append(untrack);
+        } else {
+          box.append(el("p", { class: "sub", text: L("sw.by_rule") }));
+        }
+        box.append(el("p", { class: "sub", text: L("sw.pins_sub") }), el("div", { class: "pins" }, ...pins), buttons);
+        return box;
+      });
+      statusCard.replaceChildren(
+        el("h2", { text: L("sw.title") }),
+        el("p", { class: "sub", text: card ? L("sw.sub", { card: cardLabel }) : L("sw.no_card") }),
+        ...rows.length ? rows : [el("p", { class: "muted", text: L("sw.none") })],
+        msg
+      );
+      statusCard.style.display = "";
+    }
+    const historyButton = el("button", { text: L("act.history") });
+    const retryButton = el("button", { text: L("act.retry"), style: "display:none" });
+    const cutButton = el("button", { text: L("act.cut"), style: "display:none" });
+    const cutSummaries = el("input", { type: "checkbox" });
+    const cutSummariesText = el("span");
+    const cutSummariesLabel = el("label", { class: "sub", style: "display:none" }, cutSummaries, cutSummariesText);
+    let cutInfo = null;
+    const rebuildButton = el("button", { text: L("act.rebuild") });
+    const deleteButton = el("button", { text: L("act.delete") });
+    const exportButton = el("button", { text: L("exp.chat") });
+    const notesButton = el("button", { text: L("notes.open") });
+    const factAddButton = el("button", { text: L("rp.fact_add") });
+    const actions = el(
+      "div",
+      {},
+      el(
+        "div",
+        { class: "btns" },
+        retryButton,
+        historyButton,
+        cutButton,
+        cutSummariesLabel,
+        rebuildButton,
+        exportButton,
+        notesButton,
+        factAddButton,
+        deleteButton
+      ),
+      el("details", { class: "sub help" }, el("summary", { text: L("act.help") }), el("p", { text: L("act.sub") }))
+    );
+    const legacyActionBtns = actions.firstElementChild;
+    function restoreLegacyActions() {
+      if (historyButton.parentElement !== legacyActionBtns || factAddButton.parentElement !== legacyActionBtns) {
+        legacyActionBtns.replaceChildren(
+          retryButton,
+          historyButton,
+          cutButton,
+          cutSummariesLabel,
+          rebuildButton,
+          exportButton,
+          notesButton,
+          factAddButton,
+          deleteButton
+        );
+      }
+    }
+    const confirmable = [
+      [rebuildButton, "act.rebuild", "primary"],
+      [deleteButton, "act.delete", "danger"],
+      [cutButton, "act.cut", "primary"]
+    ];
+    let armed = null;
+    let armTimer = 0;
+    function disarm() {
+      window.clearTimeout(armTimer);
+      armed = null;
+      for (const [button, label] of confirmable) {
+        button.textContent = L(label);
+        button.className = "";
+      }
+    }
+    function confirmed(button, confirm, cls) {
+      if (armed === button) {
+        disarm();
+        return true;
+      }
+      disarm();
+      armed = button;
+      button.textContent = L(confirm);
+      button.className = cls;
+      armTimer = window.setTimeout(disarm, 6e3);
+      return false;
+    }
+    function actionError(error) {
+      return /HTTP 409/.test(error instanceof Error ? error.message : String(error)) ? L("act.off") : errorText(lang, error);
+    }
+    const count2 = (n) => n.toLocaleString("en-US");
+    function showCut(info) {
+      cutInfo = info && info.turns + info.windows > 0 ? info : null;
+      if (armed === cutButton) disarm();
+      cutButton.style.display = cutInfo ? "" : "none";
+      cutSummariesLabel.style.display = cutInfo && cutInfo.windows > 0 ? "" : "none";
+      if (!cutInfo || cutInfo.windows === 0) cutSummaries.checked = false;
+      if (cutInfo) cutSummariesText.textContent = " " + L("act.cut_summaries", { w: cutInfo.windows, low: count2(cutInfo.slow), high: count2(cutInfo.shigh) });
+    }
+    async function loadCut(conversation) {
+      let info = null;
+      try {
+        const r = await deps.api("GET", `/v1/conversations/${conversation}/cut-turns`);
+        const e = r.extract ?? {}, s = r.summarize ?? {};
+        info = {
+          turns: Number(e.turns) || 0,
+          windows: Number(s.windows) || 0,
+          low: Number(e.input_tokens?.[0]) || 0,
+          high: Number(e.input_tokens?.[1]) || 0,
+          slow: Number(s.input_tokens?.[0]) || 0,
+          shigh: Number(s.input_tokens?.[1]) || 0
+        };
+      } catch {
+        info = null;
+      }
+      if (ctx.getActionConversation() === conversation) showCut(info);
+      return cutInfo;
+    }
+    cutButton.addEventListener("click", async () => {
+      const conversation = ctx.getActionConversation();
+      const info = cutInfo;
+      if (!conversation || !info) return;
+      const both = cutSummaries.checked && info.windows > 0;
+      if (armed !== cutButton) {
+        disarm();
+        armed = cutButton;
+        cutButton.textContent = both ? L("act.cut_confirm_sum", { n: info.turns, w: info.windows, low: count2(info.low + info.slow), high: count2(info.high + info.shigh) }) : L("act.cut_confirm", { n: info.turns, low: count2(info.low), high: count2(info.high) });
+        cutButton.className = "primary";
+        armTimer = window.setTimeout(disarm, 6e3);
+        return;
+      }
+      disarm();
+      cutButton.disabled = true;
+      say(actionMsg, L("act.working"));
+      try {
+        const r = await deps.api(
+          "POST",
+          `/v1/conversations/${conversation}/read-cut`,
+          { summaries: both },
+          3e4
+        );
+        const tCount = r.queued.extract ?? 0, sCount = r.queued.summarize ?? 0;
+        say(actionMsg, tCount + sCount ? L("act.cut_done", { t: tCount, s: sCount }) : L("act.history_none"), "ok");
+        if (tCount + sCount) deps.hud.background(conversation);
+        await loadCut(conversation);
+        await ctx.onShowInspector();
+      } catch (error) {
+        say(actionMsg, actionError(error), "err");
+      } finally {
+        cutButton.disabled = false;
+      }
+    });
+    retryButton.addEventListener("click", async () => {
+      const conversation = ctx.getActionConversation();
+      if (!conversation) return;
+      disarm();
+      retryButton.disabled = true;
+      say(actionMsg, L("act.working"));
+      try {
+        const r = await deps.api(
+          "POST",
+          `/v1/conversations/${conversation}/retry-failed`,
+          {},
+          3e4
+        );
+        const n = Object.values(r.retried ?? {}).reduce((a, b) => a + (Number(b) || 0), 0);
+        say(actionMsg, n ? L("act.retry_done", { n }) : L("act.retry_none"), "ok");
+        if (n) deps.hud.background(conversation);
+        await ctx.onShowInspector();
+      } catch (error) {
+        say(actionMsg, actionError(error), "err");
+      } finally {
+        retryButton.disabled = false;
+      }
+    });
+    historyButton.addEventListener("click", async () => {
+      const conversation = ctx.getActionConversation();
+      if (!conversation) return;
+      disarm();
+      historyButton.disabled = true;
+      say(actionMsg, L("act.working"));
+      try {
+        const r = await deps.api("POST", `/v1/conversations/${conversation}/extract-history`, {}, 3e4);
+        const n = (r.queued.extract ?? 0) + (r.queued.embed ?? 0);
+        say(actionMsg, n ? L("act.history_done", { t: r.queued.extract ?? 0, m: r.queued.embed ?? 0 }) : L("act.history_none"), "ok");
+        if (n) deps.hud.background(conversation);
+        await ctx.onShowInspector();
+      } catch (error) {
+        say(actionMsg, actionError(error), "err");
+      } finally {
+        historyButton.disabled = false;
+      }
+    });
+    rebuildButton.addEventListener("click", async () => {
+      const conversation = ctx.getActionConversation();
+      if (!conversation || !confirmed(rebuildButton, "act.rebuild_confirm", "primary")) return;
+      rebuildButton.disabled = true;
+      say(actionMsg, L("act.working"));
+      try {
+        const r = await deps.api("POST", `/v1/conversations/${conversation}/rebuild`, {}, 3e4);
+        say(actionMsg, L("act.rebuild_done", { d: r.discarded ?? 0, t: r.queued.extract ?? 0 }), "ok");
+        deps.hud.background(conversation);
+        await ctx.onShowInspector();
+      } catch (error) {
+        say(actionMsg, actionError(error), "err");
+      } finally {
+        rebuildButton.disabled = false;
+      }
+    });
+    deleteButton.addEventListener("click", async () => {
+      const conversation = ctx.getActionConversation();
+      if (!conversation || !confirmed(deleteButton, "act.delete_confirm", "danger")) return;
+      deleteButton.disabled = true;
+      say(actionMsg, L("act.working"));
+      try {
+        const r = await deps.api("POST", `/v1/conversations/${conversation}/delete`, {}, 6e4);
+        ctx.onDeleteDone();
+        await ctx.onShowInspector("/v1/inspector");
+        say(actionMsg, L("act.delete_done", { m: r.deleted.messages ?? 0 }), "ok");
+      } catch (error) {
+        say(actionMsg, errorText(lang, error), "err");
+      } finally {
+        deleteButton.disabled = false;
+      }
+    });
+    notesButton.addEventListener("click", () => {
+      const conversation = ctx.getActionConversation();
+      if (conversation) ctx.onToggleNotes(conversation);
+    });
+    factAddButton.addEventListener("click", () => {
+      const conversation = ctx.getActionConversation();
+      if (conversation) ctx.onToggleFactAdd(conversation);
+    });
+    exportButton.addEventListener("click", async () => {
+      const conversation = ctx.getActionConversation();
+      if (conversation) await ctx.onExportChat(exportButton, conversation);
+    });
+    async function retryFrom(conversation) {
+      if (!conversation) return;
+      say(actionMsg, L("act.working"));
+      try {
+        const r = await deps.api(
+          "POST",
+          `/v1/conversations/${conversation}/retry-failed`,
+          {},
+          3e4
+        );
+        const n = Object.values(r.retried ?? {}).reduce((a, b) => a + (Number(b) || 0), 0);
+        say(actionMsg, n ? L("act.retry_done", { n }) : L("act.retry_none"), "ok");
+        if (n) deps.hud.background(conversation);
+        await ctx.onShowInspector();
+      } catch (error) {
+        say(actionMsg, actionError(error), "err");
+      }
+    }
+    function buildMaintenanceCard(cid) {
+      const maintRow = (titleText, desc, badgeKey, badgeCls, btn, danger = false) => el(
+        "div",
+        { class: `maint-row${danger ? " danger-row" : ""}` },
+        el(
+          "div",
+          { class: "maint-info" },
+          el("div", { class: "maint-title" }, el("span", { text: titleText }), el("span", { class: `badge ${badgeCls}`, text: L(badgeKey) })),
+          el("div", { class: "maint-desc", text: L(desc) })
+        ),
+        btn
+      );
+      const maintRows = [];
+      if (retryButton.style.display !== "none") {
+        maintRows.push(maintRow(L("act.retry"), "set.act_retry_desc", "set.badge_llm", "b-llm", retryButton));
+      }
+      const cutSlot = el("div", { style: "display:none" });
+      void loadCut(cid).then((info) => {
+        if (!info || !cutSlot.isConnected || ctx.getActionConversation() !== cid) return;
+        cutSlot.replaceChildren(el(
+          "div",
+          { class: "maint-row" },
+          el(
+            "div",
+            { class: "maint-info" },
+            el("div", { class: "maint-title" }, el("span", { text: L("act.cut") }), el("span", { class: "badge b-llm", text: L("set.badge_llm") })),
+            el("div", { class: "maint-desc", text: L("set.act_cut_desc", { n: info.turns, low: count2(info.low), high: count2(info.high) }) }),
+            cutSummariesLabel
+          ),
+          cutButton
+        ));
+        cutSlot.style.display = "";
+      });
+      maintRows.push(
+        maintRow(L("act.history"), "set.act_history_desc", "set.badge_llm", "b-llm", historyButton),
+        cutSlot,
+        maintRow(L("act.rebuild"), "set.act_rebuild_desc", "set.badge_warn", "b-warn", rebuildButton),
+        maintRow(L("exp.chat"), "set.act_export_desc", "set.badge_local", "b-free", exportButton),
+        maintRow(L("act.delete"), "set.act_delete_desc", "set.badge_danger", "b-danger", deleteButton, true)
+      );
+      return el(
+        "div",
+        { class: "card" },
+        el("h2", { text: L("set.maint_title") }),
+        el("p", { class: "sub", text: L("set.maint_sub") }),
+        el("div", { class: "maint-list" }, ...maintRows),
+        actionMsg
+      );
+    }
+    return {
+      actions,
+      fetchWorkerStatus,
+      onboardingCard,
+      refreshStatus,
+      appendHomeWorkerCard,
+      stopWorkerAuto,
+      chatCard,
+      showMode,
+      showStatusWindows,
+      restoreLegacyActions,
+      syncPageActions(page, conversation) {
+        retryButton.style.display = page.querySelector(".has-failed") ? "" : "none";
+        if (page.querySelector(".has-cut") && conversation) void loadCut(conversation);
+        else showCut(null);
+      },
+      resetPageActions() {
+        retryButton.style.display = "none";
+        showCut(null);
+      },
+      disarm,
+      retryFrom,
+      buildMaintenanceCard,
+      cleanup() {
+        window.clearTimeout(armTimer);
+        stopWorkerAuto();
+      }
+    };
+  }
+
   // src/graph.ts
   var SVG = "http://www.w3.org/2000/svg";
   var UUID2 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-  var KINDS = /* @__PURE__ */ new Set(["character", "group", "place"]);
+  var KINDS2 = /* @__PURE__ */ new Set(["character", "group", "place"]);
   var EDGE_KINDS = /* @__PURE__ */ new Set(["tie", "group", "place"]);
   var MARKS = /* @__PURE__ */ new Set(["setting", "story", "changed"]);
   var LIMIT = { nodes: 2e3, edges: 6e3, text: 200 };
@@ -4619,7 +6202,7 @@ ${GUARD_LINE}` : "";
   var NAMES_FROM = 60;
   var NAME_MAX = 24;
   var str = (v, max = LIMIT.text) => typeof v === "string" && v.length <= max ? v : null;
-  var num2 = (v) => typeof v === "number" && Number.isFinite(v) && Math.abs(v) < 1e6 ? v : null;
+  var num3 = (v) => typeof v === "number" && Number.isFinite(v) && Math.abs(v) < 1e6 ? v : null;
   function parseGraph(raw) {
     if (!raw || typeof raw !== "object") return null;
     const r = raw;
@@ -4627,9 +6210,9 @@ ${GUARD_LINE}` : "";
     if (r.nodes.length > LIMIT.nodes || r.edges.length + r.suspects.length > LIMIT.edges) return null;
     const nodes = [];
     for (const n of r.nodes) {
-      const id = str(n?.id), name = str(n?.name), kind = str(n?.kind), x = num2(n?.x), y = num2(n?.y);
+      const id = str(n?.id), name = str(n?.name), kind = str(n?.kind), x = num3(n?.x), y = num3(n?.y);
       const entity = n?.entity === null ? null : str(n?.entity);
-      if (id === null || name === null || kind === null || !KINDS.has(kind) || x === null || y === null) return null;
+      if (id === null || name === null || kind === null || !KINDS2.has(kind) || x === null || y === null) return null;
       if (entity !== null && !UUID2.test(entity)) return null;
       nodes.push({ id, name, kind, lead: n.lead === true, entity, x, y });
     }
@@ -4993,190 +6576,2002 @@ ${GUARD_LINE}` : "";
     pick(g.focus);
   }
 
-  // src/workertext.ts
-  var DISMISS_KEY = "nmos_worker_dismiss_v1";
-  function workerDismissalOf(s) {
-    const calls2 = validCalls(s.calls);
-    return {
-      lastErrorAt: s.last_error?.at ?? null,
-      dead: s.dead_recent,
-      retrying: s.retrying,
-      callsFailed: calls2 ? calls2.failed : 0
-    };
-  }
-  function isWorkerDismissed(s, dismissed) {
-    if (!dismissed) return false;
-    if (s.dead_recent > dismissed.dead) return false;
-    if (s.retrying > dismissed.retrying) return false;
-    const calls2 = validCalls(s.calls);
-    if ((calls2 ? calls2.failed : 0) > dismissed.callsFailed) return false;
-    if (s.last_error) {
-      if (!dismissed.lastErrorAt) return false;
-      const curAt = Date.parse(s.last_error.at);
-      const oldAt = Date.parse(dismissed.lastErrorAt);
-      if (Number.isNaN(curAt) || Number.isNaN(oldAt) || curAt > oldAt) return false;
+  // src/ui-inspector.ts
+  function createInspectorHelpers(ctx) {
+    const { deps, lang, L, root, inspectorBody, factAddCard, repairs } = ctx;
+    let inspectorTabCtrl = null;
+    function place() {
+      const open = Array.from(inspectorBody.querySelectorAll("details[id]")).filter((d) => d.open);
+      return {
+        path: ctx.getInspectorPath(),
+        scroll: root.scrollTop,
+        open: open.map((d) => d.id),
+        tab: inspectorTabCtrl ? inspectorTabCtrl.getState() : null
+      };
     }
-    return true;
-  }
-  function validDismissal(raw) {
-    if (!isObject(raw)) return false;
-    if (raw.lastErrorAt !== null && (typeof raw.lastErrorAt !== "string" || Number.isNaN(Date.parse(raw.lastErrorAt)))) {
-      return false;
+    function restore(at) {
+      if (inspectorTabCtrl && at.tab) {
+        inspectorTabCtrl.setState(at.tab);
+        if (at.tab === "__all__") {
+          for (const d of Array.from(inspectorBody.querySelectorAll("details[id]"))) d.open = at.open.includes(d.id);
+        }
+      } else {
+        for (const d of Array.from(inspectorBody.querySelectorAll("details[id]"))) d.open = at.open.includes(d.id);
+      }
+      root.scrollTop = at.scroll;
     }
-    return isCount(raw.dead) && isCount(raw.retrying) && isCount(raw.callsFailed);
-  }
-  function loadWorkerDismissal(scope, storage) {
-    try {
-      const raw = (storage ?? globalThis.localStorage)?.getItem(DISMISS_KEY);
-      if (!raw) return null;
-      const parsed = JSON.parse(raw);
-      if (!isObject(parsed)) return null;
-      const entry = parsed[scope || "_"];
-      return validDismissal(entry) ? entry : null;
-    } catch {
-      return null;
-    }
-  }
-  function saveWorkerDismissal(scope, value, storage) {
-    try {
-      const store = storage ?? globalThis.localStorage;
-      if (!store) return;
-      let map = {};
+    async function loadGraph(box, note, everyone) {
+      const from = ctx.getInspectorPath();
+      const conv = /^\/v1\/views\/c\/[^/]+\/map(?:\?|$)/.test(from) ? inspectorConversation(from) : null;
+      if (!conv) return void box.replaceWith(note);
+      const focus = /\?focus=([0-9a-f-]{36})$/i.exec(from)?.[1];
+      box.replaceChildren(el("div", { class: "muted", text: L("insp.loading") }));
       try {
-        const prev = JSON.parse(store.getItem(DISMISS_KEY) ?? "{}");
-        if (isObject(prev)) {
-          for (const [k, v] of Object.entries(prev)) {
-            if (validDismissal(v)) map[k] = v;
+        const query = [focus ? `focus=${focus}` : "", everyone ? "all=1" : "", lang === "en" ? "lang=en" : ""].filter(Boolean).join("&");
+        const raw = await deps.api("GET", `/v1/views/c/${conv}/map/graph${query ? `?${query}` : ""}`, void 0, 15e3);
+        if (!box.isConnected || ctx.getInspectorPath() !== from) return;
+        const graph = parseGraph(raw);
+        if (!graph?.edges.length) return void box.replaceWith(note);
+        drawGraph(box, graph, (entity) => ctx.go(`/v1/views/c/${conv}/map?focus=${entity}`), (all) => void loadGraph(box, note, all), {
+          labels: {
+            search: L("graph.search"),
+            zoomIn: L("graph.zoom_in"),
+            zoomOut: L("graph.zoom_out"),
+            filterAll: L("graph.filter_all"),
+            filterSetting: L("graph.filter_setting"),
+            filterStory: L("graph.filter_story"),
+            filterChanged: L("graph.filter_changed"),
+            filterSplit: L("graph.filter_split"),
+            openPerson: L("graph.open_person"),
+            focusPerson: L("graph.focus_person"),
+            noTies: L("graph.no_ties")
+          },
+          openPerson: (entity) => ctx.go(`/v1/views/c/${conv}/person/${entity}`)
+        });
+      } catch {
+        if (box.isConnected) box.replaceWith(note);
+      }
+    }
+    async function loadTimeline(box, span) {
+      const from = ctx.getInspectorPath();
+      box.dataset.state = "loading";
+      box.replaceChildren(el("div", { class: "muted", text: L("insp.loading") }));
+      try {
+        const asked = box.classList.contains("tl-status") ? "part=status" : "part=timeline";
+        const query = [asked, span ? `span=${span}` : "", lang === "en" ? "lang=en" : ""].filter(Boolean).join("&");
+        const r = await deps.api("GET", `${from}?${query}`, void 0, 15e3);
+        if (!box.isConnected || ctx.getInspectorPath() !== from) return;
+        const part = safeFragment(r.html);
+        placeMarks(part);
+        box.replaceChildren(part);
+        box.dataset.state = "loaded";
+      } catch (error) {
+        if (!box.isConnected) return;
+        delete box.dataset.state;
+        box.replaceChildren(el("div", { class: "card err", text: errorText(lang, error) }));
+      }
+    }
+    function showMark(mark) {
+      const timeline = mark.closest(".tl");
+      const row = mark.closest(".tl-row");
+      if (!timeline || !row) return;
+      timeline.querySelector(".tl-card")?.remove();
+      if (mark.classList.contains("sel")) return void mark.classList.remove("sel");
+      for (const on of Array.from(timeline.querySelectorAll(".sel"))) on.classList.remove("sel");
+      mark.classList.add("sel");
+      row.after(markDetail(mark, { canon: L("tl.canon"), owner: L("tl.owner") }));
+    }
+    function enhance(page) {
+      const inspectorPath = ctx.getInspectorPath();
+      repairs.resetClosers();
+      inspectorTabCtrl = null;
+      for (const slot of Array.from(page.querySelectorAll(".v-filter"))) {
+        const box = el("input", { type: "search", placeholder: L("chats.search"), "aria-label": L("chats.search") });
+        box.addEventListener("input", () => {
+          const q = box.value.trim().toLowerCase();
+          for (const row of Array.from(inspectorBody.querySelectorAll(".v-chat"))) {
+            row.style.display = !q || (row.textContent ?? "").toLowerCase().includes(q) ? "" : "none";
+          }
+        });
+        slot.append(box);
+      }
+      if (inspectorPath.includes("/memory")) {
+        const docMain = page.querySelector(".v-doc-main") ?? page.querySelector(".v-doc");
+        if (docMain) {
+          const docInput = el("input", { type: "search", placeholder: L("mem.search_doc"), "aria-label": L("mem.search_doc") });
+          const emptyNote = el("p", { class: "v-note doc-search-empty", style: "display:none", text: L("mem.search_empty") });
+          const searchBar = el("div", { class: "doc-search-bar" }, docInput, emptyNote);
+          let threadKind = "all";
+          const applyDocFilter = () => {
+            const q = docInput.value.trim().toLowerCase();
+            const active = q.length > 0 || threadKind !== "all";
+            let visibleSecs = 0;
+            for (const sec of Array.from(inspectorBody.querySelectorAll(".v-sec"))) {
+              const isOpenSec = sec.id === "s-open";
+              for (const det of Array.from(sec.querySelectorAll("details.v-more"))) {
+                if (active) {
+                  if (!("wasOpen" in det.dataset)) det.dataset.wasOpen = det.open ? "1" : "0";
+                  det.open = true;
+                } else if ("wasOpen" in det.dataset) {
+                  det.open = det.dataset.wasOpen === "1";
+                  delete det.dataset.wasOpen;
+                }
+              }
+              const rows = Array.from(sec.querySelectorAll(".v-line, .v-ev"));
+              if (!rows.length) {
+                const show = !q || (sec.textContent ?? "").toLowerCase().includes(q);
+                sec.style.display = show ? "" : "none";
+                if (show) visibleSecs += 1;
+                continue;
+              }
+              let shownRows = 0;
+              for (const row of rows) {
+                const textOk = !q || (row.textContent ?? "").toLowerCase().includes(q);
+                const kindOk = !isOpenSec || threadKind === "all" || !!row.querySelector(`.v-tag.k-${threadKind}`);
+                const show = textOk && kindOk;
+                row.style.display = show ? "" : "none";
+                if (show) shownRows += 1;
+              }
+              const showSec = shownRows > 0 || !active && !isOpenSec;
+              sec.style.display = showSec ? "" : "none";
+              if (showSec) visibleSecs += 1;
+            }
+            emptyNote.style.display = active && visibleSecs === 0 ? "" : "none";
+          };
+          docInput.addEventListener("input", applyDocFilter);
+          docMain.prepend(searchBar);
+          const openSec = page.querySelector("#s-open");
+          if (openSec) {
+            const kinds = ["promise", "goal", "threat", "question", "debt"].filter((k) => openSec.querySelector(`.v-tag.k-${k}`));
+            if (kinds.length > 1) {
+              const chips = el("div", { class: "filter-chips" });
+              const btns = [];
+              for (const k of ["all", ...kinds]) {
+                const b = el("button", {
+                  type: "button",
+                  class: `filter-chip${k === "all" ? " on" : ""}`,
+                  "data-th-kind": k,
+                  text: L(`mem.filter_${k}`)
+                });
+                b.addEventListener("click", () => {
+                  threadKind = k;
+                  for (const x of btns) x.classList.toggle("on", x.dataset.thKind === k);
+                  applyDocFilter();
+                });
+                btns.push(b);
+                chips.append(b);
+              }
+              const h2 = openSec.querySelector(".v-h2");
+              if (h2) h2.after(chips);
+              else openSec.prepend(chips);
+            }
           }
         }
-      } catch {
-        map = {};
       }
-      const key = scope || "_";
-      if (value) map[key] = value;
-      else delete map[key];
-      store.setItem(DISMISS_KEY, JSON.stringify(map));
-    } catch {
+      if (inspectorPath.includes("/explore")) {
+        const slot = page.querySelector(".v-exp-toolbar-slot");
+        const cards = Array.from(page.querySelectorAll(".v-exp-card"));
+        const sections = Array.from(page.querySelectorAll(".v-sec[data-cat]"));
+        if (slot) {
+          const CATS = ["facts", "pairs", "threads", "epistemic", "items", "entities", "canon"];
+          const whoCounts = /* @__PURE__ */ new Map();
+          let canonCount = 0;
+          let nonCanonStoryCount = 0;
+          for (const c of cards) {
+            const isCanon = c.getAttribute("data-canon") === "1";
+            if (isCanon) canonCount += 1;
+            else if (["facts", "pairs", "items"].includes(c.getAttribute("data-cat") ?? "")) nonCanonStoryCount += 1;
+            const rawWho = c.getAttribute("data-who") ?? "";
+            for (const w of rawWho.split("|")) {
+              const name2 = w.trim();
+              if (name2) whoCounts.set(name2, (whoCounts.get(name2) ?? 0) + 1);
+            }
+          }
+          let activeCat = "all";
+          let includeCanon = canonCount > 0 && nonCanonStoryCount === 0;
+          const catBtns = /* @__PURE__ */ new Map();
+          const chipsRow = el("div", { class: "filter-chips" });
+          const presentCats = CATS.filter((k) => cards.some((c) => c.getAttribute("data-cat") === k));
+          for (const k of ["all", ...presentCats]) {
+            const btn = el("button", {
+              type: "button",
+              class: `filter-chip${k === "all" ? " on" : ""}`,
+              "data-exp-cat": k,
+              text: L(`exp.cat_${k}`)
+            });
+            btn.addEventListener("click", () => {
+              activeCat = k;
+              for (const [ck, b] of catBtns) b.classList.toggle("on", ck === k);
+              applyExploreFilter();
+              if (root.scrollTop > 220) ctx.scrollPanelTop(0);
+            });
+            catBtns.set(k, btn);
+            chipsRow.append(btn);
+          }
+          const searchInput = el("input", { type: "search", placeholder: L("exp.search"), "aria-label": L("exp.search") });
+          const controls = el("div", { class: "exp-controls" }, searchInput);
+          const whoNames = Array.from(whoCounts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([name2]) => name2);
+          let whoSelect = null;
+          if (whoNames.length) {
+            whoSelect = el(
+              "select",
+              { class: "exp-who", "aria-label": L("exp.who_label") },
+              el("option", { value: "", text: L("exp.who_all") }),
+              ...whoNames.map((name2) => el("option", { value: name2, text: name2 }))
+            );
+            whoSelect.addEventListener("change", () => applyExploreFilter());
+            controls.append(whoSelect);
+          }
+          if (canonCount > 0) {
+            const canonBtn = el("button", {
+              type: "button",
+              class: `filter-chip exp-canon-toggle${includeCanon ? " on" : ""}`,
+              text: L("exp.include_canon", { n: canonCount })
+            });
+            canonBtn.addEventListener("click", () => {
+              includeCanon = !includeCanon;
+              canonBtn.classList.toggle("on", includeCanon);
+              applyExploreFilter();
+            });
+            controls.append(canonBtn);
+          }
+          const convId = inspectorConversation(inspectorPath);
+          if (convId) {
+            const addBtn = el("button", { type: "button", class: "primary mini exp-add", text: L("exp.add_fact") });
+            addBtn.addEventListener("click", () => {
+              if (factAddCard.style.display !== "none") {
+                factAddCard.style.display = "none";
+                return;
+              }
+              factAddCard.style.display = "";
+              void repairs.buildFactAdd(convId);
+              factAddCard.scrollIntoView({ block: "nearest" });
+            });
+            controls.append(addBtn);
+          }
+          const emptyNote = el("div", { class: "exp-empty", style: "display:none", text: L("exp.empty") });
+          const toolbar = el("div", { class: "exp-toolbar" }, chipsRow, controls);
+          slot.replaceChildren(toolbar, emptyNote);
+          const applyExploreFilter = () => {
+            const q = searchInput.value.trim().toLowerCase();
+            const selectedWho = whoSelect?.value ?? "";
+            const perCat = /* @__PURE__ */ new Map();
+            let totalMatchingAll = 0;
+            let visibleTotal = 0;
+            for (const card of cards) {
+              const cat = card.getAttribute("data-cat") ?? "";
+              const isCanon = card.getAttribute("data-canon") === "1";
+              const whoOk = !selectedWho || (card.getAttribute("data-who") ?? "").split("|").includes(selectedWho);
+              const textOk = !q || (card.textContent ?? "").toLowerCase().includes(q);
+              const canonOkForAll = includeCanon || !isCanon;
+              if (whoOk && textOk && (cat === "canon" || canonOkForAll)) {
+                perCat.set(cat, (perCat.get(cat) ?? 0) + 1);
+                totalMatchingAll += 1;
+              }
+              const catOk = activeCat === "all" || cat === activeCat;
+              const canonOk = activeCat === "canon" || includeCanon || !isCanon;
+              const show = catOk && canonOk && whoOk && textOk;
+              card.style.display = show ? "" : "none";
+              if (show) visibleTotal += 1;
+            }
+            for (const [k, btn] of catBtns) {
+              const n = k === "all" ? totalMatchingAll : perCat.get(k) ?? 0;
+              btn.textContent = `${L(`exp.cat_${k}`)} (${n})`;
+            }
+            for (const sec of sections) {
+              const cat = sec.getAttribute("data-cat") ?? "";
+              const secCards = cards.filter((c) => c.getAttribute("data-cat") === cat);
+              const shown = secCards.filter((c) => c.style.display !== "none").length;
+              const catOk = activeCat === "all" || cat === activeCat;
+              const hasActiveFilter = q.length > 0 || selectedWho.length > 0 || activeCat !== "all";
+              sec.style.display = catOk && (shown > 0 || !hasActiveFilter && secCards.length === 0) ? "" : "none";
+              const badge = sec.querySelector(".v-h2 .v-n");
+              if (badge) badge.textContent = String(shown);
+            }
+            emptyNote.style.display = cards.length > 0 && visibleTotal === 0 ? "" : "none";
+          };
+          searchInput.addEventListener("input", applyExploreFilter);
+          applyExploreFilter();
+        }
+      }
+      if (inspectorPath.startsWith("/v1/inspector/calls")) {
+        const tbl = page.querySelector("table");
+        const rows = tbl ? Array.from(tbl.querySelectorAll("tbody tr")) : [];
+        if (tbl && rows.length) {
+          let fails = 0;
+          for (const tr of rows) {
+            const outcome = (tr.children[2]?.textContent ?? "").trim().toLowerCase();
+            const isOk = outcome === "ok" || outcome === "\uC131\uACF5";
+            if (!isOk) {
+              tr.classList.add("call-fail");
+              fails += 1;
+            }
+          }
+          const allBtn = el("button", { type: "button", class: "filter-chip on", text: L("calls.filter_all", { n: rows.length }) });
+          const failBtn = el("button", { type: "button", class: "filter-chip", text: L("calls.filter_fail", { n: fails }) });
+          const setFailOnly = (only) => {
+            allBtn.classList.toggle("on", !only);
+            failBtn.classList.toggle("on", only);
+            for (const tr of rows) tr.style.display = only && !tr.classList.contains("call-fail") ? "none" : "";
+          };
+          allBtn.addEventListener("click", () => setFailOnly(false));
+          failBtn.addEventListener("click", () => setFailOnly(true));
+          tbl.before(el("div", { class: "filter-chips" }, allBtn, failBtn));
+        }
+      }
+      for (const box of Array.from(page.querySelectorAll("details > .tl-lazy"))) {
+        const section = box.parentElement;
+        section.addEventListener("toggle", () => {
+          if (section.open && !box.dataset.state) void loadTimeline(box, "");
+        });
+      }
+      const toc = page.querySelector("p.toc");
+      const detailSecs = Array.from(page.querySelectorAll('details[id^="s-"]'));
+      if (toc && detailSecs.length >= 2) {
+        const secById = new Map(detailSecs.map((d) => [d.id, d]));
+        const tocLinks = Array.from(toc.querySelectorAll("a")).filter((a) => {
+          const sid = sectionTarget(a.getAttribute("href"));
+          return Boolean(sid && secById.has(sid));
+        });
+        if (tocLinks.length >= 2) {
+          const defaultOpen = new Set(detailSecs.filter((d) => d.open).map((d) => d.id));
+          let showAll = false;
+          let activeId = (detailSecs.find((d) => d.open) ?? detailSecs[0]).id;
+          const toggleBtn = el("button", { type: "button", class: "mini toc-all" });
+          toc.classList.add("insp-tabs");
+          toc.setAttribute("role", "tablist");
+          for (const a of tocLinks) a.setAttribute("role", "tab");
+          toc.replaceChildren(...tocLinks, toggleBtn);
+          const triggerLazy = (d) => {
+            const lazyBox = d.querySelector(":scope > .tl-lazy");
+            if (lazyBox && !lazyBox.dataset.state) void loadTimeline(lazyBox, "");
+          };
+          const renderTabs = () => {
+            for (const d of detailSecs) {
+              if (showAll) {
+                d.style.display = "";
+                d.open = defaultOpen.has(d.id) || d.id === activeId;
+              } else {
+                const on = d.id === activeId;
+                d.style.display = on ? "" : "none";
+                if (on) {
+                  d.open = true;
+                  triggerLazy(d);
+                }
+              }
+            }
+            for (const a of tocLinks) {
+              const on = !showAll && sectionTarget(a.getAttribute("href")) === activeId;
+              a.classList.toggle("on", on);
+              a.setAttribute("aria-selected", on ? "true" : "false");
+            }
+            toggleBtn.textContent = L(showAll ? "insp.tab_one" : "insp.tab_all");
+            toggleBtn.classList.toggle("on", showAll);
+            toggleBtn.setAttribute("aria-pressed", showAll ? "true" : "false");
+          };
+          toggleBtn.addEventListener("click", () => {
+            showAll = !showAll;
+            renderTabs();
+          });
+          inspectorTabCtrl = {
+            getState: () => showAll ? "__all__" : activeId,
+            setState: (state) => {
+              if (state === "__all__") {
+                showAll = true;
+              } else if (secById.has(state)) {
+                showAll = false;
+                activeId = state;
+              }
+              renderTabs();
+            },
+            focus: (sectionId) => {
+              if (!secById.has(sectionId)) return false;
+              activeId = sectionId;
+              renderTabs();
+              return true;
+            },
+            selectSection: (sectionId) => {
+              if (showAll || !secById.has(sectionId)) return false;
+              activeId = sectionId;
+              renderTabs();
+              const secEl = secById.get(sectionId);
+              const secTop = secEl.getBoundingClientRect().top;
+              const tocBot = toc.getBoundingClientRect().bottom;
+              if (secTop < tocBot) ctx.scrollPanelTop(Math.max(0, root.scrollTop + secTop - tocBot - 10));
+              return true;
+            }
+          };
+          renderTabs();
+        }
+      }
+      const note = ctx.isGraphOn() ? page.querySelector(".v-graph-note") : null;
+      if (note) {
+        const box = el("div", { class: "v-graph panel" });
+        note.replaceWith(box);
+        void loadGraph(box, note, false);
+      }
+      for (const spot of Array.from(page.querySelectorAll("span.rp[data-repair]"))) {
+        const action = repairAction(spot.getAttribute("data-repair"));
+        if (!action) continue;
+        spot.replaceChildren(...repairs.repairControls(action));
+        if (action.kind === "fact_retract" && spot.closest("#s-facts") && !spot.closest("details.fold") && !spot.closest('[data-canon="1"]') && !spot.parentElement?.querySelector('[data-repair^="fact_hidden:"]')) {
+          const hid = el("span", { class: "rp" });
+          hid.replaceChildren(...repairs.repairControls({ kind: "fact_hidden", item: action.item, extra: null }));
+          spot.after(hid);
+        }
+      }
+      for (const td of Array.from(page.querySelectorAll("td"))) {
+        const rps = Array.from(td.children).filter(
+          (c) => c.matches("span.rp") && c.childElementCount > 0
+        );
+        if (!rps.length) continue;
+        const hasContent = Array.from(td.childNodes).some((n) => n.nodeType === 3 && (n.textContent ?? "").trim().length > 0 || n.nodeType === 1 && !n.matches("span.rp, span.rq"));
+        const bar = el("div", { class: hasContent ? "rp-bar has-sep" : "rp-bar" });
+        bar.append(...rps);
+        td.append(bar);
+      }
+      repairs.bindBulkMarks(page);
+      for (const span of Array.from(page.querySelectorAll("span.ts[title]"))) {
+        const shown = localTime(span.getAttribute("title") ?? "", lang);
+        if (!shown) continue;
+        span.textContent = shown.text;
+        span.setAttribute("title", shown.title);
+      }
+      const who = page.querySelector("p.who");
+      if (!who) return;
+      const name = who.querySelector("span")?.textContent ?? "";
+      const picker = el("select", { "aria-label": name });
+      for (const choice of Array.from(who.querySelectorAll("a, b"))) {
+        const path = choice.tagName === "B" ? inspectorPath : inspectorApiPath(choice.getAttribute("href"));
+        if (path) picker.append(el("option", { value: path, text: choice.textContent ?? "", selected: choice.tagName === "B" }));
+      }
+      picker.addEventListener("change", () => ctx.go(picker.value));
+      who.replaceChildren(el("span", { class: "muted", text: name }), picker);
     }
-  }
-  var KINDS2 = /* @__PURE__ */ new Set(["extract", "reveal", "summarize", "canon", "embed"]);
-  var COUNTS = ["queued_total", "running", "retrying", "dead_recent", "done_recent", "recent_minutes", "dead_hours"];
-  var isCount = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
-  var isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
-  function valid(s) {
-    if (!isObject(s) || !COUNTS.every((k) => isCount(s[k])) || !isObject(s.queued)) return false;
-    if (!Object.values(s.queued).every(isCount)) return false;
-    const e = s.last_error;
-    return e === null || isObject(e) && ["kind", "status", "at", "text"].every((k) => typeof e[k] === "string") && !Number.isNaN(Date.parse(e.at));
-  }
-  function validCalls(c) {
-    if (!isObject(c) || !["minutes", "total", "ok", "failed"].every((k) => isCount(c[k])) || c.minutes < 1)
-      return null;
-    if (!isObject(c.by_fault) || !Object.values(c.by_fault).every(isCount)) return null;
-    return c.median_ms === null || isCount(c.median_ms) ? c : null;
-  }
-  var num3 = (n) => n.toLocaleString("en-US");
-  var two = (n) => String(n).padStart(2, "0");
-  var kindName = (lang, kind) => KINDS2.has(kind) ? t(lang, `worker.kind.${kind}`) : kind;
-  var FAULTS = /* @__PURE__ */ new Set(["timeout", "transport", "bad_reply", "http_other"]);
-  var faultName = (lang, fault) => FAULTS.has(fault) ? t(lang, `worker.fault.${fault}`) : fault;
-  function callsLine(lang, c) {
-    const faults = Object.entries(c.by_fault).filter(([, n]) => n > 0).sort(([a, x], [b, y]) => y - x || (a < b ? -1 : a > b ? 1 : 0)).map(([f, n]) => `${faultName(lang, f)} ${num3(n)}`);
-    const parts = [t(lang, "worker.calls.ok", { n: num3(c.ok) })];
-    if (c.failed > 0) {
-      parts.push(t(lang, "worker.calls.failed", { n: num3(c.failed) }) + (faults.length ? ` (${faults.join(" \xB7 ")})` : ""));
-    }
-    if (c.median_ms !== null) {
-      const s = (c.median_ms / 1e3).toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
-      parts.push(t(lang, "worker.calls.median", { s }));
-    }
-    return c.minutes === 60 ? t(lang, "worker.calls.hour", { parts: parts.join(" \xB7 ") }) : t(lang, "worker.calls.minutes", { m: num3(c.minutes), parts: parts.join(" \xB7 ") });
-  }
-  function workerLines(lang, status, now = /* @__PURE__ */ new Date()) {
-    if (!valid(status)) return { level: "idle", lines: [] };
-    const s = status;
-    const kinds = Object.entries(s.queued).filter(([, n]) => n > 0).map(([k, n]) => `${kindName(lang, k)} ${num3(n)}`);
-    const queue = [
-      s.queued_total > 0 ? t(lang, "worker.waiting", { n: num3(s.queued_total), kinds: kinds.join(" \xB7 ") }) : "",
-      s.running > 0 ? t(lang, "worker.running", { n: num3(s.running) }) : ""
-    ].filter(Boolean);
-    const lines = [queue.length ? queue.join(" \xB7 ") : t(lang, "worker.idle")];
-    const calls2 = validCalls(s.calls);
-    if (calls2 && calls2.total > 0) lines.push(callsLine(lang, calls2));
-    const recent = [
-      s.done_recent > 0 ? t(lang, "worker.done", { n: num3(s.done_recent) }) : "",
-      s.retrying > 0 ? t(lang, "worker.retrying", { n: num3(s.retrying) }) : "",
-      s.dead_recent > 0 ? t(lang, "worker.dead", { n: num3(s.dead_recent), h: s.dead_hours }) : ""
-    ].filter(Boolean);
-    if (recent.length) lines.push(t(lang, "worker.recent", { m: s.recent_minutes, parts: recent.join(" \xB7 ") }));
-    if (s.last_error) {
-      const at = new Date(s.last_error.at);
-      const day = at.toDateString() === now.toDateString() ? "" : `${two(at.getMonth() + 1)}-${two(at.getDate())} `;
-      lines.push(t(lang, "worker.error", {
-        at: `${day}${two(at.getHours())}:${two(at.getMinutes())}`,
-        kind: kindName(lang, s.last_error.kind),
-        text: s.last_error.text
-      }));
-    }
-    const failing = calls2 !== null && calls2.failed > 0 && calls2.failed >= calls2.ok;
-    const level = s.retrying > 0 || s.dead_recent > 0 || failing ? "trouble" : s.queued_total + s.running > 0 ? "working" : "idle";
-    return { level, lines };
+    return {
+      place,
+      restore,
+      enhance,
+      loadGraph,
+      loadTimeline,
+      showMark,
+      focusTab: (sectionId) => inspectorTabCtrl?.focus(sectionId) ?? false,
+      selectTabSection: (sectionId) => inspectorTabCtrl?.selectSection(sectionId) ?? false,
+      resetTabCtrl: () => {
+        inspectorTabCtrl = null;
+      }
+    };
   }
 
-  // src/carrytext.ts
-  var CARRY_MAX_NAMES = 8;
-  var REFUSAL_MARKER = /^(?:\/v1\/\S+ -> HTTP 422:\s*)?too_many_rows:\s*rows=(\d+)\s+max=(\d+)\b/;
-  function carryRefusal(message) {
-    const m = REFUSAL_MARKER.exec(message.trim());
-    if (!m) return null;
-    return { rows: Number(m[1]), max: Number(m[2]) };
+  // src/ui-notes.ts
+  function createNotesController(ctx) {
+    const { deps, lang, L, notesCard } = ctx;
+    let notesFor = null;
+    const notesCache = /* @__PURE__ */ new Map();
+    let notesElapsedTimer = null;
+    function clearNotesTimer() {
+      if (notesElapsedTimer !== null) {
+        clearInterval(notesElapsedTimer);
+        notesElapsedTimer = null;
+      }
+    }
+    function noteResult(r, msg, studio = false) {
+      const how = (p) => {
+        const part = L(`notes.part.${p.kind}`);
+        if (p.reason === "no_scenes") return L("notes.part_no_scenes", { part });
+        if (p.reason === "none") return L("notes.part_none", { part });
+        if (p.reason === "no_model" || p.reason === "failed" || p.reason === "held") {
+          return L(`notes.part_${p.reason}`, { part });
+        }
+        const bits = [L(`notes.made_${p.made}`)];
+        if (p.cached) bits.push(L("notes.cached"));
+        if (p.held) bits.push(L("notes.held", { n: p.held }));
+        if (p.entries !== void 0) bits.push(L("notes.entries", { n: p.entries, m: p.left_out ?? 0 }));
+        if (p.kind === "custom") bits.push(L("notes.unchecked"));
+        return L("notes.part_made", { part, how: bits.join(", ") });
+      };
+      const stale = r.sections.reduce((n, p) => Math.max(n, p.stale ?? 0), 0);
+      const about = el(
+        "ul",
+        { class: "sub" },
+        ...r.sections.map((p) => el("li", { text: how(p) })),
+        ...stale ? [el("li", { text: L("notes.stale", { n: stale }) })] : []
+      );
+      if (!r.text) return el("div", {}, about);
+      const box = el("textarea", {
+        readonly: true,
+        rows: 14,
+        spellcheck: "false",
+        style: "font-family:inherit",
+        "aria-label": L("notes.result")
+      });
+      box.value = r.text;
+      const copy = el("button", { class: "primary" }, icon("copy", 15), L("notes.copy"));
+      copy.addEventListener("click", async () => {
+        const copied = await copyText(box, navigator.clipboard);
+        say(msg, L(copied ? "notes.copied" : "notes.copy_hint"), copied ? "ok" : "warn");
+      });
+      const secButtons = [];
+      if (studio) {
+        const sections = splitNoteSections(r.text);
+        if (sections.length > 1) {
+          for (const sec of sections) {
+            const sb = el(
+              "button",
+              { type: "button", class: "mini", title: L("notes.copy_section") },
+              icon("copy", 13),
+              sec.title
+            );
+            sb.addEventListener("click", async () => {
+              const temp = el("textarea", {
+                readonly: true,
+                "aria-hidden": "true",
+                style: "position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none"
+              });
+              temp.value = sec.body;
+              document.body.append(temp);
+              let copied = false;
+              try {
+                copied = await copyText(temp, navigator.clipboard);
+              } finally {
+                temp.remove();
+              }
+              if (!copied) {
+                const at = box.value.indexOf(sec.body);
+                if (at >= 0) {
+                  box.focus();
+                  box.setSelectionRange(at, at + sec.body.length);
+                }
+              }
+              say(msg, copied ? L("notes.section_copied", { title: sec.title }) : L("notes.copy_hint"), copied ? "ok" : "warn");
+            });
+            secButtons.push(sb);
+          }
+        }
+      }
+      return el(
+        "div",
+        {},
+        el("h2", { text: L("notes.result") }),
+        about,
+        el("p", { class: "sub", text: L("notes.chars", { n: r.chars }) }),
+        ...secButtons.length ? [el("div", { class: "note-sec-row" }, ...secButtons)] : [],
+        box,
+        el("div", { class: "btns" }, copy)
+      );
+    }
+    function buildNotes(conversation, target = notesCard, studio = false) {
+      notesFor = conversation;
+      clearNotesTimer();
+      const specs = [
+        { key: "notes.diverged", kind: "diverged", on: true, desc: "notes.desc_diverged", badge: "notes.badge_llm", badgeCls: "b-llm", calls: 1 },
+        { key: "notes.chronicle", kind: "chronicle", on: false, desc: "notes.desc_chronicle", badge: "notes.badge_llm", badgeCls: "b-llm", calls: 1 },
+        { key: "notes.address", kind: "address", on: false, desc: "notes.desc_address", badge: "notes.badge_free", badgeCls: "b-free", calls: 0 },
+        { key: "notes.custom", kind: "custom", on: false, desc: "notes.desc_custom", badge: "notes.badge_unchecked", badgeCls: "b-warn", calls: 1 }
+      ];
+      const estBar = el("div", { class: "notes-est" });
+      const kinds = specs.map((s) => {
+        const box = el("input", { type: "checkbox", value: s.kind });
+        box.checked = s.on;
+        if (!studio) {
+          return { box, calls: s.calls, row: el("div", { class: "check" }, box, el("span", { text: L(s.key) })) };
+        }
+        const card = el(
+          "label",
+          { class: `note-opt${s.on ? " on" : ""}` },
+          box,
+          el(
+            "div",
+            { class: "note-opt-body" },
+            el(
+              "div",
+              { class: "note-opt-top" },
+              el("span", { class: "note-opt-title", text: L(s.key) }),
+              el("span", { class: `badge ${s.badgeCls}`, text: L(s.badge) })
+            ),
+            el("div", { class: "note-opt-desc", text: L(s.desc) })
+          )
+        );
+        box.addEventListener("change", () => {
+          card.classList.toggle("on", box.checked);
+          updateEst();
+        });
+        return { box, calls: s.calls, row: card };
+      });
+      const updateEst = () => {
+        const calls2 = kinds.reduce((sum, k) => sum + (k.box.checked ? k.calls : 0), 0);
+        estBar.replaceChildren(
+          icon(calls2 > 0 ? "sparkles" : "check", 14),
+          el("span", { text: calls2 > 0 ? L("notes.calls_est", { n: calls2 }) : L("notes.calls_free") })
+        );
+      };
+      if (studio) updateEst();
+      const custom = kinds[3].box;
+      const prompt = el("textarea", {
+        rows: 6,
+        maxlength: String(PROMPT_MAX),
+        spellcheck: "false",
+        style: "font-family:inherit",
+        "aria-label": L("notes.custom_prompt"),
+        placeholder: L("notes.custom_placeholder")
+      });
+      const count2 = el("p", { class: "sub" });
+      const counted = () => {
+        count2.textContent = L("notes.custom_count", { n: prompt.value.trim().length, max: PROMPT_MAX });
+      };
+      prompt.addEventListener("input", counted);
+      counted();
+      const presetRow = el("div", { class: "note-presets" });
+      let userPresets = studio ? loadNotePresets() : [];
+      const builtInPresets = studio ? [
+        { name: L("notes.preset_feelings"), prompt: L("notes.preset_feelings_body") },
+        { name: L("notes.preset_threads"), prompt: L("notes.preset_threads_body") },
+        { name: L("notes.preset_npcs"), prompt: L("notes.preset_npcs_body") }
+      ] : [];
+      const renderPresets = () => {
+        if (!studio) return;
+        const all = [...builtInPresets, ...userPresets];
+        const cur = prompt.value.trim();
+        const chips = all.map((p) => {
+          const b = el("button", { type: "button", class: `filter-chip${cur === p.prompt ? " on" : ""}`, text: p.name });
+          b.addEventListener("click", () => {
+            prompt.value = p.prompt;
+            counted();
+            renderPresets();
+          });
+          return b;
+        });
+        const savePreset = el("button", { type: "button", class: "mini ghost", text: `+ ${L("notes.preset_save")}` });
+        savePreset.addEventListener("click", () => {
+          const bodyText = prompt.value.trim();
+          if (!bodyText) return;
+          const firstLine = bodyText.split("\n")[0].trim().slice(0, 18) || "Preset";
+          userPresets = [{ name: firstLine, prompt: bodyText }, ...userPresets.filter((p) => p.prompt !== bodyText)].slice(0, 6);
+          saveNotePresets(userPresets);
+          renderPresets();
+        });
+        presetRow.replaceChildren(
+          el("span", { class: "muted", style: "font-size:12px", text: `${L("notes.presets_label")}:` }),
+          ...chips,
+          savePreset
+        );
+      };
+      if (studio) {
+        prompt.addEventListener("input", renderPresets);
+        renderPresets();
+      }
+      const setting = el("input", { type: "checkbox" });
+      const customArea = el(
+        "div",
+        { style: "display:none;margin:8px 0 12px" },
+        ...studio ? [presetRow] : [],
+        prompt,
+        count2,
+        el("div", { class: "check" }, setting, el("span", { text: L("notes.custom_setting") })),
+        el("p", { class: "sub", text: L("notes.custom_setting_sub") }),
+        el("p", { class: "sub", text: L("notes.custom_unchecked") })
+      );
+      custom.addEventListener("change", () => {
+        customArea.style.display = custom.checked ? "" : "none";
+      });
+      let saved = "";
+      void deps.api("GET", "/v1/notes/prompt", void 0, 15e3).then((r) => {
+        saved = typeof r?.prompt === "string" ? r.prompt : "";
+        if (!prompt.value) {
+          prompt.value = saved;
+          counted();
+          renderPresets();
+        }
+      }).catch(() => {
+      });
+      const length = el(
+        "select",
+        { "aria-label": L("notes.length") },
+        el("option", { value: "3000", text: L("notes.short") }),
+        el("option", { value: "6000", text: L("notes.long") })
+      );
+      const language = el(
+        "select",
+        { "aria-label": L("notes.language") },
+        el("option", { value: "chat", text: L("notes.lang_chat") }),
+        el("option", { value: "en", text: L("notes.lang_en") })
+      );
+      const secrets = el("input", { type: "checkbox" });
+      const warn = el("p", { class: "sub warn", text: L("notes.secrets_warn"), style: "display:none" });
+      secrets.addEventListener("change", () => {
+        warn.style.display = secrets.checked ? "" : "none";
+      });
+      const make2 = el("button", { class: "primary" }, ...studio ? [icon("sparkles", 15)] : [], L("notes.make"));
+      const cancelBtn = el("button", { class: "danger mini", style: "display:none", text: L("notes.cancel", { s: 0 }) });
+      const msg = el("div", { class: "msg" });
+      const cached = studio ? notesCache.get(conversation) : void 0;
+      const results = el("div", {}, ...cached ? [el("p", { class: "sub", text: L("notes.cached_hint") }), noteResult(cached, msg, studio)] : studio ? [el("div", { class: "studio-empty", text: L("notes.empty_hint") })] : []);
+      let runSeq = 0;
+      cancelBtn.addEventListener("click", () => {
+        runSeq += 1;
+        clearNotesTimer();
+        make2.disabled = false;
+        cancelBtn.style.display = "none";
+        say(msg, L("notes.cancelled"), "muted");
+        const prev = studio ? notesCache.get(conversation) : void 0;
+        results.replaceChildren(...prev ? [el("p", { class: "sub", text: L("notes.cached_hint") }), noteResult(prev, msg, studio)] : studio ? [el("div", { class: "studio-empty", text: L("notes.empty_hint") })] : []);
+      });
+      make2.addEventListener("click", async () => {
+        const sections = kinds.filter((k) => k.box.checked).map((k) => k.box.value);
+        if (!sections.length) return say(msg, L("notes.pick"), "warn");
+        const text2 = prompt.value.trim();
+        if (custom.checked && !text2) return say(msg, L("notes.custom_empty"), "warn");
+        const myRun = ++runSeq;
+        let elapsed = 0;
+        make2.disabled = true;
+        say(msg, L("act.working"));
+        const waitBox = el("div", { class: "studio-empty", text: studio ? L("notes.working_sec", { s: 0 }) : L("act.working") });
+        results.replaceChildren(...studio ? [waitBox] : []);
+        if (studio) {
+          cancelBtn.textContent = L("notes.cancel", { s: 0 });
+          cancelBtn.style.display = "";
+          clearNotesTimer();
+          notesElapsedTimer = setInterval(() => {
+            if (myRun !== runSeq) return clearNotesTimer();
+            elapsed += 1;
+            waitBox.textContent = L("notes.working_sec", { s: elapsed });
+            cancelBtn.textContent = L("notes.cancel", { s: elapsed });
+          }, 1e3);
+        }
+        let unsaved = false;
+        if (custom.checked && text2 !== saved) {
+          try {
+            await deps.api("PUT", "/v1/notes/prompt", { prompt: text2 }, 15e3);
+            saved = text2;
+          } catch {
+            unsaved = true;
+          }
+        }
+        const body = {
+          sections,
+          chars: Number(length.value),
+          secrets: secrets.checked,
+          ...language.value !== "chat" ? { language: language.value } : {}
+        };
+        if (custom.checked) Object.assign(body, { custom_prompt: text2, custom_setting: setting.checked });
+        try {
+          const r = await deps.api(
+            "POST",
+            `/v1/conversations/${conversation}/notes`,
+            body,
+            9e5
+          );
+          if (notesFor !== conversation || myRun !== runSeq) return;
+          notesCache.set(conversation, r);
+          results.replaceChildren(noteResult(r, msg, studio));
+          const done = r.text ? L("notes.done") : L("notes.part_none", { part: L("notes.title") });
+          say(msg, unsaved ? `${done} ${L("notes.custom_unsaved")}` : done, r.text && !unsaved ? "ok" : "warn");
+        } catch (error) {
+          if (myRun !== runSeq) return;
+          say(msg, errorText(lang, error), "err");
+        } finally {
+          if (myRun === runSeq) {
+            clearNotesTimer();
+            make2.disabled = false;
+            cancelBtn.style.display = "none";
+          }
+        }
+      });
+      if (!studio) {
+        target.replaceChildren(
+          el("h2", { text: L("notes.title") }),
+          el("p", { class: "sub", text: L("notes.sub") }),
+          ...kinds.map((k) => k.row),
+          customArea,
+          el("div", { class: "row" }, field(L("notes.length"), length), field(L("notes.language"), language)),
+          el("div", { class: "check" }, secrets, el("span", { text: L("notes.secrets") })),
+          warn,
+          el("div", { class: "btns" }, make2),
+          msg,
+          results
+        );
+        return;
+      }
+      const leftCol = el(
+        "div",
+        { class: "studio-col" },
+        el("h3", { text: L("notes.config_head") }),
+        ...kinds.map((k) => k.row),
+        customArea,
+        el("div", { class: "row" }, field(L("notes.length"), length), field(L("notes.language"), language)),
+        el("div", { class: "check" }, secrets, el("span", { text: L("notes.secrets") })),
+        warn,
+        estBar,
+        el("div", { class: "btns" }, make2, cancelBtn),
+        msg
+      );
+      const rightCol = el(
+        "div",
+        { class: "studio-col" },
+        el("h3", { text: L("notes.preview_head") }),
+        results
+      );
+      target.replaceChildren(
+        el("div", { class: "studio-head" }, el("h2", { text: L("notes.title") }), el("p", { class: "sub", text: L("notes.studio_sub") })),
+        el("div", { class: "notes-studio" }, leftCol, rightCol)
+      );
+    }
+    return {
+      buildNotes,
+      getFor: () => notesFor,
+      resetFor: () => {
+        notesFor = null;
+      },
+      clearTimer: clearNotesTimer
+    };
   }
-  function rawMessage(error) {
-    return error instanceof Error ? error.message : String(error);
-  }
-  function isCarryNotFound(error) {
-    return /\bHTTP 404\b|^404\b/.test(rawMessage(error));
-  }
-  function isCarryConflict(error) {
-    return /\bHTTP 409\b|^409\b/.test(rawMessage(error));
-  }
-  function parseCutoffTurn(raw) {
-    const trimmed = raw.trim();
-    if (!trimmed) return { ok: true, value: null };
-    if (!/^\d+$/.test(trimmed)) return { ok: false };
-    const n = Number(trimmed);
-    return Number.isSafeInteger(n) ? { ok: true, value: n } : { ok: false };
-  }
-  function carrySourceLabel(source) {
-    const ch = (source.character ?? "").trim();
-    const chat = (source.chat ?? "").trim();
-    return ch && chat && chat !== ch ? `${ch} \xB7 ${chat}` : ch || chat || source.id.slice(0, 8);
-  }
-  function carryCutoffLabel(lang, turn) {
-    return typeof turn === "number" && Number.isFinite(turn) ? t(lang, "carry.cutoff_turn", { t: turn }) : t(lang, "carry.cutoff_end");
-  }
-  function carryCountsLine(lang, counts) {
-    return t(lang, "carry.pv_counts", {
-      f: counts.facts,
-      a: counts.aliases,
-      th: counts.threads,
-      story: t(lang, counts.story ? "carry.story_yes" : "carry.story_no")
+
+  // src/ui-orphans.ts
+  function buildOrphansCard(ctx) {
+    const { deps, lang, L, onConversationsRemoved } = ctx;
+    let orphanRows = [];
+    let orphanSelected = /* @__PURE__ */ new Set();
+    let orphanArmed = false;
+    let orphanBusy = false;
+    let orphanTotalHost = 0;
+    let orphanMatchedActive = 0;
+    const orphanScan = el("button", { text: L("orph.scan") });
+    const orphanSummary = el("p", { class: "sub", style: "display:none;margin-top:12px" });
+    const orphanSelectAll = el("input", { type: "checkbox", class: "orph-select-all" });
+    const orphanCount = el("span", { class: "muted", style: "font-size:13px" });
+    const orphanHead = el(
+      "div",
+      { class: "orph-head", style: "display:none" },
+      el("label", { class: "orph-all" }, orphanSelectAll, el("span", { text: L("orph.select_all") })),
+      orphanCount
+    );
+    const orphanList = el("div", { class: "orph-list", style: "display:none" });
+    const orphanBanner = el("div", { class: "orph-banner", style: "display:none" });
+    const orphanDelete = el("button", {
+      class: "danger",
+      style: "display:none",
+      disabled: true,
+      text: L("orph.delete", { n: 0 })
     });
+    const orphanMsg = el("div", { class: "msg" });
+    const formatCarryTargetList = (targets) => targets.map((tg) => {
+      const name = orphanLabel(tg, L("orph.unnamed"));
+      return tg.target_missing ? L("orph.carry_target_missing", { name }) : name;
+    }).join(", ");
+    function syncOrphanControls() {
+      const sum = selectionSummary(orphanRows, orphanSelected);
+      const hasRows = sum.totalCount > 0;
+      orphanHead.style.display = hasRows ? "" : "none";
+      orphanList.style.display = hasRows ? "" : "none";
+      orphanDelete.style.display = hasRows ? "" : "none";
+      if (!hasRows) {
+        orphanBanner.style.display = "none";
+        orphanSelectAll.checked = false;
+        orphanSelectAll.indeterminate = false;
+        orphanDelete.disabled = true;
+        return;
+      }
+      orphanSelectAll.checked = sum.allSelected;
+      orphanSelectAll.indeterminate = sum.indeterminate;
+      orphanSelectAll.disabled = orphanBusy;
+      orphanCount.textContent = L("orph.selected_count", { n: sum.selectedCount, total: sum.totalCount });
+      if (sum.activeCarryTargets.length > 0) {
+        orphanBanner.textContent = L("orph.carry_banner", {
+          n: sum.activeCarryTargets.length,
+          targets: formatCarryTargetList(sum.activeCarryTargets)
+        });
+        orphanBanner.style.display = "";
+      } else {
+        orphanBanner.style.display = "none";
+      }
+      orphanDelete.disabled = orphanBusy || sum.selectedCount === 0;
+      orphanDelete.textContent = orphanArmed ? L("orph.delete_confirm", { n: sum.selectedCount }) : L("orph.delete", { n: sum.selectedCount });
+    }
+    function disarmOrphan() {
+      if (!orphanArmed) return;
+      orphanArmed = false;
+      say(orphanMsg, "");
+    }
+    function renderOrphanList() {
+      orphanList.replaceChildren(...orphanRows.map((row) => {
+        const box = el("input", { type: "checkbox", "data-orph-id": row.id });
+        box.checked = orphanSelected.has(row.id);
+        box.disabled = orphanBusy;
+        box.addEventListener("change", () => {
+          if (box.checked) orphanSelected.add(row.id);
+          else orphanSelected.delete(row.id);
+          disarmOrphan();
+          syncOrphanControls();
+        });
+        const metaBits = [row.messages > 0 ? L("orph.msgs", { n: row.messages }) : L("orph.stub")];
+        const when = formatOrphanDate(row.last_retrieval || row.created_at);
+        if (when) metaBits.push(L(row.last_retrieval ? "orph.last_used" : "orph.created", { when }));
+        const bodyChildren = [
+          el("span", { class: "orph-title", text: orphanLabel(row, L("orph.unnamed")) }),
+          el("span", { class: "orph-meta", text: metaBits.join(" \xB7 ") })
+        ];
+        if (row.carried_by.length > 0) {
+          bodyChildren.push(el("span", {
+            class: "orph-carry-warn",
+            text: L("orph.carry_badge", { targets: formatCarryTargetList(row.carried_by) })
+          }));
+        }
+        const hasCarry = row.carried_by.length > 0;
+        return el(
+          "label",
+          { class: `orph-row${hasCarry ? " has-carry" : ""}` },
+          box,
+          el("span", { class: "orph-row-body" }, ...bodyChildren)
+        );
+      }));
+      syncOrphanControls();
+    }
+    orphanSelectAll.addEventListener("change", () => {
+      if (orphanSelectAll.checked) orphanSelected = new Set(orphanRows.map((r) => r.id));
+      else orphanSelected.clear();
+      for (const box of Array.from(orphanList.querySelectorAll("input[data-orph-id]"))) {
+        box.checked = orphanSelectAll.checked;
+      }
+      disarmOrphan();
+      syncOrphanControls();
+    });
+    orphanScan.addEventListener("click", async () => {
+      if (orphanBusy) return;
+      orphanBusy = true;
+      orphanArmed = false;
+      orphanRows = [];
+      orphanSelected = /* @__PURE__ */ new Set();
+      orphanSummary.style.display = "none";
+      orphanScan.disabled = true;
+      renderOrphanList();
+      say(orphanMsg, L("orph.scanning"));
+      try {
+        const scan = deps.scanHostChats ? await deps.scanHostChats() : { ok: false, reason: "unsupported" };
+        if (!scan.ok) {
+          const key = scan.reason === "denied" ? "orph.err_denied" : scan.reason === "invalid" ? "orph.err_invalid" : "orph.err_unsupported";
+          say(orphanMsg, L(key), "err");
+          return;
+        }
+        if (scan.chatIds.length === 0) {
+          say(orphanMsg, L("orph.err_empty_host"), "warn");
+          return;
+        }
+        const preview = await deps.api(
+          "POST",
+          "/v1/conversations/orphans/preview",
+          { host: "pocketrisu", active_chat_refs: scan.chatIds },
+          3e4
+        );
+        if (!preview.orphans.length) {
+          say(orphanMsg, L("orph.none", { matched: preview.matched_active, total: preview.total_host_conversations }), "ok");
+          return;
+        }
+        orphanRows = preview.orphans;
+        orphanSelected = /* @__PURE__ */ new Set();
+        orphanTotalHost = preview.total_host_conversations;
+        orphanMatchedActive = preview.matched_active;
+        orphanSummary.textContent = L("orph.summary", {
+          total: orphanTotalHost,
+          n: orphanRows.length,
+          matched: orphanMatchedActive
+        });
+        orphanSummary.style.display = "";
+        say(orphanMsg, "");
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        say(orphanMsg, /-> HTTP (?:404|405)\b/.test(msg) ? L("orph.no_sidecar") : errorText(lang, error), "err");
+      } finally {
+        orphanBusy = false;
+        orphanScan.disabled = false;
+        renderOrphanList();
+      }
+    });
+    orphanDelete.addEventListener("click", async () => {
+      if (orphanBusy) return;
+      const sum = selectionSummary(orphanRows, orphanSelected);
+      if (sum.selectedCount === 0) return;
+      if (!orphanArmed) {
+        orphanArmed = true;
+        syncOrphanControls();
+        say(orphanMsg, sum.activeCarryTargets.length > 0 ? L("orph.delete_warn_carry", { n: sum.selectedCount, m: sum.totalMessages, c: sum.activeCarryTargets.length }) : L("orph.delete_warn", { n: sum.selectedCount, m: sum.totalMessages }), "err");
+        return;
+      }
+      orphanArmed = false;
+      orphanBusy = true;
+      orphanScan.disabled = true;
+      renderOrphanList();
+      say(orphanMsg, L("orph.deleting"));
+      const removed = /* @__PURE__ */ new Set();
+      let deletedConvs = 0;
+      let deletedMsgs = 0;
+      let deletedCarry = 0;
+      try {
+        for (const batch of chunkIds(Array.from(orphanSelected))) {
+          const res = await deps.api("POST", "/v1/conversations/delete-batch", { ids: batch }, 12e4);
+          for (const item of res.deleted ?? []) removed.add(item.id);
+          for (const id of res.not_found ?? []) removed.add(id);
+          deletedConvs += res.totals?.conversations ?? (res.deleted?.length ?? 0);
+          deletedMsgs += res.totals?.messages ?? 0;
+          deletedCarry += res.totals?.carry_links ?? 0;
+        }
+        say(orphanMsg, deletedCarry > 0 ? L("orph.done_carry", { n: deletedConvs, m: deletedMsgs, c: deletedCarry }) : L("orph.done", { n: deletedConvs, m: deletedMsgs }), "ok");
+      } catch (error) {
+        say(orphanMsg, errorText(lang, error), "err");
+      } finally {
+        if (removed.size > 0) {
+          orphanRows = orphanRows.filter((r) => !removed.has(r.id)).map((r) => ({ ...r, carried_by: r.carried_by.filter((t2) => !removed.has(t2.id)) }));
+          orphanTotalHost = Math.max(orphanMatchedActive + orphanRows.length, orphanTotalHost - deletedConvs);
+          for (const id of removed) orphanSelected.delete(id);
+          onConversationsRemoved(removed);
+          if (!orphanRows.length) {
+            orphanSummary.style.display = "none";
+          } else {
+            orphanSummary.textContent = L("orph.summary", {
+              total: orphanTotalHost,
+              n: orphanRows.length,
+              matched: orphanMatchedActive
+            });
+          }
+        }
+        orphanBusy = false;
+        orphanScan.disabled = false;
+        renderOrphanList();
+      }
+    });
+    return el(
+      "div",
+      { class: "card", id: "nmos-orphans" },
+      el("h2", { text: L("orph.title") }),
+      el("p", { class: "sub", text: L("orph.sub") }),
+      el("div", { class: "btns" }, orphanScan),
+      orphanSummary,
+      orphanHead,
+      orphanList,
+      orphanBanner,
+      el("div", { class: "btns" }, orphanDelete),
+      orphanMsg
+    );
   }
-  function carryErrorText(lang, error, fallback) {
-    const raw = rawMessage(error);
-    const refusal = carryRefusal(raw);
-    if (refusal) return t(lang, "carry.too_large", { n: refusal.rows, m: refusal.max });
-    if (isCarryNotFound(error)) {
-      return /no link in force/i.test(raw) ? t(lang, "carry.err_no_link") : t(lang, "carry.err_not_found");
+
+  // src/ui-repairs.ts
+  var NOTE_MAX_CHARS = 300;
+  function normNote(raw) {
+    return raw.trim().replace(/\s+/g, " ");
+  }
+  function createRepairsController(ctx) {
+    const { deps, lang, L, preview, actionMsg, factAddCard, linkCard, noteCard, pinCard } = ctx;
+    const toastEl = el("div", { class: "nmos-toast", style: "display:none", role: "status" });
+    let toastTimer = null;
+    function hideToast() {
+      if (toastTimer !== null) {
+        clearTimeout(toastTimer);
+        toastTimer = null;
+      }
+      toastEl.style.display = "none";
+      toastEl.replaceChildren();
     }
-    if (/^\/v1\/\S+ -> HTTP 422: /.test(raw)) return fallback(lang, error);
-    const http = /^(?:\/v1\/\S+ -> )?HTTP \d{3}(?::\s*(.*))?$/.exec(raw.trim());
-    if (http) {
-      const detail = (http[1] ?? "").trim();
-      return detail && detail !== "[object Object]" ? `${t(lang, "sidecar_error")}${detail}` : t(lang, "carry.err_failed");
+    function showUndoToast(conversation, repairId) {
+      hideToast();
+      const undoBtn = el("button", { class: "primary mini", text: L("undo.button") });
+      undoBtn.addEventListener("click", async () => {
+        undoBtn.disabled = true;
+        try {
+          await deps.api("POST", `/v1/conversations/${conversation}/repairs/${repairId}/remove`, {}, 15e3);
+          hideToast();
+          say(actionMsg, L("undo.done"), "ok");
+          await ctx.showInspector();
+        } catch (error) {
+          say(actionMsg, errorText(lang, error), "err");
+          undoBtn.disabled = false;
+        }
+      });
+      const dismiss = el("button", { class: "ghost mini", "aria-label": L("close"), text: "\xD7" });
+      dismiss.addEventListener("click", hideToast);
+      toastEl.replaceChildren(el("span", { text: L("undo.applied") }), el("div", { style: "display:flex;gap:6px" }, undoBtn, dismiss));
+      toastEl.style.display = "";
+      toastTimer = setTimeout(hideToast, 7e3);
     }
-    return fallback(lang, error);
+    const picked = /* @__PURE__ */ new Set();
+    const chosen = /* @__PURE__ */ new Map();
+    let closers = /* @__PURE__ */ new Map();
+    const bulkClose = el("button");
+    const bulkPicked = /* @__PURE__ */ new Map();
+    let bulkGroups = /* @__PURE__ */ new Map();
+    let pendingBulk = null;
+    const bulkKinds = el("div", { class: "btns" });
+    const bulkApply = el("button");
+    const bulkRetract = el("button");
+    const bulkBar = el(
+      "div",
+      { class: "bulk-card", style: "display:none" },
+      el("div", { class: "btns" }, bulkClose, bulkApply, bulkRetract),
+      bulkKinds
+    );
+    function updateBulk() {
+      bulkBar.style.display = picked.size || bulkGroups.size ? "" : "none";
+      bulkClose.style.display = picked.size ? "" : "none";
+      bulkClose.textContent = L("rp.bulk", { n: picked.size });
+      const marks = [...bulkPicked.values()];
+      for (const [button, side, key] of [[bulkApply, "apply", "bk.apply"], [bulkRetract, "retract", "bk.retract"]]) {
+        button.style.display = marks.length ? "" : "none";
+        button.textContent = pendingBulk === side ? L("bk.again") : L(key, { n: marks.filter((m) => m[side]).length });
+      }
+      bulkKinds.style.display = bulkGroups.size ? "" : "none";
+    }
+    async function runBulk(side, button) {
+      const conversation = inspectorConversation(ctx.getInspectorPath());
+      if (!conversation || !bulkPicked.size) return;
+      const marks = [...bulkPicked.values()];
+      const sent = marks.map((m) => m[side]).filter((r) => r !== void 0);
+      const skipped = marks.length - sent.length;
+      if (!sent.length) return void say(actionMsg, L("bk.none", { n: skipped }), "warn");
+      const body = { items: sent.filter((r) => "kind" in r), undo: sent.flatMap((r) => "undo" in r ? [r.undo] : []) };
+      const path = `/v1/conversations/${conversation}/repairs/batch`;
+      button.disabled = true;
+      try {
+        if (pendingBulk !== side) {
+          const plan = await deps.api(
+            "POST",
+            path,
+            { ...body, preview: true },
+            15e3
+          );
+          if (plan.errors) {
+            const first = plan.plan.find((p) => p.error)?.error ?? "";
+            return void say(actionMsg, L("bk.refused", { n: plan.errors, e: first }), "err");
+          }
+          const what = Object.entries(plan.counts).map(([k, n]) => `${L(`rp.${k}`)} ${n}`).join(", ");
+          pendingBulk = side;
+          say(actionMsg, L("bk.confirm", { what, n: skipped }), "warn");
+          return;
+        }
+        pendingBulk = null;
+        await deps.api("POST", path, body, 3e4);
+        bulkPicked.clear();
+        say(actionMsg, L("bk.done", { n: sent.length }), "ok");
+        await ctx.showInspector();
+      } catch (error) {
+        pendingBulk = null;
+        say(actionMsg, errorText(lang, error), "err");
+      } finally {
+        button.disabled = false;
+        updateBulk();
+      }
+    }
+    bulkApply.addEventListener("click", () => void runBulk("apply", bulkApply));
+    bulkRetract.addEventListener("click", () => void runBulk("retract", bulkRetract));
+    function outcomeOf(item) {
+      const c = closers.get(item);
+      const outcome = c?.selects[0]?.value ?? c?.first;
+      return outcome ? { outcome } : {};
+    }
+    function outcomeLabel(outcome) {
+      const key = `oc.${outcome}`;
+      return STRING_KEYS.includes(key) ? L(key) : outcome;
+    }
+    async function withPreview(spot, button, previewPath, previewBody, confirmKey, commit, changed = false) {
+      const round = preview.next(spot);
+      button.disabled = true;
+      let p;
+      try {
+        p = await deps.api("POST", previewPath, previewBody, 15e3);
+      } catch (error) {
+        if (preview.current(spot) !== round) return;
+        say(actionMsg, errorText(lang, error), "err");
+        button.disabled = false;
+        return;
+      }
+      if (preview.current(spot) !== round) return;
+      const lines = previewText(p, (key, vars) => L(key, vars), outcomeLabel);
+      const box = el(
+        "div",
+        { class: "preview" },
+        el("b", { text: L("pv.title") }),
+        ...changed ? [el("div", { class: "warn", text: L("pv.changed") })] : [],
+        ...lines.map((text2) => el("div", { class: /^(주의|Note):/.test(text2) ? "warn" : "", text: text2 }))
+      );
+      const list = p.after.length > 1 ? p.reextract?.list ?? [] : [];
+      const turns = list.length;
+      const again = el("input", { type: "checkbox", "aria-label": L("pv.reextract", { n: turns }) });
+      if (turns > 0) box.append(el("div", { class: "check" }, again, el("span", { text: L("pv.reextract", { n: turns }) })));
+      const ok = el("button", { class: "mini", text: L(confirmKey) });
+      const cancel = el("button", { class: "mini", text: L("cancel") });
+      cancel.addEventListener("click", () => {
+        preview.next(spot);
+        spot.replaceChildren();
+        button.disabled = false;
+      });
+      ok.addEventListener("click", async () => {
+        ok.disabled = true;
+        try {
+          await commit(p.fingerprint, again.checked ? list : null);
+          spot.replaceChildren();
+        } catch (error) {
+          if (/HTTP 409\b/.test(String(error?.message ?? error))) {
+            void withPreview(spot, button, previewPath, previewBody, confirmKey, commit, true);
+            return;
+          }
+          say(actionMsg, errorText(lang, error), "err");
+          ok.disabled = false;
+        }
+      });
+      box.append(el("div", { class: "btns" }, ok, cancel));
+      spot.replaceChildren(box);
+    }
+    function repairControls(action) {
+      if (action.kind === "thread_close") return closeControls(action);
+      const fieldName = (action.extra ?? "").split(".")[0];
+      const fieldKey = fieldName === "subject" ? "rp.field_subject" : fieldName === "object" ? "rp.field_object" : "rp.field_value";
+      const n = action.kind === "fact_correct" ? L(fieldKey) : action.extra ?? "";
+      const label = action.kind === "fact_correct" && action.extra?.endsWith(".lock") ? "rp.fact_correct_lock" : action.kind === "entity_note" ? action.extra === "edit" ? "rp.entity_note_edit" : "rp.entity_note_add" : `rp.${action.kind}`;
+      const tone = repairTone(action.kind);
+      const ic = repairIcon(action.kind);
+      const labelText = L(label, { n });
+      const button = ic ? el("button", { type: "button", class: `mini rp-btn rp-${tone}` }, icon(ic, 12), labelText) : el("button", { type: "button", class: `mini rp-btn rp-${tone}`, text: labelText });
+      const spot = el("div");
+      button.addEventListener("click", () => {
+        if (action.kind === "fact_correct") correctForm(action, button);
+        else if (action.kind === "fact_hidden") hiddenForm(action, button);
+        else if (action.kind === "entity_note") noteForm(action, button);
+        else if (action.kind === "branch_inherit") void branchInherit(action, button, spot);
+        else if (action.kind === "undo" && (action.extra === "name_split" || action.extra === "entity_exclude")) {
+          void undoSplit(action, button, spot);
+        } else if (action.kind === "entity_exclude") void notACharacter(action, button, spot);
+        else if (action.kind === "alias_join") void aliasJoin(action, button, spot);
+        else void repairNow(action, button);
+      });
+      return [button, spot];
+    }
+    function closeControls(action) {
+      const item = action.item;
+      const choices = closeOutcomes(action.extra);
+      if (ctx.getInspectorPath().startsWith("/v1/views/")) {
+        const ends = (choices.length ? choices : [""]).map((o) => {
+          const b = el("button", { type: "button", class: "mini rp-btn rp-act" }, icon("check", 12), o ? outcomeLabel(o) : L("rp.thread_close"));
+          b.addEventListener("click", () => void repairNow(action, b, o ? { outcome: o } : {}));
+          return b;
+        });
+        return [el("span", { class: "rp-ask", text: L("rp.how_ended") }), ...ends];
+      }
+      let c = closers.get(item);
+      if (!c) closers.set(item, c = { first: choices[0], boxes: [], selects: [] });
+      const group = c;
+      const nodes = [];
+      const box = el("input", { type: "checkbox", "aria-label": L("rp.select") });
+      box.checked = picked.has(item);
+      box.addEventListener("change", () => {
+        if (box.checked) picked.add(item);
+        else picked.delete(item);
+        for (const other of group.boxes) other.checked = box.checked;
+        updateBulk();
+      });
+      group.boxes.push(box);
+      nodes.push(box);
+      if (choices.length > 1) {
+        const select = el(
+          "select",
+          { class: "mini", "aria-label": L("rp.outcome") },
+          ...choices.map((o) => el("option", { value: o, text: outcomeLabel(o) }))
+        );
+        const was = chosen.get(item);
+        if (was && choices.includes(was)) select.value = was;
+        select.addEventListener("change", () => {
+          chosen.set(item, select.value);
+          for (const other of group.selects) other.value = select.value;
+        });
+        group.selects.push(select);
+        nodes.push(select);
+      }
+      const button = el("button", { type: "button", class: "mini rp-btn rp-act" }, icon("check", 12), L("rp.thread_close"));
+      button.addEventListener("click", () => void repairNow(action, button, outcomeOf(item)));
+      nodes.push(button);
+      return nodes;
+    }
+    function correctForm(action, button) {
+      const spot = button.parentElement;
+      if (!spot) return;
+      const rawField = (action.extra ?? "").split(".")[0];
+      const targetField = rawField === "subject" ? "subject" : rawField === "object" ? "object" : "value";
+      const bodyKey3 = targetField === "subject" ? "new_subject" : targetField === "object" ? "new_object" : "new_value";
+      const text2 = el("input", {
+        type: "text",
+        placeholder: L("rp.correct_prompt", { f: L(`rp.field_${targetField}`) }),
+        "aria-label": L(`rp.field_${targetField}`)
+      });
+      const turn = el("input", {
+        type: "number",
+        min: "0",
+        step: "1",
+        class: "turn",
+        placeholder: L("rp.turn_hint"),
+        "aria-label": L("rp.turn")
+      });
+      const save = el("button", { type: "button", class: "mini primary", text: L("save") });
+      const cancel = el("button", { type: "button", class: "mini", text: L("cancel") });
+      cancel.addEventListener("click", () => spot.replaceChildren(...repairControls(action)));
+      save.addEventListener("click", () => {
+        const next = text2.value.trim();
+        if (!next) return void text2.focus();
+        const body = { [bodyKey3]: next };
+        if (action.extra?.endsWith(".lock")) body.lock = true;
+        const at = turn.value.trim();
+        if (at) {
+          const n = Number(at);
+          if (!Number.isInteger(n) || n < 0) return void say(actionMsg, L("rp.bad_turn"), "err");
+          body.turn = n;
+        }
+        void repairNow(action, save, body);
+      });
+      spot.replaceChildren(el("span", { class: "rpform" }, text2, turn, save, cancel));
+      text2.focus();
+    }
+    function noteForm(action, button) {
+      const spot = button.parentElement;
+      if (!spot) return;
+      const existing = button.closest(".v-card")?.querySelector(".v-note-text")?.textContent?.trim() ?? "";
+      const area = el("textarea", {
+        maxlength: String(NOTE_MAX_CHARS),
+        rows: "2",
+        placeholder: L("en.placeholder"),
+        "aria-label": L("rp.entity_note")
+      });
+      area.value = existing;
+      const counter = el("span", { class: "muted", text: L("en.count", { n: normNote(existing).length, max: NOTE_MAX_CHARS }) });
+      area.addEventListener("input", () => {
+        counter.textContent = L("en.count", { n: normNote(area.value).length, max: NOTE_MAX_CHARS });
+      });
+      const save = el("button", { class: "mini primary", text: L("save") });
+      const cancel = el("button", { class: "mini", text: L("cancel") });
+      cancel.addEventListener("click", () => spot.replaceChildren(...repairControls(action)));
+      save.addEventListener("click", () => {
+        const cleaned = normNote(area.value);
+        if (!cleaned) {
+          say(actionMsg, L("en.empty"), "err");
+          return void area.focus();
+        }
+        if (cleaned.length > NOTE_MAX_CHARS) {
+          say(actionMsg, L("en.too_long", { max: NOTE_MAX_CHARS }), "err");
+          return void area.focus();
+        }
+        void repairNow(action, save, { new_value: cleaned });
+      });
+      spot.replaceChildren(el(
+        "div",
+        { class: "rp-note-form" },
+        area,
+        el("div", { class: "note-meta" }, counter, el("span", { class: "btns" }, save, cancel))
+      ));
+      area.focus();
+    }
+    function hiddenForm(action, button) {
+      const spot = button.parentElement;
+      if (!spot) return;
+      const who = el("input", { type: "text", placeholder: L("fh.char"), "aria-label": L("fh.char") });
+      const mode = el(
+        "select",
+        { class: "mini" },
+        el("option", { value: "1", text: L("fh.hide") }),
+        el("option", { value: "0", text: L("fh.unhide") })
+      );
+      const save = el("button", { type: "button", class: "mini primary", text: L("save") });
+      const cancel = el("button", { type: "button", class: "mini", text: L("cancel") });
+      cancel.addEventListener("click", () => spot.replaceChildren(...repairControls(action)));
+      save.addEventListener("click", () => {
+        const name = who.value.trim();
+        if (!name) return void who.focus();
+        void repairNow(action, save, { character: name, hidden: mode.value === "1" });
+      });
+      spot.replaceChildren(el("span", { class: "rpform" }, who, mode, save, cancel));
+      who.focus();
+    }
+    async function branchInherit(action, button, spot) {
+      const conversation = inspectorConversation(ctx.getInspectorPath()) ?? action.item;
+      if (!conversation) return;
+      const path = `/v1/conversations/${conversation}/branch-inherit`;
+      button.disabled = true;
+      let pv;
+      try {
+        pv = await deps.api("POST", path, { dry_run: true }, 3e4);
+      } catch (error) {
+        say(actionMsg, errorText(lang, error), "err");
+        button.disabled = false;
+        return;
+      }
+      const c = pv.copied ?? {};
+      const total = Object.values(c).reduce((a, b) => a + (Number(b) || 0), 0);
+      if (pv.status !== "done" || total === 0) {
+        say(actionMsg, L("bi.empty", { s: pv.status ?? "empty" }), "ok");
+        spot.replaceChildren();
+        button.disabled = false;
+        return;
+      }
+      const ok = el("button", { class: "mini", text: L("bi.confirm") });
+      const cancel = el("button", { class: "mini", text: L("cancel") });
+      cancel.addEventListener("click", () => {
+        spot.replaceChildren();
+        button.disabled = false;
+      });
+      ok.addEventListener("click", async () => {
+        ok.disabled = true;
+        try {
+          const res = await deps.api("POST", path, { dry_run: false }, 6e4);
+          const rc = res.copied ?? {};
+          spot.replaceChildren();
+          say(actionMsg, L("bi.done", { x: rc.extractions ?? 0, s: rc.summaries ?? 0, r: rc.repairs ?? 0 }), "ok");
+          await ctx.showInspector();
+        } catch (error) {
+          say(actionMsg, errorText(lang, error), "err");
+          ok.disabled = false;
+        }
+      });
+      spot.replaceChildren(el(
+        "div",
+        { class: "preview" },
+        el("b", { text: L("bi.title") }),
+        el("div", { text: L("bi.preview", {
+          p: pv.prefix ?? 0,
+          x: c.extractions ?? 0,
+          s: c.summaries ?? 0,
+          e: c.embeddings ?? 0,
+          r: c.repairs ?? 0,
+          l: c.links ?? 0
+        }) }),
+        el("div", { class: "btns" }, ok, cancel)
+      ));
+    }
+    async function aliasJoin(action, button, spot) {
+      const conversation = inspectorConversation(ctx.getInspectorPath());
+      const pair = aliasPair(action);
+      if (!conversation || !pair) return;
+      const path = `/v1/conversations/${conversation}/entity-links`;
+      const body = { entity_type: "character", ...pair, held_alias: Number(action.item) };
+      await withPreview(spot, button, `${path}/preview`, body, "pv.confirm_join", async (expect) => {
+        await deps.api("POST", path, { ...body, expect }, 15e3);
+        say(actionMsg, L("link.done", { a: pair.name, b: pair.same_as }), "ok");
+        await ctx.showInspector();
+      });
+    }
+    async function notACharacter(action, button, spot) {
+      const conversation = inspectorConversation(ctx.getInspectorPath());
+      if (!conversation) return;
+      const path = `/v1/conversations/${conversation}/repairs`;
+      const body = { kind: "entity_exclude", item: action.item };
+      const fetchPreview = (scope) => deps.api("POST", `${path}/preview`, { ...body, scope }, 15e3);
+      button.disabled = true;
+      let p;
+      try {
+        p = await fetchPreview("cast");
+      } catch (error) {
+        say(actionMsg, errorText(lang, error), "err");
+        button.disabled = false;
+        return;
+      }
+      const also = el("input", { type: "checkbox", "aria-label": L("ex.also", { f: p.scopes.memory.facts }) });
+      const ok = el("button", { class: "mini", text: L("ex.confirm") });
+      const cancel = el("button", { class: "mini", text: L("cancel") });
+      cancel.addEventListener("click", () => {
+        spot.replaceChildren();
+        button.disabled = false;
+      });
+      ok.addEventListener("click", async () => {
+        ok.disabled = true;
+        const scope = also.checked ? "memory" : "cast";
+        try {
+          const expect = scope === "cast" ? p.fingerprint : (await fetchPreview("memory")).fingerprint;
+          await deps.api("POST", path, { ...body, scope, expect }, 15e3);
+          spot.replaceChildren();
+          say(actionMsg, L("ex.done"), "ok");
+          await ctx.showInspector();
+        } catch (error) {
+          say(actionMsg, errorText(lang, error), "err");
+          ok.disabled = false;
+        }
+      });
+      spot.replaceChildren(el(
+        "div",
+        { class: "preview" },
+        el("b", { text: L("pv.title") }),
+        el("div", { text: L("ex.cast", { p: p.scopes.cast.pairs }) }),
+        el("div", { class: "check" }, also, el("span", { text: L("ex.also", { f: p.scopes.memory.facts }) })),
+        el("div", { class: "btns" }, ok, cancel)
+      ));
+    }
+    async function undoSplit(action, button, spot) {
+      const conversation = inspectorConversation(ctx.getInspectorPath());
+      if (!conversation) return;
+      const base = `/v1/conversations/${conversation}/repairs/${action.item}`;
+      await withPreview(spot, button, `${base}/remove/preview`, {}, "pv.confirm_undo", async (expect) => {
+        await deps.api("POST", `${base}/remove`, { expect }, 15e3);
+        say(actionMsg, L("rp.undone"), "ok");
+        await ctx.showInspector();
+      });
+    }
+    async function repairNow(action, button, extra = {}) {
+      const conversation = inspectorConversation(ctx.getInspectorPath());
+      if (!conversation) return;
+      let path = `/v1/conversations/${conversation}/repairs`;
+      let body = { kind: action.kind, item: action.item, ...extra };
+      if (action.kind === "undo") {
+        path = `${path}/${action.item}/remove`;
+        body = {};
+      } else if (action.kind === "undo_batch") {
+        path = `${path}/batch/${action.item}/remove`;
+        body = {};
+      } else if (action.kind === "secret_found_out" || action.kind === "secret_keep") {
+        body.character = action.extra;
+      } else if (action.kind === "attention_dismiss" && action.extra) {
+        body.attention = action.extra;
+      }
+      button.disabled = true;
+      try {
+        const r = await deps.api("POST", path, body, 15e3);
+        picked.delete(action.item);
+        updateBulk();
+        const isUndo = action.kind === "undo" || action.kind === "undo_batch";
+        say(actionMsg, L(isUndo ? "rp.undone" : "rp.done"), "ok");
+        if (!isUndo && typeof r?.repair?.id === "string" && r.repair.id) showUndoToast(conversation, r.repair.id);
+        await ctx.showInspector();
+      } catch (error) {
+        say(actionMsg, errorText(lang, error), "err");
+        button.disabled = false;
+      }
+    }
+    bulkClose.addEventListener("click", async () => {
+      const conversation = inspectorConversation(ctx.getInspectorPath());
+      if (!conversation || !picked.size) return;
+      bulkClose.disabled = true;
+      let done = 0;
+      let failed = 0;
+      let firstError = null;
+      for (const item of Array.from(picked)) {
+        try {
+          await deps.api(
+            "POST",
+            `/v1/conversations/${conversation}/repairs`,
+            { kind: "thread_close", item, ...outcomeOf(item) },
+            15e3
+          );
+          picked.delete(item);
+          done += 1;
+        } catch (error) {
+          failed += 1;
+          firstError ??= error;
+        }
+      }
+      if (failed) {
+        say(
+          actionMsg,
+          `${L("rp.bulk_done", { n: done })} ${L("rp.bulk_failed", { n: failed })} ${errorText(lang, firstError)}`,
+          "err"
+        );
+      } else {
+        say(actionMsg, L("rp.bulk_done", { n: done }), "ok");
+      }
+      bulkClose.disabled = false;
+      updateBulk();
+      await ctx.showInspector();
+    });
+    function bindBulkMarks(page) {
+      for (const item of Array.from(picked)) if (!closers.has(item)) picked.delete(item);
+      bulkGroups = /* @__PURE__ */ new Map();
+      const shown = /* @__PURE__ */ new Set();
+      for (const spot of Array.from(page.querySelectorAll("span.rq[data-bulk]"))) {
+        const mark = bulkMark(spot.getAttribute("data-bulk"));
+        if (!mark) continue;
+        const key = JSON.stringify([mark.g, mark.apply ?? null, mark.retract ?? null]);
+        shown.add(key);
+        const box = el("input", { type: "checkbox", "aria-label": L("bk.select") });
+        box.checked = bulkPicked.has(key);
+        box.addEventListener("change", () => {
+          if (box.checked) bulkPicked.set(key, mark);
+          else bulkPicked.delete(key);
+          pendingBulk = null;
+          updateBulk();
+        });
+        let group = bulkGroups.get(mark.g);
+        if (!group) bulkGroups.set(mark.g, group = { label: mark.l, boxes: [] });
+        group.boxes.push(box);
+        spot.replaceChildren(box);
+      }
+      for (const key of Array.from(bulkPicked.keys())) if (!shown.has(key)) bulkPicked.delete(key);
+      pendingBulk = null;
+      bulkKinds.replaceChildren(...Array.from(bulkGroups.values(), (group) => {
+        const all = el("button", { class: "mini", text: L("bk.all", { k: group.label, n: group.boxes.length }) });
+        all.addEventListener("click", () => {
+          const on = !group.boxes.every((b) => b.checked);
+          for (const b of group.boxes) if (b.checked !== on) {
+            b.checked = on;
+            b.dispatchEvent(new Event("change"));
+          }
+        });
+        return all;
+      }));
+      updateBulk();
+    }
+    async function buildFactAdd(conversation) {
+      factAddCard.replaceChildren(el("b", { text: L("fa.title") }), el("p", { class: "sub", text: L("act.working") }));
+      let msgs;
+      try {
+        msgs = await deps.api("GET", `/v1/conversations/${conversation}/messages?limit=40`, void 0, 15e3);
+      } catch (error) {
+        factAddCard.replaceChildren(el("b", { text: L("fa.title") }), el("p", { class: "msg err", text: errorText(lang, error) }));
+        return;
+      }
+      if (!msgs.length) {
+        factAddCard.replaceChildren(el("b", { text: L("fa.title") }), el("p", { class: "sub", text: L("fa.no_msgs") }));
+        return;
+      }
+      const preds = [
+        { pred: "has_status", subjectTypes: ["character"], objectTypes: null, needsValue: true },
+        { pred: "located_in", subjectTypes: ["character", "item", "group"], objectTypes: ["place"], needsValue: false },
+        { pred: "identity", subjectTypes: ["character"], objectTypes: null, needsValue: true },
+        { pred: "has_trait", subjectTypes: ["character"], objectTypes: null, needsValue: true },
+        { pred: "relationship", subjectTypes: ["character"], objectTypes: ["character"], needsValue: true },
+        { pred: "role_toward", subjectTypes: ["character"], objectTypes: ["character"], needsValue: true },
+        { pred: "feels_toward", subjectTypes: ["character"], objectTypes: ["character"], needsValue: true },
+        { pred: "addresses", subjectTypes: ["character"], objectTypes: ["character"], needsValue: true },
+        { pred: "possesses", subjectTypes: ["character", "group"], objectTypes: ["item"], needsValue: false },
+        { pred: "destroyed", subjectTypes: ["item"], objectTypes: null, needsValue: true },
+        { pred: "member_of", subjectTypes: ["character"], objectTypes: ["group"], needsValue: false },
+        { pred: "knows", subjectTypes: ["character"], objectTypes: null, needsValue: true },
+        { pred: "goal", subjectTypes: ["character", "group"], objectTypes: null, needsValue: true },
+        { pred: "question", subjectTypes: ["character", "group"], objectTypes: null, needsValue: true },
+        { pred: "threat", subjectTypes: ["character", "group", "place"], objectTypes: null, needsValue: true },
+        { pred: "owes", subjectTypes: ["character", "group"], objectTypes: ["character", "group"], needsValue: true },
+        { pred: "promised", subjectTypes: ["character"], objectTypes: ["character"], needsValue: true },
+        { pred: "event", subjectTypes: ["character", "place", "item", "group", "concept"], objectTypes: null, needsValue: true },
+        { pred: "world_fact", subjectTypes: ["item", "place", "group", "concept"], objectTypes: null, needsValue: true }
+      ];
+      const msgSel = el("select", { "aria-label": L("fa.msg") }, ...msgs.map((m) => el("option", { value: m.host_logical_id, text: `t${m.turn} #${m.position} (${m.name || m.role}) ${m.preview.slice(0, 48)}` })));
+      const predSel = el("select", { "aria-label": L("fa.pred") }, ...preds.map((spec) => el("option", { value: spec.pred, text: L(`fp.${spec.pred}`) })));
+      const subjTypeSel = el("select", { "aria-label": L("fa.subj_type") });
+      const objTypeSel = el("select", { "aria-label": L("fa.obj_type") });
+      const subj = el("input", { type: "text", placeholder: L("fa.subj"), "aria-label": L("fa.subj") });
+      const obj = el("input", { type: "text", placeholder: L("fa.obj"), "aria-label": L("fa.obj") });
+      const val = el("input", { type: "text", placeholder: L("fa.val"), "aria-label": L("fa.val") });
+      const hid = el("input", { type: "text", placeholder: L("fa.hidden"), "aria-label": L("fa.hidden") });
+      const currentSpec = () => preds.find((x) => x.pred === predSel.value) ?? preds[0];
+      const syncPredFields = () => {
+        const spec = currentSpec();
+        const prevSubj = subjTypeSel.value;
+        subjTypeSel.replaceChildren(...spec.subjectTypes.map((t2) => el("option", { value: t2, text: L(`et.${t2}`) })));
+        subjTypeSel.value = spec.subjectTypes.includes(prevSubj) ? prevSubj : spec.subjectTypes[0];
+        subjTypeSel.style.display = spec.subjectTypes.length > 1 ? "" : "none";
+        const hasObj = spec.objectTypes !== null && spec.objectTypes.length > 0;
+        obj.style.display = hasObj ? "" : "none";
+        if (hasObj && spec.objectTypes) {
+          const prevObj = objTypeSel.value;
+          objTypeSel.replaceChildren(...spec.objectTypes.map((t2) => el("option", { value: t2, text: L(`et.${t2}`) })));
+          objTypeSel.value = spec.objectTypes.includes(prevObj) ? prevObj : spec.objectTypes[0];
+          objTypeSel.style.display = spec.objectTypes.length > 1 ? "" : "none";
+        } else {
+          objTypeSel.replaceChildren();
+          objTypeSel.style.display = "none";
+        }
+        val.style.display = spec.needsValue ? "" : "none";
+      };
+      predSel.addEventListener("change", syncPredFields);
+      syncPredFields();
+      const save = el("button", { class: "primary", text: L("save") });
+      const cancel = el("button", { text: L("cancel") });
+      const formMsg = el("div", { class: "msg" });
+      cancel.addEventListener("click", () => {
+        factAddCard.style.display = "none";
+      });
+      save.addEventListener("click", async () => {
+        const s = subj.value.trim();
+        if (!s) return void say(formMsg, L("fa.need_subj"), "err");
+        const spec = currentSpec();
+        const o = spec.objectTypes ? obj.value.trim() || null : null;
+        const v = spec.needsValue ? val.value.trim() || null : null;
+        const hidden = hid.value.split(",").map((x) => x.trim()).filter(Boolean);
+        const fact = {
+          predicate: spec.pred,
+          subject: s,
+          subject_type: subjTypeSel.value || spec.subjectTypes[0],
+          ...o && spec.objectTypes ? { object: o, object_type: objTypeSel.value || spec.objectTypes[0] } : {},
+          ...v ? { value: v } : {},
+          ...hidden.length ? { hidden_from: hidden } : {}
+        };
+        save.disabled = true;
+        say(formMsg, L("act.working"));
+        try {
+          await deps.api(
+            "POST",
+            `/v1/conversations/${conversation}/repairs`,
+            { kind: "fact_add", item: msgSel.value, fact },
+            15e3
+          );
+          factAddCard.replaceChildren();
+          factAddCard.style.display = "none";
+          say(actionMsg, L("rp.done"), "ok");
+          await ctx.showInspector();
+        } catch (error) {
+          say(formMsg, errorText(lang, error), "err");
+          save.disabled = false;
+        }
+      });
+      factAddCard.replaceChildren(
+        el("b", { text: L("fa.title") }),
+        el("div", { class: "row" }, msgSel),
+        el("div", { class: "row" }, predSel, subjTypeSel),
+        el("div", { class: "row" }, subj, objTypeSel, obj),
+        el("div", { class: "row" }, val, hid),
+        el("div", { class: "btns" }, save, cancel),
+        formMsg
+      );
+    }
+    let noteSaid = null;
+    function showNote(conversation, entity, entities) {
+      const row = entities?.find((e) => e.id === entity);
+      const said = noteSaid?.entity === entity ? noteSaid.key : null;
+      noteSaid = null;
+      if (!row || row.excluded === "memory") {
+        noteCard.style.display = "none";
+        noteCard.replaceChildren();
+        return;
+      }
+      const existing = row.note?.text ?? "";
+      const area = el("textarea", {
+        maxlength: String(NOTE_MAX_CHARS),
+        rows: "3",
+        placeholder: L("en.placeholder"),
+        "aria-label": L("en.title", { n: row.name })
+      });
+      area.value = existing;
+      const counter = el("span", { text: L("en.count", { n: normNote(existing).length, max: NOTE_MAX_CHARS }) });
+      area.addEventListener("input", () => {
+        counter.textContent = L("en.count", { n: normNote(area.value).length, max: NOTE_MAX_CHARS });
+      });
+      const save = el("button", { class: "primary", text: L("save") });
+      const btns = el("div", { class: "btns" }, save);
+      const msg = el("div", { class: "msg", role: "status" });
+      if (said) say(msg, L(said), "ok");
+      save.addEventListener("click", async () => {
+        const cleaned = normNote(area.value);
+        if (!cleaned) {
+          say(msg, L("en.empty"), "err");
+          return void area.focus();
+        }
+        if (cleaned.length > NOTE_MAX_CHARS) {
+          say(msg, L("en.too_long", { max: NOTE_MAX_CHARS }), "err");
+          return void area.focus();
+        }
+        save.disabled = true;
+        say(msg, L("act.working"));
+        try {
+          await deps.api(
+            "POST",
+            `/v1/conversations/${conversation}/repairs`,
+            { kind: "entity_note", item: entity, new_value: cleaned },
+            15e3
+          );
+          noteSaid = { entity, key: "en.saved" };
+          say(msg, L("en.saved"), "ok");
+          await ctx.showInspector();
+        } catch (error) {
+          say(msg, errorText(lang, error), "err");
+          save.disabled = false;
+        }
+      });
+      if (row.note?.id) {
+        const noteId = row.note.id;
+        const del = el("button", { class: "danger", text: L("en.delete") });
+        del.addEventListener("click", async () => {
+          del.disabled = true;
+          save.disabled = true;
+          say(msg, L("act.working"));
+          try {
+            await deps.api("POST", `/v1/conversations/${conversation}/repairs/${noteId}/remove`, {}, 15e3);
+            noteSaid = { entity, key: "en.removed" };
+            say(msg, L("en.removed"), "ok");
+            await ctx.showInspector();
+          } catch (error) {
+            say(msg, errorText(lang, error), "err");
+            del.disabled = false;
+            save.disabled = false;
+          }
+        });
+        btns.append(del);
+      }
+      noteCard.replaceChildren(
+        el("h2", { text: L("en.title", { n: row.name }) }),
+        el("p", { class: "sub", text: L("en.sub") }),
+        area,
+        el("div", { class: "note-meta" }, counter, btns),
+        msg
+      );
+      noteCard.style.display = "";
+    }
+    let pinSaid = null;
+    function showPin(conversation, entity, entities) {
+      const row = entities?.find((e) => e.id === entity);
+      const said = pinSaid?.entity === entity ? pinSaid.key : null;
+      pinSaid = null;
+      if (!row || row.type !== "character" || row.persona || row.excluded) {
+        pinCard.style.display = "none";
+        pinCard.replaceChildren();
+        return;
+      }
+      const pinned = typeof row.pinned === "string" && row.pinned ? row.pinned : null;
+      const box = el("input", { type: "checkbox" });
+      box.checked = pinned !== null;
+      const msg = el("div", { class: "msg", role: "status" });
+      if (said) say(msg, L(said), "ok");
+      box.addEventListener("change", async () => {
+        const on = box.checked;
+        box.disabled = true;
+        say(msg, "");
+        try {
+          if (on) await deps.api("POST", `/v1/conversations/${conversation}/repairs`, { kind: "entity_pin", item: entity }, 15e3);
+          else if (pinned) await deps.api("POST", `/v1/conversations/${conversation}/repairs/${pinned}/remove`, {}, 15e3);
+          pinSaid = { entity, key: on ? "pin.done" : "pin.undone" };
+          say(msg, L(pinSaid.key), "ok");
+          await ctx.showInspector();
+        } catch (error) {
+          box.checked = !on;
+          say(msg, errorText(lang, error), "err");
+        } finally {
+          box.disabled = false;
+        }
+      });
+      pinCard.replaceChildren(
+        el("h2", { text: L("pin.title", { n: row.name }) }),
+        el("p", { class: "sub", text: L("pin.sub") }),
+        el("label", { class: "check" }, box, el("span", { text: L("pin.toggle") })),
+        msg
+      );
+      pinCard.style.display = "";
+    }
+    function showLinks(conversation, entity, entities) {
+      const choices = linkChoices(entities, entity);
+      if (!choices) {
+        linkCard.style.display = "none";
+        return;
+      }
+      const { self, others } = choices;
+      const entityDest = (eid) => ctx.getInspectorPath().startsWith("/v1/views/") ? `/v1/views/c/${conversation}/person/${eid}` : `/v1/inspector/c/${conversation}/e/${eid}`;
+      const msg = el("div", { class: "msg" });
+      const rows = [];
+      for (const link of self.links ?? []) {
+        const undo = el("button", { text: L("link.remove") });
+        const spot = el("div");
+        const base = `/v1/conversations/${conversation}/entity-links/${link.id}`;
+        undo.addEventListener("click", () => void withPreview(
+          spot,
+          undo,
+          `${base}/remove/preview`,
+          {},
+          "pv.confirm_undo",
+          async (expect, reextract) => {
+            await deps.api("POST", `${base}/remove`, { expect }, 15e3);
+            let failed = null;
+            let queued = 0;
+            if (reextract) {
+              try {
+                queued = (await deps.api("POST", `${base}/reextract`, { turns: reextract }, 15e3)).turns.length;
+              } catch (error) {
+                failed = error;
+              }
+            }
+            try {
+              const now = await deps.api("GET", `/v1/conversations/${conversation}/entities`, void 0, 15e3);
+              const next = entityNamed(now, self.type, self.name);
+              if (next && next.id !== entity) ctx.go(entityDest(next.id));
+              else await ctx.showInspector();
+            } catch {
+            }
+            if (failed && reextract) {
+              say(actionMsg, L("pv.reextract_failed", { e: errorText(lang, failed) }), "err");
+              const retry = el("button", { class: "mini", text: L("pv.retry") });
+              retry.addEventListener("click", async () => {
+                retry.disabled = true;
+                try {
+                  const r = await deps.api("POST", `${base}/reextract`, { turns: reextract }, 15e3);
+                  say(actionMsg, L("pv.reextracted", { n: r.turns.length }), "ok");
+                } catch (error) {
+                  say(actionMsg, L("pv.reextract_failed", { e: errorText(lang, error) }), "err");
+                  actionMsg.append(" ", retry);
+                  retry.disabled = false;
+                }
+              });
+              actionMsg.append(" ", retry);
+            } else {
+              say(actionMsg, reextract ? `${L("link.removed")} ${L("pv.reextracted", { n: queued })}` : L("link.removed"), "ok");
+            }
+          }
+        ));
+        rows.push(el("div", { class: "btns" }, el("span", { text: `${link.name} = ${link.same_as}` }), undo), spot);
+      }
+      const card = [el("h2", { text: L("link.title") }), el("p", { class: "sub", text: L("link.sub") }), ...rows];
+      const splits = [];
+      for (const alias of splitChoices(self)) {
+        const split = el("button", { text: L("split.do") });
+        const spot = el("div");
+        const body = { kind: "name_split", item: alias.name, other: alias.other, entity_type: self.type };
+        split.addEventListener("click", () => void withPreview(
+          spot,
+          split,
+          `/v1/conversations/${conversation}/repairs/preview`,
+          body,
+          "pv.confirm_split",
+          async (expect) => {
+            await deps.api("POST", `/v1/conversations/${conversation}/repairs`, { ...body, expect }, 15e3);
+            const now = await deps.api("GET", `/v1/conversations/${conversation}/entities`, void 0, 15e3);
+            const next = entityNamed(now, self.type, self.name);
+            say(actionMsg, L("split.done", { a: alias.name, b: alias.other }), "ok");
+            if (next && next.id !== entity) ctx.go(entityDest(next.id));
+            else await ctx.showInspector();
+          }
+        ));
+        splits.push(el("div", { class: "btns" }, el("span", { text: `${alias.name} ~ ${alias.other}` }), split), spot);
+      }
+      if (others.length) {
+        const pick = el(
+          "select",
+          { "aria-label": L("link.pick") },
+          ...others.map((e) => el("option", { value: e.name, text: `${e.name} (${e.mentions})` }))
+        );
+        const join = el("button", { text: L("link.join") });
+        const spot = el("div");
+        const path = `/v1/conversations/${conversation}/entity-links`;
+        join.addEventListener("click", () => {
+          const body = { entity_type: self.type, name: self.name, same_as: pick.value };
+          void withPreview(spot, join, `${path}/preview`, body, "pv.confirm_join", async (expect) => {
+            const r = await deps.api("POST", path, { ...body, expect }, 15e3);
+            say(actionMsg, L("link.done", { a: body.name, b: body.same_as }), "ok");
+            if (r.entity && r.entity.id !== entity) ctx.go(entityDest(r.entity.id));
+            else await ctx.showInspector();
+          });
+        });
+        pick.addEventListener("change", () => {
+          preview.next(spot);
+          spot.replaceChildren();
+          join.disabled = false;
+        });
+        card.push(el("div", { class: "row" }, field(L("link.pick"), pick), el("div", { class: "btns" }, join)), spot);
+      } else {
+        card.push(el("div", { class: "muted", text: L("link.none") }));
+      }
+      if (splits.length) card.push(el("h2", { text: L("split.title") }), el("p", { class: "sub", text: L("split.sub") }), ...splits);
+      linkCard.replaceChildren(...card, msg);
+      linkCard.style.display = "";
+    }
+    async function showEntityCards(conversation, entity, load) {
+      let entities;
+      try {
+        const rows = await deps.api("GET", `/v1/conversations/${conversation}/entities`, void 0, 15e3);
+        entities = Array.isArray(rows) ? rows : null;
+      } catch {
+        entities = null;
+      }
+      if (load !== ctx.getLoads()) return;
+      showNote(conversation, entity, entities);
+      showPin(conversation, entity, entities);
+      showLinks(conversation, entity, entities ?? []);
+    }
+    return {
+      bulkBar,
+      toastEl,
+      repairControls,
+      resetClosers: () => {
+        closers = /* @__PURE__ */ new Map();
+      },
+      bindBulkMarks,
+      buildFactAdd,
+      showEntityCards,
+      clearPicked: () => {
+        picked.clear();
+        updateBulk();
+      },
+      cleanup: () => {
+        hideToast();
+        closers.clear();
+        bulkGroups.clear();
+        picked.clear();
+        bulkPicked.clear();
+      }
+    };
   }
 
   // src/restore.ts
@@ -5211,59 +8606,1044 @@ ${GUARD_LINE}` : "";
     }
   }
 
-  // src/usage.ts
-  var count = (n) => n.toLocaleString("en-US");
-  var calls = (n, lang) => lang === "en" ? `${count(n)} call${n === 1 ? "" : "s"}` : count(n);
-  function usageText(u, lang) {
-    const older = u.not_recorded ?? 0;
-    if (!u.calls) return t(lang, older ? "usage.older_only" : "usage.none");
-    const before = older ? t(lang, "usage.older", { n: count(older) }) : "";
-    if (!u.reported) return t(lang, "usage.unreported", { calls: calls(u.calls, lang) }) + before;
-    const cached = u.cached ? t(lang, "usage.cached", { n: count(u.cached) }) : "";
-    const partial = u.reported < u.calls ? t(lang, "usage.partial", { r: count(u.reported), calls: calls(u.calls, lang) }) : "";
-    const sides = [
-      u.input_reported === 0 ? "" : t(lang, "usage.input", { n: count(u.input) }),
-      u.output_reported === 0 ? "" : t(lang, "usage.output", { n: count(u.output) })
-    ].filter(Boolean).join(" \xB7 ");
-    if (!sides) {
-      const only = u.cached ? ` \xB7 ${t(lang, "usage.cached_side", { n: count(u.cached) })}` : "";
-      return t(lang, "usage.calls", { calls: calls(u.calls, lang) }) + only + partial + before;
+  // src/ui-restore.ts
+  async function exportTo(deps, lang, L, button, msg, path, kind) {
+    button.disabled = true;
+    say(msg, L("exp.working"));
+    try {
+      const size = await deps.download(path, archiveName(kind, /* @__PURE__ */ new Date()));
+      say(msg, L("exp.saved", { mb: (size / 1048576).toFixed(1) }), "ok");
+    } catch (error) {
+      say(msg, errorText(lang, error), "err");
+    } finally {
+      button.disabled = false;
     }
-    return t(lang, "usage.line", { calls: calls(u.calls, lang), sides, cached }) + partial + before;
+  }
+  function buildExportCard(deps, lang, L) {
+    const exportEmbeddings = el("input", { type: "checkbox" });
+    const exportAll = el("button", { text: L("exp.all") });
+    const exportMsg = el("div", { class: "msg" });
+    exportAll.addEventListener("click", () => void exportTo(
+      deps,
+      lang,
+      L,
+      exportAll,
+      exportMsg,
+      `/v1/archive${exportEmbeddings.checked ? "?embeddings=true" : ""}`,
+      "all"
+    ));
+    return el(
+      "div",
+      { class: "card", id: "nmos-backup" },
+      el("h2", { text: L("exp.title") }),
+      el("p", { class: "sub", text: L("exp.sub") }),
+      el("div", { class: "check" }, exportEmbeddings, el("span", { text: L("exp.embeddings") })),
+      el("div", { class: "btns" }, exportAll),
+      exportMsg
+    );
+  }
+  function buildRestoreCard(deps, lang, L) {
+    const restoreFile = el("input", { type: "file", accept: ".zip,application/zip", style: "display:none" });
+    const restorePick = el("button", { text: L("rst.pick") });
+    const restoreMsg = el("div", { class: "msg" });
+    const restoreSummary = el("div", {});
+    const restoreGo = el("button", { text: L("rst.restore"), style: "display:none" });
+    const restoreCancel = el("button", { text: L("rst.cancel"), style: "display:none" });
+    let restoreId = null;
+    const restoreIdle = (id) => {
+      restoreId = id;
+      restorePick.disabled = false;
+      restoreGo.style.display = restoreCancel.style.display = id ? "" : "none";
+      restoreGo.disabled = restoreCancel.disabled = false;
+    };
+    restorePick.addEventListener("click", () => restoreFile.click());
+    restoreFile.addEventListener("change", async () => {
+      const file = restoreFile.files?.[0];
+      restoreFile.value = "";
+      if (!file) return;
+      restoreSummary.replaceChildren();
+      restoreIdle(null);
+      if (!globalThis.crypto?.subtle) return say(restoreMsg, L("rst.insecure"), "err");
+      restorePick.disabled = true;
+      try {
+        const up = await uploadArchive(deps.api, file, (sent, total) => say(restoreMsg, L("rst.uploading", {
+          pct: total ? Math.floor(sent / total * 100) : 100,
+          sent: (sent / 1048576).toFixed(1),
+          total: (total / 1048576).toFixed(1)
+        })));
+        say(restoreMsg, L("rst.checking"));
+        await deps.api("POST", `/v1/archive/uploads/${up.id}/check`, {});
+        const view2 = await waitFor(deps.api, up.id, ["checked", "refused"]);
+        if (view2.state === "refused" || !view2.summary) {
+          say(restoreMsg, L("rst.refused", { why: view2.detail ?? "" }), "err");
+          restoreIdle(null);
+          return;
+        }
+        showSummary(view2.summary);
+        const blocked = view2.summary.conversations.some((c) => c.here);
+        say(restoreMsg, blocked ? L("rst.blocked") : "", blocked ? "err" : "muted");
+        restoreIdle(up.id);
+        restoreGo.disabled = blocked;
+      } catch (error) {
+        say(restoreMsg, errorText(lang, error), "err");
+        restoreIdle(null);
+      }
+    });
+    function showSummary(s) {
+      const head = L("rst.summary", {
+        scope: L(s.scope === "install" ? "rst.scope_install" : "rst.scope_chats"),
+        n: s.conversations.length,
+        version: s.nmos_version ?? "?",
+        date: (s.created_at ?? "").slice(0, 10)
+      });
+      const list = el("ul", {}, ...s.conversations.map((c) => el("li", {
+        text: `${c.character ?? L("rst.no_character")} \u2014 ${c.chat ?? `${L("rst.no_chat")} (${c.host_chat_ref.slice(0, 8)})`}` + (c.here ? ` (${L("rst.here")})` : "")
+      })));
+      restoreSummary.replaceChildren(
+        el("p", { class: "sub", text: head }),
+        list,
+        ...s.settings_added.length ? [el("p", { class: "sub", text: L("rst.settings", {
+          keys: s.settings_added.map((x) => x.value !== void 0 ? `${x.key} = ${String(x.value)}` : x.key).join(", ")
+        }) })] : [],
+        ...s.migrations.length ? [el("p", { class: "sub", text: L("rst.migrations", { list: s.migrations.join(", ") }) })] : []
+      );
+    }
+    restoreGo.addEventListener("click", async () => {
+      const id = restoreId;
+      if (!id) return;
+      restoreGo.disabled = restoreCancel.disabled = restorePick.disabled = true;
+      say(restoreMsg, L("rst.restoring"));
+      try {
+        await deps.api("POST", `/v1/archive/uploads/${id}/restore`, {});
+        const view2 = await waitFor(deps.api, id, ["restored", "failed"]);
+        if (view2.state === "restored" && view2.result) {
+          say(restoreMsg, L("rst.done", { n: view2.result.conversations.length, jobs: view2.result.queued_jobs ?? 0 }) + (view2.detail ? ` ${view2.detail}` : ""), "ok");
+        } else {
+          say(restoreMsg, L("rst.failed", { why: view2.detail ?? "" }), "err");
+        }
+        restoreSummary.replaceChildren();
+      } catch (error) {
+        say(restoreMsg, errorText(lang, error), "err");
+      }
+      restoreIdle(null);
+    });
+    restoreCancel.addEventListener("click", async () => {
+      const id = restoreId;
+      restoreIdle(null);
+      restoreSummary.replaceChildren();
+      say(restoreMsg, "");
+      if (id) await deps.api("DELETE", `/v1/archive/uploads/${id}`).catch(() => void 0);
+    });
+    return el(
+      "div",
+      { class: "card" },
+      el("h2", { text: L("rst.title") }),
+      el("p", { class: "sub", text: L("rst.sub") }),
+      el("div", { class: "btns" }, restorePick, restoreGo, restoreCancel),
+      restoreFile,
+      restoreSummary,
+      restoreMsg
+    );
   }
 
-  // src/ui.ts
-  var LLM_PRESETS = [
-    { label: "preset.off", url: "" },
-    { label: "preset.ollama", url: OLLAMA_DOCKER },
-    { label: "OpenRouter", url: "https://openrouter.ai/api/v1" },
-    { label: "OpenAI", url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
-    { label: "Google Gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash" },
-    { label: "Google Vertex AI", url: VERTEX_URL, model: "google/gemini-3.8-flash" },
-    // checked on real Vertex (ADR 0022)
-    { label: "preset.custom", url: "custom" }
-  ];
-  var EMBED_PRESETS = [
-    { label: "preset.off", url: "" },
-    { label: "preset.ollama", url: OLLAMA_DOCKER, model: "qwen3-embedding:0.6b", minSim: 0.42 },
-    { label: "OpenAI", url: "https://api.openai.com/v1", model: "text-embedding-3-small" },
-    { label: "Voyage AI", url: "https://api.voyageai.com/v1", model: "voyage-4-large", minSim: 0.3, hint: "emb.voyage_hint" },
-    { label: "preset.custom", url: "custom" }
-  ];
-  var PARSER_EXAMPLE = {
-    rules: [
-      { id: "roster", kind: "block", role: "char", start: "<status>", end: "</status>", entity_line: "\\[(?P<entity>[^\\]]+)\\]" },
-      { id: "hp", kind: "regex", pattern: "HP\\s*[:\uFF1A]\\s*(?P<value>\\d+\\s*/\\s*\\d+)", key: "HP" }
-    ]
+  // src/parser-form.ts
+  function parserDraft(text2) {
+    if (!text2.trim()) return { ok: false, error: "blank" };
+    let spec;
+    try {
+      spec = JSON.parse(text2);
+    } catch {
+      return { ok: false, error: "json" };
+    }
+    if (!spec || typeof spec !== "object" || Array.isArray(spec) || !("rules" in spec) || !Array.isArray(spec.rules) || spec.rules.some((r) => !r || typeof r !== "object" || Array.isArray(r))) {
+      return { ok: false, error: "shape" };
+    }
+    return { ok: true, rules: spec.rules };
+  }
+  function presetRules(rules) {
+    return rules.map(({ card: _card, ...rule }) => rule);
+  }
+  function parserBindings(spec) {
+    const parsed = parserDraft(JSON.stringify(spec) ?? "");
+    const cards = /* @__PURE__ */ new Map();
+    let unbound = 0;
+    if (parsed.ok) for (const rule of parsed.rules) {
+      if (typeof rule.card !== "string" || !rule.card.trim()) unbound += 1;
+      else cards.set(rule.card, (cards.get(rule.card) ?? 0) + 1);
+    }
+    return { cards: [...cards].map(([name, count2]) => ({ name, count: count2 })), unbound };
+  }
+
+  // src/ui-settings.ts
+  var SECTION_TO_GROUP = {
+    conn: "connection",
+    llm: "models",
+    emb: "models",
+    rerank: "models",
+    tune: "memory",
+    trim: "memory"
   };
-  var SECTION_TITLE = {
-    conn: "conn.title",
-    llm: "llm.title",
-    emb: "emb.title",
-    rerank: "rerank.title",
-    tune: "tune.title",
-    trim: "trimset.title"
+  var GROUP_ICONS = {
+    chat: "chat",
+    connection: "plug",
+    models: "cpu",
+    memory: "database",
+    rules: "shield",
+    display: "eye",
+    backup: "archive"
   };
+  function createSettingsController(ctx) {
+    const { deps, lang, L, settingsView, statusView, chatPage } = ctx;
+    let currentGroup = "chat";
+    let activeModalCancel = null;
+    const groupList = el("div", { class: "groups" });
+    const settingsPane = el("div", { class: "settings-pane" });
+    const settingsShell = el("div", { class: "settings-shell" }, groupList, settingsPane);
+    const hudBox = el("input", { type: "checkbox" });
+    const hudMsg = el("div", { class: "msg" });
+    hudBox.addEventListener("change", async () => {
+      hudBox.disabled = true;
+      try {
+        if (!hudBox.checked) {
+          await deps.hud.disable();
+          return say(hudMsg, L("hud.off"), "muted");
+        }
+        const result = await deps.hud.enable();
+        hudBox.checked = result === "on";
+        if (result === "on") say(hudMsg, L("hud.on"), "ok");
+        else say(hudMsg, L(result === "denied" ? "hud.denied" : "hud.unsupported"), "warn");
+      } catch (error) {
+        say(hudMsg, errorText(lang, error), "err");
+      } finally {
+        hudBox.disabled = false;
+      }
+    });
+    settingsView.append(el(
+      "div",
+      { class: "card" },
+      el("h2", { text: L("hud.title") }),
+      el("p", { class: "sub", text: L("hud.sub") }),
+      el("div", { class: "check" }, hudBox, el("span", { text: L("hud.toggle") })),
+      hudMsg
+    ));
+    const url = el("input", { spellcheck: "false" });
+    const route = el("select", {}, ...["auto", "direct", "server"].map((v) => el("option", { value: v, text: v })));
+    const enabled = el("input", { type: "checkbox" });
+    const reserved = el("input", { type: "number", min: 100, max: PANEL_MAX_RESERVED_TOKENS });
+    const deadline = el("input", { type: "number", min: 200, max: MAX_DEADLINE_MS, step: 100 });
+    const token = el("input", { type: "password", placeholder: L("conn.token_placeholder"), autocomplete: "off" });
+    let install = null;
+    settingsView.append(el(
+      "div",
+      { class: "card" },
+      el("h2", { text: L("conn.title") }),
+      el("p", { class: "sub", text: L("conn.sub") }),
+      field(L("conn.url"), url),
+      field(L("conn.token"), token),
+      el("div", { class: "row" }, field(L("conn.route"), route), field(L("conn.budget"), reserved), field(L("conn.deadline"), deadline)),
+      el("div", { class: "check" }, enabled, el("span", { text: L("conn.enabled") })),
+      el("p", { class: "sub", text: L("conn.hint") }),
+      el("p", { class: "sub", text: L("conn.deadline_hint") })
+    ));
+    function modelSection(kind, title, sub, presets, onPreset, extra) {
+      const preset = el("select", {}, ...presets.map((p, i) => el("option", {
+        value: String(i),
+        text: p.label.includes(".") ? L(p.label) : p.label
+      })));
+      const endpoint = el("input", { placeholder: "https://\u2026/v1", spellcheck: "false" });
+      const model = el("input", { placeholder: L(kind === "llm" ? "model.llm_placeholder" : "model.emb_placeholder"), spellcheck: "false" });
+      const list = el("select", { style: "display:none" });
+      const key = el("input", { type: "password", placeholder: L("model.key_placeholder"), autocomplete: "off" });
+      const msg = el("div", { class: "msg" });
+      const load = el("button", { text: L("model.load") });
+      const test = el("button", { text: L("model.test") });
+      const keyFile = el("input", { type: "file", accept: ".json,application/json", style: "display:none" });
+      const pickKey = el("button", { text: L("model.key_file"), style: "display:none" });
+      const syncPickKey = () => {
+        pickKey.style.display = kind === "llm" && isVertexEndpoint(endpoint.value) ? "" : "none";
+      };
+      pickKey.addEventListener("click", () => keyFile.click());
+      keyFile.addEventListener("change", async () => {
+        const file = keyFile.files?.[0];
+        keyFile.value = "";
+        if (!file) return;
+        let text2;
+        try {
+          text2 = (await file.text()).trim();
+        } catch (error) {
+          return say(msg, errorText(lang, error), "err");
+        }
+        const project = serviceAccountProject(text2);
+        if (!project) return say(msg, L("model.key_file_bad"), "err");
+        const vertexModel = presets.find((p) => p.url === VERTEX_URL)?.model;
+        key.value = text2;
+        endpoint.value = endpointForKey(endpoint.value, text2);
+        preset.value = String(presetIndex(presets, endpoint.value));
+        if (!model.value.trim().startsWith("google/") && vertexModel) model.value = vertexModel;
+        update();
+        say(msg, L("model.key_file_ok", { project }), "ok");
+        load.click();
+      });
+      preset.addEventListener("change", () => {
+        const p = presets[Number(preset.value)];
+        if (p.url !== "custom") endpoint.value = fillProject(presetUrl(p.url, install), key.value);
+        if (p.model) model.value = p.model;
+        if (!p.url) model.value = "";
+        say(msg, p.hint ? L(p.hint) : p.url.includes("{project}") ? L("model.vertex_hint") : "");
+        onPreset?.(p);
+        syncPickKey();
+        update();
+      });
+      endpoint.addEventListener("input", syncPickKey);
+      key.addEventListener("input", () => {
+        endpoint.value = fillProject(endpoint.value, key.value);
+      });
+      list.addEventListener("change", () => {
+        model.value = list.value;
+        update();
+      });
+      load.addEventListener("click", async () => {
+        say(msg, L("model.loading"));
+        try {
+          const r = await deps.api(
+            "POST",
+            "/v1/config/models",
+            { kind, url: endpoint.value.trim(), api_key: key.value.trim() || void 0 }
+          );
+          if (!r.ok) return say(msg, L("model.list_failed", { e: r.error ?? "" }), "err");
+          list.replaceChildren(
+            el("option", { value: "", text: L("model.pick", { n: r.models.length }) }),
+            ...r.models.map((m) => el("option", { value: m, text: m }))
+          );
+          list.style.display = "";
+          say(msg, L("model.found", { n: r.models.length }), "ok");
+        } catch (error) {
+          say(msg, errorText(lang, error), "err");
+        }
+      });
+      test.addEventListener("click", async () => {
+        const more = extra ? extra.test() : {};
+        if (!more) return say(msg, L("extra.invalid"), "err");
+        test.disabled = true;
+        say(msg, L("model.testing"));
+        try {
+          const r = await deps.api(
+            "POST",
+            "/v1/config/test",
+            { kind, url: endpoint.value.trim(), model: model.value.trim(), api_key: key.value.trim() || void 0, ...more }
+          );
+          say(msg, r.ok ? L("model.test_ok", { ms: r.ms }) + (r.dimensions ? L("model.dims", { n: r.dimensions }) : "") : L("model.test_failed", { e: r.error ?? "" }), r.ok ? "ok" : "err");
+        } catch (error) {
+          say(msg, errorText(lang, error), "err");
+        } finally {
+          test.disabled = false;
+        }
+      });
+      settingsView.append(el(
+        "div",
+        { class: "card" },
+        el("h2", { text: L(title) }),
+        el("p", { class: "sub", text: L(sub) }),
+        field(L("model.provider"), preset),
+        field(L("model.endpoint"), endpoint),
+        field(L("model.model"), model),
+        list,
+        field(L("model.key"), key),
+        ...extra?.nodes ?? [],
+        el("div", { class: "btns" }, pickKey, load, test),
+        keyFile,
+        msg
+      ));
+      return {
+        values: () => ({ url: endpoint.value, model: model.value, key: key.value }),
+        fill(cfg) {
+          preset.value = String(presetIndex(presets, cfg.url));
+          endpoint.value = cfg.url;
+          model.value = cfg.model;
+          key.value = "";
+          key.placeholder = L(cfg.api_key_set ? "model.key_saved" : "model.key_placeholder");
+          syncPickKey();
+        }
+      };
+    }
+    let extraKnown = false;
+    const extraText = el("textarea", {
+      rows: 4,
+      spellcheck: "false",
+      placeholder: "{}",
+      style: "min-height:96px",
+      "aria-label": L("extra.body")
+    });
+    const extraErr = el("div", { class: "msg err", text: L("extra.invalid"), style: "display:none" });
+    const effortCustom = el("option", { value: "custom", text: L("extra.custom") });
+    const effort = el(
+      "select",
+      { "aria-label": L("extra.effort") },
+      el("option", { value: "", text: "\u2014" }),
+      ...EFFORTS.map((e) => el("option", { value: e, text: e }))
+    );
+    const effortRow = el("div", {}, field(L("extra.effort"), effort), el("p", { class: "sub", text: L("extra.effort_sub") }));
+    const noTemp = el("input", { type: "checkbox" });
+    const extraBox = el(
+      "div",
+      { style: "display:none" },
+      field(L("extra.body"), extraText),
+      extraErr,
+      el("p", { class: "sub", text: L("extra.body_sub") }),
+      effortRow,
+      el("div", { class: "check" }, noTemp, el("span", { text: L("extra.no_temp") })),
+      el("p", { class: "sub", text: L("extra.no_temp_sub") })
+    );
+    const writeEffort = () => {
+      if (effort.value !== "custom") extraText.value = withEffort(extraText.value, effort.value || null);
+    };
+    effort.addEventListener("input", writeEffort);
+    effort.addEventListener("change", writeEffort);
+    function syncExtra() {
+      extraBox.style.display = extraKnown ? "" : "none";
+      effortRow.style.display = isOpenRouter(llm.values().url) ? "" : "none";
+      const s = effortOf(extraText.value);
+      if (s.state === "custom") effort.append(effortCustom);
+      else effortCustom.remove();
+      effort.value = s.state === "value" ? s.effort : s.state === "custom" ? "custom" : "";
+      effort.disabled = s.state === "invalid";
+      extraErr.style.display = s.state === "invalid" ? "" : "none";
+    }
+    const extraValues = () => extraKnown ? { extra: extraText.value, noTemp: noTemp.checked } : {};
+    const llm = modelSection("llm", "llm.title", "llm.sub", LLM_PRESETS, void 0, { nodes: [extraBox], test: () => {
+      if (!extraKnown) return {};
+      const body = bodyOf(extraText.value);
+      return body && { extra_body: body, no_temperature: noTemp.checked };
+    } });
+    const emb = modelSection(
+      "embeddings",
+      "emb.title",
+      "emb.sub",
+      EMBED_PRESETS,
+      (p) => {
+        if (p.minSim !== void 0) minSim.value = String(p.minSim);
+      }
+    );
+    let rerankKnown = false;
+    const rerankUrl = el("input", { placeholder: "https://\u2026/v1", spellcheck: "false" });
+    const rerankModel = el("input", { placeholder: L("rerank.model_placeholder"), spellcheck: "false" });
+    const rerankKey = el("input", { type: "password", placeholder: L("model.key_placeholder"), autocomplete: "off" });
+    const rerankTimeout = el("input", { type: "number", min: MIN_RERANK_TIMEOUT_MS, max: MAX_RERANK_TIMEOUT_MS, step: 50 });
+    const rerankDot = el("span", { class: "dot" });
+    const rerankStateText = el("span", { text: L("rerank.off") });
+    const rerankState = el("div", { class: "line muted" }, rerankDot, rerankStateText);
+    const rerankCard = el(
+      "div",
+      { class: "card", style: "display:none" },
+      el("h2", { text: L("rerank.title") }),
+      rerankState,
+      el("p", { class: "sub", text: L("rerank.sub") }),
+      field(L("rerank.url"), rerankUrl),
+      field(L("model.model"), rerankModel),
+      field(L("model.key"), rerankKey),
+      field(L("rerank.timeout"), rerankTimeout)
+    );
+    settingsView.append(rerankCard);
+    const rerank = {
+      values: () => ({ url: rerankUrl.value, model: rerankModel.value, key: rerankKey.value, timeout: rerankTimeout.value }),
+      fill(cfg) {
+        rerankKnown = Boolean(cfg);
+        if (cfg) {
+          rerankUrl.value = cfg.url;
+          rerankModel.value = cfg.model;
+          rerankKey.value = "";
+          rerankKey.placeholder = L(cfg.key_set ? "model.key_saved" : "model.key_placeholder");
+          rerankTimeout.value = String(cfg.timeout_ms);
+          rerankState.className = cfg.configured ? "line ok" : "line muted";
+          rerankDot.className = cfg.configured ? "dot ok" : "dot";
+          rerankStateText.textContent = L(cfg.configured ? "rerank.on" : "rerank.off");
+        } else {
+          rerankUrl.value = "";
+          rerankModel.value = "";
+          rerankKey.value = "";
+          rerankKey.placeholder = L("model.key_placeholder");
+          rerankTimeout.value = "";
+          rerankState.className = "line muted";
+          rerankDot.className = "dot";
+          rerankStateText.textContent = L("rerank.off");
+        }
+        rerankCard.style.display = rerankKnown && (!ctx.isViewsOn() || currentGroup === "models") ? "" : "none";
+      }
+    };
+    const threshold = el("input", { type: "number", step: 0.05, min: 0.05, max: 1 });
+    const minSim = el("input", { type: "number", step: 0.01, min: 0, max: 1 });
+    const embedWait = el("input", { type: "number", step: 100, min: 100, max: 5e3 });
+    const topK = el("input", { type: "number", min: 0, max: 20 });
+    const factsLimit = el("input", { type: "number", min: 0, max: 30 });
+    const backfill = el("input", { type: "number", min: 0, max: 5e3 });
+    const summaries = el("input", { type: "checkbox" });
+    const canonFacts = el("input", { type: "checkbox" });
+    const pinAt = el("input", { type: "checkbox", disabled: true });
+    let pinAtKnown = false;
+    const extractOnOutput = el("input", { type: "checkbox", disabled: true });
+    let extractOnOutputKnown = false;
+    const embedChunks = el("input", {
+      type: "number",
+      min: MIN_EMBED_MAX_CHUNKS,
+      max: MAX_EMBED_MAX_CHUNKS,
+      step: 1,
+      disabled: true
+    });
+    let embedChunksKnown = false;
+    const embedChunksHint = el("p", { class: "sub" });
+    const showEmbedChunks = () => {
+      const chars = embedChunkChars(embedChunks.value);
+      embedChunksHint.textContent = !embedChunksKnown ? L("tune.embed_chunks_fixed") : chars === null ? L("tune.embed_chunks_range", { min: MIN_EMBED_MAX_CHUNKS, max: MAX_EMBED_MAX_CHUNKS }) : L("tune.embed_chunks_hint", {
+        n: embedChunks.value.trim(),
+        chars: chars.toLocaleString("en-US"),
+        d: DEFAULT_EMBED_MAX_CHUNKS,
+        dchars: (DEFAULT_EMBED_MAX_CHUNKS * EMBED_CHUNK_CHARS).toLocaleString("en-US")
+      });
+    };
+    embedChunks.addEventListener("input", showEmbedChunks);
+    showEmbedChunks();
+    settingsView.append(el(
+      "div",
+      { class: "card" },
+      el("h2", { text: L("tune.title") }),
+      el("p", { class: "sub", text: L("tune.sub") }),
+      el(
+        "div",
+        { class: "row" },
+        field(L("tune.threshold"), threshold),
+        field(L("tune.min_sim"), minSim),
+        field(L("tune.embed_wait"), embedWait)
+      ),
+      el("p", { class: "sub", text: L("tune.embed_wait_hint") }),
+      el("div", { class: "row" }, field(L("tune.embed_chunks"), embedChunks)),
+      embedChunksHint,
+      el("div", { class: "row" }, field(L("tune.top_k"), topK), field(L("tune.facts"), factsLimit), field(L("tune.backfill"), backfill)),
+      el("div", { class: "check" }, summaries, el("span", { text: L("tune.summaries") })),
+      el("p", { class: "sub", text: L("tune.summaries_hint") }),
+      el("div", { class: "check" }, canonFacts, el("span", { text: L("tune.canon_facts") })),
+      el("p", { class: "sub", text: L("tune.canon_facts_hint") }),
+      el("div", { class: "check" }, extractOnOutput, el("span", { text: L("tune.extract_on_output") })),
+      el("p", { class: "sub", text: L("tune.extract_on_output_hint") }),
+      el("div", { class: "check" }, pinAt, el("span", { text: L("tune.pin_at") })),
+      el("p", { class: "sub", text: L("tune.pin_at_hint") })
+    ));
+    const trimOn = el("input", { type: "checkbox" });
+    const trimKeep = el("input", { type: "number", min: MIN_KEEP_RECENT_TURNS, max: MAX_KEEP_RECENT_TURNS, step: 1 });
+    trimKeep.value = String(DEFAULT_KEEP_RECENT_TURNS);
+    const trimWarn = el("div", { class: "warn", text: L("trimset.needs_summaries"), style: "display:none" });
+    const syncTrimWarn = () => {
+      trimWarn.style.display = trimOn.checked && !summaries.checked ? "" : "none";
+    };
+    settingsView.append(el(
+      "div",
+      { class: "card" },
+      el("h2", { text: L("trimset.title") }),
+      el("p", { class: "sub", text: L("trimset.sub") }),
+      el("div", { class: "check" }, trimOn, el("span", { text: L("trimset.on") })),
+      field(L("trimset.keep"), trimKeep),
+      trimWarn
+    ));
+    const rules = el("textarea", {
+      id: "nmos-parser-draft",
+      spellcheck: "false",
+      "aria-label": L("rules.draft"),
+      placeholder: L("rules.none")
+    });
+    const parserTarget = el("input", {
+      id: "nmos-parser-target",
+      list: "nmos-parser-cards",
+      "aria-label": L("rules.target"),
+      placeholder: L("rules.choose_target")
+    });
+    const parserCards = el("datalist", { id: "nmos-parser-cards" });
+    const parserActive = el("div", { id: "nmos-parser-active", class: "sub", style: "white-space:pre-line" });
+    const parserStored = el("pre", {});
+    const parserPreview = el("p", { id: "nmos-parser-preview", class: "sub" });
+    const parserMessage = el("div", { class: "msg", role: "status" });
+    const parserApply = el("button", { id: "nmos-parser-apply", text: L("rules.apply") });
+    const parserClear = el("button", { text: L("rules.prepare_disable") });
+    const parserFile = el("input", { id: "nmos-parser-file", type: "file", accept: ".json,application/json", style: "display:none" });
+    const parserPick = el("button", { text: L("rules.import") });
+    const parserPreset = el("select", { id: "nmos-parser-preset", "aria-label": L("rules.preset") });
+    const parserName = el("input", { id: "nmos-parser-name", "aria-label": L("rules.preset_name") });
+    const parserSavePreset = el("button", { id: "nmos-parser-save-preset", text: L("rules.save_preset") });
+    const parserRemovePreset = el("button", { id: "nmos-parser-remove-preset", text: L("rules.remove_preset") });
+    const example = el("button", { text: L("rules.example") });
+    let parserSupported = false;
+    let parserBusy = false;
+    let parserPresets = [];
+    let appliedDraft = "";
+    let appliedTarget = "";
+    const knownCards = /* @__PURE__ */ new Set();
+    const parserDirty = () => rules.value !== appliedDraft || parserTarget.value !== appliedTarget;
+    const barText = el("span", { class: "text muted" });
+    const revert = el("button", { text: L("revert") });
+    const save = el("button", { class: "primary", text: L("save") });
+    const bar = el("div", { class: "bar" }, barText, revert, save);
+    function values() {
+      return {
+        conn: {
+          url: url.value,
+          route: route.value,
+          enabled: enabled.checked,
+          reserved: reserved.value,
+          deadline: deadline.value,
+          token: token.value
+        },
+        llm: { ...llm.values(), ...extraValues() },
+        emb: emb.values(),
+        rerank: rerank.values(),
+        tune: {
+          threshold: threshold.value,
+          minSim: minSim.value,
+          embedWait: embedWait.value,
+          topK: topK.value,
+          facts: factsLimit.value,
+          backfill: backfill.value,
+          summaries: summaries.checked,
+          canonFacts: canonFacts.checked,
+          pinAt: pinAt.checked,
+          embedChunks: embedChunks.value,
+          extractOnOutput: extractOnOutput.checked
+        },
+        trim: { on: trimOn.checked, keep: trimKeep.value }
+      };
+    }
+    let baseline = values();
+    const dirty = () => dirtySections(baseline, values());
+    function syncDirtyDots() {
+      if (!ctx.isDirtyReady()) return;
+      const groups = new Set(dirty().map((s) => SECTION_TO_GROUP[s]));
+      if (parserDirty()) groups.add("rules");
+      for (const btn of Array.from(groupList.querySelectorAll("button[data-group]"))) {
+        const dot = btn.querySelector(".dirty-dot");
+        if (dot) dot.style.display = groups.has(btn.dataset.group) ? "" : "none";
+      }
+      for (const dot of ctx.getSettingsDirtyDots()) dot.style.display = groups.size ? "" : "none";
+    }
+    function updateParser() {
+      const parsed = parserDraft(rules.value);
+      const target = parserTarget.value.trim();
+      parserApply.disabled = parserBusy || !parserSupported || !target || !parsed.ok;
+      parserApply.textContent = L(parsed.ok && parsed.rules.length === 0 ? "rules.disable" : "rules.apply");
+      parserSavePreset.disabled = parserBusy || !parserSupported || !parserName.value.trim() || !parsed.ok;
+      parserRemovePreset.disabled = parserBusy || !parserSupported || !parserPreset.value;
+      parserPreview.textContent = !target ? L("rules.choose_target") : !parsed.ok ? L(parsed.error === "blank" ? "rules.blank" : parsed.error === "json" ? "rules.invalid_json" : "rules.invalid_shape") : L("rules.preview", { card: target, n: parsed.rules.length });
+      syncDirtyDots();
+    }
+    function fillParsers(cfg) {
+      parserSupported = cfg.parsers.spec !== void 0 && Array.isArray(cfg.parsers.presets);
+      const spec = cfg.parsers.spec ?? cfg.parsers.rules;
+      const bindings = parserBindings(spec);
+      const notes = bindings.cards.map(({ name, count: count2 }) => L("rules.binding", { card: name, n: count2 }));
+      if (bindings.unbound) notes.push(L("rules.unbound", { n: bindings.unbound }));
+      if (!notes.length) notes.push(L("rules.no_active"));
+      if (!parserSupported) notes.push(L("rules.upgrade"));
+      notes.push(...cfg.parsers.errors);
+      parserActive.textContent = notes.join("\n");
+      parserStored.textContent = JSON.stringify(spec ?? { rules: [] }, null, 2);
+      for (const { name } of bindings.cards) knownCards.add(name);
+      parserCards.replaceChildren(...[...knownCards].sort().map((name) => el("option", { value: name })));
+      parserPresets = cfg.parsers.presets ?? [];
+      const selected = parserPreset.value;
+      parserPreset.replaceChildren(
+        el("option", { value: "", text: L("rules.choose_preset") }),
+        ...parserPresets.map((p) => el("option", { value: p.name, text: p.name }))
+      );
+      parserPreset.value = parserPresets.some((p) => p.name === selected) ? selected : "";
+      updateParser();
+    }
+    parserPick.addEventListener("click", () => parserFile.click());
+    parserFile.addEventListener("change", async () => {
+      const file = parserFile.files?.[0];
+      parserFile.value = "";
+      if (!file) return;
+      try {
+        rules.value = await file.text();
+        parserPreset.value = "";
+        say(parserMessage, L("rules.loaded"));
+        updateParser();
+      } catch (error) {
+        say(parserMessage, errorText(lang, error), "err");
+      }
+    });
+    parserPreset.addEventListener("change", () => {
+      const chosen = parserPresets.find((p) => p.name === parserPreset.value);
+      if (chosen) {
+        rules.value = JSON.stringify({ rules: chosen.rules }, null, 2);
+        parserName.value = chosen.name;
+      }
+      updateParser();
+    });
+    for (const control of [rules, parserTarget, parserName]) control.addEventListener("input", updateParser);
+    example.addEventListener("click", () => {
+      rules.value = JSON.stringify(PARSER_EXAMPLE, null, 2);
+      updateParser();
+    });
+    parserClear.addEventListener("click", () => {
+      rules.value = JSON.stringify({ rules: [] }, null, 2);
+      updateParser();
+    });
+    parserApply.addEventListener("click", async () => {
+      const parsed = parserDraft(rules.value);
+      const card = parserTarget.value.trim();
+      if (parserBusy || !parserSupported || !card || !parsed.ok) return;
+      const draft = rules.value;
+      const target = parserTarget.value;
+      parserBusy = true;
+      updateParser();
+      try {
+        const cfg = await deps.api("PUT", "/v1/parsers/card", { card, rules: parsed.rules });
+        fillParsers(cfg);
+        appliedDraft = draft;
+        appliedTarget = target;
+        say(parserMessage, L("rules.applied", { card, n: parsed.rules.length }), "ok");
+      } catch (error) {
+        say(parserMessage, errorText(lang, error), "err");
+      } finally {
+        parserBusy = false;
+        updateParser();
+      }
+    });
+    async function savePresets(next, selected) {
+      if (parserBusy || !parserSupported) return;
+      parserBusy = true;
+      updateParser();
+      try {
+        const cfg = await deps.api("PUT", "/v1/config", { parser_presets: next });
+        fillParsers(cfg);
+        parserPreset.value = selected;
+        say(parserMessage, L("rules.preset_saved"), "ok");
+      } catch (error) {
+        say(parserMessage, errorText(lang, error), "err");
+      } finally {
+        parserBusy = false;
+        updateParser();
+      }
+    }
+    parserSavePreset.addEventListener("click", () => {
+      const parsed = parserDraft(rules.value);
+      const name = parserName.value.trim();
+      if (!parsed.ok || !name) return;
+      void savePresets([...parserPresets.filter((p) => p.name !== name), { name, rules: presetRules(parsed.rules) }], name);
+    });
+    parserRemovePreset.addEventListener("click", () => {
+      const name = parserPreset.value;
+      if (name) void savePresets(parserPresets.filter((p) => p.name !== name), "");
+    });
+    settingsView.append(el(
+      "div",
+      { class: "card" },
+      el("h2", { text: L("rules.title") }),
+      el("p", { class: "sub", text: L("rules.where") }),
+      el(
+        "details",
+        {},
+        el("summary", { text: L("rules.all_cards") }),
+        parserActive,
+        el("details", {}, el("summary", { text: L("rules.stored") }), parserStored)
+      ),
+      el(
+        "details",
+        {},
+        el("summary", { text: L("rules.advanced") }),
+        el("p", { class: "sub", text: L("rules.scope") }),
+        field(L("rules.target"), parserTarget),
+        parserCards,
+        el("div", { class: "btns" }, parserPick, example),
+        parserFile,
+        field(L("rules.preset"), parserPreset),
+        field(L("rules.draft"), rules),
+        el("p", { class: "sub", text: L("rules.sub") }),
+        field(L("rules.preset_name"), parserName),
+        el("div", { class: "btns" }, parserSavePreset, parserRemovePreset),
+        parserPreview,
+        el("div", { class: "btns" }, parserApply, parserClear)
+      ),
+      parserMessage
+    ));
+    updateParser();
+    function update(message) {
+      const d = dirty();
+      syncTrimWarn();
+      syncExtra();
+      syncDirtyDots();
+      save.disabled = d.length === 0;
+      revert.disabled = d.length === 0;
+      if (message) say(barText, message.text, message.kind);
+      else if (d.length) say(barText, L("unsaved", { s: d.map((s) => L(SECTION_TITLE[s])).join(", ") }), "warn");
+      else say(barText, "", "muted");
+    }
+    settingsView.addEventListener("input", () => update());
+    settingsView.addEventListener("change", () => update());
+    async function loadConn() {
+      url.value = await deps.getArg("sidecar_url") || "http://127.0.0.1:8790";
+      route.value = await deps.getArg("route") || "auto";
+      enabled.checked = Number(await deps.getArg("disabled")) !== 1;
+      reserved.value = String(Number(await deps.getArg("reserved_memory_tokens")) || DEFAULT_RESERVED_TOKENS);
+      deadline.value = String(Number(await deps.getArg("deadline_ms")) || DEFAULT_DEADLINE_MS);
+      token.value = await deps.getArg("auth_token") || "";
+      hudBox.checked = Number(await deps.getArg("hud")) === 1;
+    }
+    async function loadTrim() {
+      const stored = trimArgs({
+        on: Number(await deps.getArg("trim_old_turns")) === 1,
+        keep: String(await deps.getArg("keep_recent_turns") ?? "")
+      });
+      trimOn.checked = stored.trim_old_turns === 1;
+      trimKeep.value = String(stored.keep_recent_turns);
+    }
+    function fillServer(cfg) {
+      install = cfg.install ?? null;
+      llm.fill(cfg.llm);
+      emb.fill(cfg.embeddings);
+      rerank.fill(cfg.rerank);
+      extraKnown = typeof cfg.llm.extra_body === "object" && cfg.llm.extra_body !== null;
+      extraText.value = extraKnown ? showBody(cfg.llm.extra_body) : "";
+      noTemp.checked = cfg.llm.no_temperature === true;
+      threshold.value = String(cfg.recall.threshold);
+      minSim.value = String(cfg.recall.vector_min_sim);
+      embedWait.value = cfg.recall.embed_timeout_ms === void 0 ? "" : String(cfg.recall.embed_timeout_ms);
+      embedWait.disabled = cfg.recall.embed_timeout_ms === void 0;
+      topK.value = String(cfg.recall.top_k);
+      factsLimit.value = String(cfg.recall.facts_limit);
+      backfill.value = String(cfg.extraction.backfill);
+      summaries.checked = cfg.extraction.summaries !== false;
+      canonFacts.checked = cfg.extraction.canon_facts !== false;
+      pinAtKnown = typeof cfg.recall.pin_at_mentions === "boolean";
+      pinAt.checked = cfg.recall.pin_at_mentions === true;
+      pinAt.disabled = !pinAtKnown;
+      embedChunksKnown = typeof cfg.embeddings.max_chunks === "number";
+      embedChunks.value = embedChunksKnown ? String(cfg.embeddings.max_chunks) : "";
+      embedChunks.disabled = !embedChunksKnown;
+      extractOnOutputKnown = typeof cfg.extraction.on_output === "boolean";
+      extractOnOutput.checked = cfg.extraction.on_output === true;
+      extractOnOutput.disabled = !extractOnOutputKnown;
+      showEmbedChunks();
+      fillParsers(cfg);
+    }
+    async function loadAll() {
+      await loadConn();
+      await loadTrim();
+      try {
+        fillServer(await deps.api("GET", "/v1/config", void 0, 5e3));
+      } catch {
+      }
+      baseline = values();
+      update();
+      void deps.api("GET", "/v1/conversations?host=pocketrisu", void 0, 5e3).then((chats) => {
+        if (!Array.isArray(chats)) return;
+        for (const c of chats) if (c.host_character_name?.trim()) knownCards.add(c.host_character_name.trim());
+        parserCards.replaceChildren(...[...knownCards].sort().map((name) => el("option", { value: name })));
+      }).catch(() => {
+      });
+    }
+    const jobsOf = (q) => Object.values(q ?? {}).reduce((a, b) => a + b, 0);
+    function askModelChange(p, turns) {
+      return new Promise((resolve) => {
+        const name = `nmos-model-change-${Date.now()}`;
+        const carry = el("input", { type: "radio", name, value: "continue" });
+        const redo = el("input", { type: "radio", name, value: "recent" });
+        const canon = el("input", { type: "checkbox" });
+        carry.checked = true;
+        const extra = Math.max(0, (p.queued.canon?.canon ?? 0) - (p.queued.continue?.canon ?? 0));
+        const go = el("button", { class: "primary", text: L("save") });
+        const back = el("button", { text: L("cancel") });
+        const done = (answer) => {
+          activeModalCancel = null;
+          bar.classList.remove("modal-open");
+          bar.replaceChildren(barText, revert, save);
+          resolve(answer);
+        };
+        activeModalCancel = () => done(null);
+        go.addEventListener("click", () => done({ mode: redo.checked ? "recent" : "continue", canon: canon.checked }));
+        back.addEventListener("click", () => done(null));
+        bar.classList.add("modal-open");
+        bar.replaceChildren(el(
+          "div",
+          { class: "model-change" },
+          el("h2", { text: L("mc.title") }),
+          el("p", { class: "sub", text: L("mc.sub") }),
+          el("label", { class: "check" }, carry, el("span", { text: L("mc.continue", { n: jobsOf(p.queued.continue) }) })),
+          el("label", { class: "check" }, redo, el("span", { text: L("mc.recent", { t: turns, n: jobsOf(p.queued.recent) }) })),
+          el("label", { class: "check" }, canon, el("span", { text: L("mc.canon", { n: extra }) })),
+          el("div", { class: "btns" }, back, go)
+        ));
+      });
+    }
+    async function saveAll() {
+      const d = dirty();
+      if (!d.length) {
+        update({ text: L("no_changes"), kind: "muted" });
+        return true;
+      }
+      if (extraKnown && !bodyOf(extraText.value)) {
+        update({ text: L("extra.invalid"), kind: "err" });
+        return false;
+      }
+      save.disabled = true;
+      say(barText, L("saving"));
+      const v = values();
+      let connSaved = 0;
+      let connTotal = 0;
+      let connComplete = !d.includes("conn");
+      let trimComplete = !d.includes("trim");
+      try {
+        if (d.includes("trim")) {
+          const args = trimArgs(v.trim);
+          await deps.setArg("trim_old_turns", args.trim_old_turns);
+          await deps.setArg("keep_recent_turns", args.keep_recent_turns);
+          trimComplete = true;
+          trimKeep.value = String(args.keep_recent_turns);
+          baseline = { ...baseline, trim: values().trim };
+          if (d.length === 1) {
+            update({ text: L("saved"), kind: "ok" });
+            return true;
+          }
+        }
+        if (d.includes("conn")) {
+          parserSupported = false;
+          updateParser();
+          const args = connArgs(v.conn);
+          connTotal = Object.keys(args).length;
+          for (const [k, value] of Object.entries(args)) {
+            await deps.setArg(k, value);
+            connSaved += 1;
+          }
+          connComplete = true;
+          reserved.value = String(args.reserved_memory_tokens);
+          deadline.value = String(args.deadline_ms);
+          baseline = { ...baseline, conn: values().conn };
+        }
+        const body = configBody(d, v, {
+          pinAt: pinAtKnown,
+          rerank: rerankKnown,
+          embedChunks: embedChunksKnown,
+          extractOnOutput: extractOnOutputKnown
+        }, baseline);
+        const tight = (d.includes("tune") || d.includes("conn")) && embedWaitTooLong(v.tune.embedWait, v.conn.deadline) ? ` ${L("tune.embed_wait_tight", { w: v.tune.embedWait.trim(), d: v.conn.deadline.trim() || String(DEFAULT_DEADLINE_MS) })}` : "";
+        if (!Object.keys(body).length) {
+          fillServer(await deps.api("GET", "/v1/config", void 0, 5e3));
+          baseline = values();
+          update({ text: L("saved") + tight, kind: tight ? "warn" : "ok" });
+          return true;
+        }
+        const modelChanged = d.includes("llm") && modelChange(baseline, v);
+        if (modelChanged) {
+          const p = await deps.api("POST", "/v1/config/preview", body, 1e4).catch(() => null);
+          if (p?.model_change) {
+            const answer = await askModelChange(p, v.tune.backfill.trim() || backfill.value);
+            if (!answer) {
+              update({ text: L("mc.cancelled"), kind: "muted" });
+              return false;
+            }
+            body.on_model_change = answer;
+          }
+        }
+        const r = await deps.api("PUT", "/v1/config", body);
+        fillServer(r);
+        baseline = values();
+        const parts = [r.queued_jobs ? L("saved_queued", { n: r.queued_jobs }) : L("saved")];
+        if (r.queued_jobs) deps.hud.background();
+        update({ text: parts.join(" ") + tight, kind: tight ? "warn" : "ok" });
+        return true;
+      } catch (error) {
+        const text2 = errorText(lang, error);
+        update({ text: !trimComplete ? text2 : !connComplete ? L("conn_save_failed", { n: connSaved, total: connTotal, e: text2 }) : d.includes("conn") ? L("conn_saved_server_failed", { e: text2 }) : text2, kind: "err" });
+        return false;
+      }
+    }
+    save.addEventListener("click", () => void saveAll());
+    revert.addEventListener("click", () => void loadAll());
+    function groupSettings() {
+      const byTitle = {
+        [L("hud.title")]: "display",
+        [L("conn.title")]: "connection",
+        [L("llm.title")]: "models",
+        [L("emb.title")]: "models",
+        [L("rerank.title")]: "models",
+        [L("tune.title")]: "memory",
+        [L("trimset.title")]: "memory",
+        [L("rules.title")]: "rules",
+        [L("exp.title")]: "backup",
+        [L("rst.title")]: "backup",
+        [L("orph.title")]: "backup"
+      };
+      const existingCards = Array.from(settingsView.children);
+      for (const card of existingCards) {
+        const group = byTitle[card.querySelector("h2")?.textContent ?? ""];
+        if (group) card.dataset.group = group;
+      }
+      statusView.dataset.group = "connection";
+      settingsPane.replaceChildren(chatPage, statusView, ...existingCards);
+      settingsView.replaceChildren(settingsShell);
+      const makeGroupBtn = (g) => {
+        const b = el(
+          "button",
+          { class: "group", "data-group": g },
+          icon(GROUP_ICONS[g], 16),
+          el(
+            "span",
+            { class: "grp-txt" },
+            el("b", { text: L(`grp.${g}`) }),
+            el("span", { class: "sub", text: L(`grp.${g}_sub`) })
+          ),
+          el("span", { class: "dirty-dot", style: "display:none" })
+        );
+        b.addEventListener("click", () => openGroup(g));
+        return b;
+      };
+      groupList.replaceChildren(
+        el("div", { class: "grp-label", text: L("set.scope_chat") }),
+        makeGroupBtn("chat"),
+        el("div", { class: "grp-label", text: L("set.scope_global") }),
+        ...GROUPS.filter((g) => g !== "chat").map(makeGroupBtn)
+      );
+    }
+    function pages() {
+      return Array.from(settingsPane.children).filter((x) => x instanceof HTMLElement && "group" in x.dataset);
+    }
+    function openGroup(group) {
+      currentGroup = group;
+      for (const btn of Array.from(groupList.querySelectorAll("button[data-group]"))) {
+        btn.classList.toggle("on", btn.dataset.group === group);
+      }
+      for (const page of pages()) {
+        page.style.display = page.dataset.group === group && (page !== rerankCard || rerankKnown) ? "" : "none";
+      }
+      if (group === "connection") void ctx.refreshStatus();
+      if (group === "chat") ctx.showChatPage();
+    }
+    return {
+      bar,
+      dirty,
+      parserDirty,
+      update,
+      restoreBar(refresh = true) {
+        bar.replaceChildren(barText, revert, save);
+        if (refresh) update();
+      },
+      loadAll,
+      saveAll,
+      syncDirtyDots,
+      groupSettings,
+      openGroup,
+      getCurrentGroup: () => currentGroup,
+      setCurrentGroup: (g) => {
+        currentGroup = g;
+      },
+      cancelModal() {
+        if (!activeModalCancel) return false;
+        activeModalCancel();
+        return true;
+      },
+      clearModalCancel() {
+        activeModalCancel = null;
+      }
+    };
+  }
+
+  // src/ui-styles.ts
   var CSS = `
 html,body{margin:0;background:${PALETTE.bg}}
 .nmos{${paletteVars()}}
@@ -5597,56 +9977,8 @@ html,body{margin:0;background:${PALETTE.bg}}
   .nmos.shell-on .nmos-toast{bottom:calc(74px + env(safe-area-inset-bottom))}
 }
 `;
-  function el(tag, attrs = {}, ...children) {
-    const node = document.createElement(tag);
-    for (const [k, v] of Object.entries(attrs)) {
-      if (v === void 0 || v === false) continue;
-      if (k === "class") node.className = String(v);
-      else if (k === "text") node.textContent = String(v);
-      else node.setAttribute(k, v === true ? "" : String(v));
-    }
-    for (const child of children) node.append(child);
-    return node;
-  }
-  function repairTone(kind) {
-    if (kind === "fact_retract" || kind === "told_retract" || kind === "entity_exclude" || kind === "state_dismiss" || kind === "attention_dismiss") return "danger";
-    if (kind === "undo" || kind === "undo_batch") return "undo";
-    return "act";
-  }
-  function repairIcon(kind) {
-    if (kind === "fact_retract" || kind === "told_retract" || kind === "entity_exclude" || kind === "state_dismiss" || kind === "attention_dismiss") return "close";
-    if (kind === "fact_correct" || kind === "entity_note" || kind === "fact_add") return "edit";
-    if (kind === "fact_lock") return "lock";
-    if (kind === "fact_hidden") return "eyeOff";
-    if (kind === "undo" || kind === "undo_batch" || kind === "fact_restore" || kind === "thread_reopen") return "undo";
-    if (kind === "thread_close" || kind === "alias_join" || kind === "secret_found_out" || kind === "secret_keep" || kind === "branch_inherit") return "check";
-    return null;
-  }
-  function archiveName(kind, at) {
-    const p = (n) => String(n).padStart(2, "0");
-    const stamp = `${at.getFullYear()}${p(at.getMonth() + 1)}${p(at.getDate())}-${p(at.getHours())}${p(at.getMinutes())}${p(at.getSeconds())}`;
-    return `nmos-${kind}-${stamp}.nmos.zip`;
-  }
-  function say(target, text2, kind = "muted") {
-    target.className = `${target.classList.contains("text") ? "text" : "msg"} ${kind}`;
-    target.textContent = text2;
-  }
-  function field(labelText, input) {
-    return el("div", {}, el("label", { text: labelText }), input);
-  }
-  function presetIndex(presets, url) {
-    if (!url) return 0;
-    const i = presets.findIndex((p) => presetMatches(p.url, url));
-    return i >= 0 ? i : presets.length - 1;
-  }
-  function fixFor(error) {
-    const kind = failureKind(error);
-    return kind === "unauthorized" ? "status.fix_token" : kind === "host_refused" ? "status.fix_host" : "status.fix";
-  }
-  function errorText(lang, error) {
-    const text2 = error instanceof Error ? error.message : String(error);
-    return text2.replace(/^\/v1\/\S+ -> HTTP 422: /, t(lang, "invalid")).replace(/^\/v1\/\S+ -> /, t(lang, "sidecar_error"));
-  }
+
+  // src/ui.ts
   var current = null;
   async function openPanel(deps, tab, target) {
     if (current && document.body.contains(current.root)) {
@@ -5686,385 +10018,31 @@ html,body{margin:0;background:${PALETTE.bg}}
     wrap.append(statusView, inspectorView, notesStudioView, settingsView);
     let shown = tab;
     let dirtyReady = false;
-    const toastEl = el("div", { class: "nmos-toast", style: "display:none", role: "status" });
-    let toastTimer = null;
-    function hideToast() {
-      if (toastTimer !== null) {
-        clearTimeout(toastTimer);
-        toastTimer = null;
-      }
-      toastEl.style.display = "none";
-      toastEl.replaceChildren();
-    }
-    function showUndoToast(conversation, repairId) {
-      hideToast();
-      const undoBtn = el("button", { class: "primary mini", text: L("undo.button") });
-      undoBtn.addEventListener("click", async () => {
-        undoBtn.disabled = true;
-        try {
-          await deps.api("POST", `/v1/conversations/${conversation}/repairs/${repairId}/remove`, {}, 15e3);
-          hideToast();
-          say(actionMsg, L("undo.done"), "ok");
-          await showInspector();
-        } catch (error) {
-          say(actionMsg, errorText(lang, error), "err");
-          undoBtn.disabled = false;
-        }
-      });
-      const dismiss = el("button", { class: "ghost mini", "aria-label": L("close"), text: "\xD7" });
-      dismiss.addEventListener("click", hideToast);
-      toastEl.replaceChildren(el("span", { text: L("undo.applied") }), el("div", { style: "display:flex;gap:6px" }, undoBtn, dismiss));
-      toastEl.style.display = "";
-      toastTimer = setTimeout(hideToast, 7e3);
-    }
-    function onboardingCard() {
-      const goConn = el("button", { class: "primary mini", text: L("onboard.step1_btn") });
-      goConn.addEventListener("click", () => {
-        if (viewsOn) {
-          selectPrimary("settings");
-          openGroup("connection");
-        } else select("settings");
-      });
-      const goModels = el("button", { class: "mini", text: L("onboard.step2_btn") });
-      goModels.addEventListener("click", () => {
-        if (viewsOn) {
-          selectPrimary("settings");
-          openGroup("models");
-        } else select("settings");
-      });
-      return el(
-        "div",
-        { class: "onboard-card" },
-        el("h2", { text: L("onboard.title") }),
-        el("p", { class: "sub", text: L("onboard.sub") }),
-        el(
-          "div",
-          { class: "onboard-step" },
-          el("div", {}, el("b", { text: L("onboard.step1") }), el("div", { class: "sub", style: "margin:2px 0 0", text: L("onboard.step1_sub") })),
-          goConn
-        ),
-        el(
-          "div",
-          { class: "onboard-step" },
-          el("div", {}, el("b", { text: L("onboard.step2") }), el("div", { class: "sub", style: "margin:2px 0 0", text: L("onboard.step2_sub") })),
-          goModels
-        ),
-        el(
-          "div",
-          { class: "onboard-step" },
-          el("div", {}, el("b", { text: L("onboard.step3") }), el("div", { class: "sub", style: "margin:2px 0 0", text: L("onboard.step3_sub") })),
-          el("span", { class: "badge", text: L("onboard.waiting") })
-        )
-      );
-    }
-    let usageRound = 0;
-    let workerRound = 0;
-    async function fetchWorkerStatus() {
-      try {
-        return await deps.api("GET", "/v1/worker/status", void 0, 5e3);
-      } catch {
-        return null;
-      }
-    }
-    async function refreshStatus() {
-      statusView.replaceChildren(el("div", { class: "card muted", text: L("status.checking") }));
-      const round = ++workerRound;
-      const workerReq = fetchWorkerStatus();
-      const s = await deps.status();
-      const base = s.sidecarUrl.replace(/\/+$/, "");
-      const conn = el("div", { class: "card" }, el("h2", { text: L("status.sidecar") }));
-      if (s.connected) {
-        conn.append(
-          el(
-            "div",
-            { class: "line" },
-            el("span", { class: "dot ok" }),
-            el("span", { text: `${L("status.connected")} \xB7 NMOS ${s.version ?? ""}` })
-          ),
-          el("div", { class: "mono muted", text: base })
-        );
-        if (s.pluginExpected && s.pluginExpected !== PLUGIN_BUILD) {
-          const get = el("button", { class: "mini", text: L("status.plugin_file") });
-          const got = el("div", { class: "msg" });
-          get.addEventListener("click", async () => {
-            get.disabled = true;
-            try {
-              await deps.download("/v1/plugin/nmos-pocketrisu.js", "nmos-pocketrisu.js");
-              say(got, L("status.plugin_saved", { name: "nmos-pocketrisu.js" }), "ok");
-            } catch (error) {
-              say(got, errorText(lang, error), "err");
-            } finally {
-              get.disabled = false;
-            }
-          });
-          conn.append(
-            el(
-              "div",
-              { class: "line warn" },
-              el("span", { class: "dot warn" }),
-              el("span", { text: L("status.plugin_mismatch", { mine: PLUGIN_BUILD, theirs: s.pluginExpected }) })
-            ),
-            el("div", { class: "btns" }, get),
-            got
-          );
-        } else if (s.pluginExpected) {
-          conn.append(el("div", { class: "muted", text: L("status.plugin_ok", { b: PLUGIN_BUILD }) }));
-        }
-        if (s.enabled && !s.last) conn.append(el("div", { class: "muted", text: L("status.no_requests") }));
-      } else {
-        conn.append(
-          el(
-            "div",
-            { class: "line" },
-            el("span", { class: "dot err" }),
-            el("span", { class: "err", text: `${L("status.unreachable")}: ${base}` })
-          ),
-          el("div", { class: "muted", text: s.error ?? "" }),
-          el("p", { class: "sub", text: L(fixFor(s.error)) })
-        );
-      }
-      if (!s.enabled) conn.append(el(
-        "div",
-        { class: "line warn" },
-        el("span", { class: "dot warn" }),
-        el("span", { text: L("status.memory_off") })
-      ));
-      const features = el("div", { class: "card" }, el("h2", { text: L("status.features") }));
-      const pills = el("div", { class: "pills" });
-      for (const [key, name] of [["state", "feature.state"], ["extraction", "feature.extraction"], ["vectors", "feature.vectors"]]) {
-        const on = Boolean(s.features?.[key]);
-        pills.append(el("span", { class: on ? "pill on" : "pill", text: `${L(name)} ${on ? L("on") : L("off")}` }));
-      }
-      features.append(s.connected ? pills : el("div", { class: "muted", text: "\u2014" }));
-      const lastCard = el("div", { class: "card" }, el("h2", { text: L("status.last") }));
-      if (s.last) {
-        const kind = s.last.outcome === "injected" ? "ok" : s.last.outcome === "failed" ? "err" : "muted";
-        const what = s.last.outcome === "injected" ? L("outcome.injected", { n: s.last.packetChars }) : s.last.outcome === "nothing-relevant" ? L("outcome.nothing") : s.last.outcome === "skipped" ? L("outcome.skipped") : L("outcome.failed");
-        lastCard.append(
-          el("div", { class: "line" }, el("span", { class: `dot ${kind}` }), el("span", { text: what })),
-          el("div", { class: "muted", text: `${L("status.ago", { n: Math.round((Date.now() - s.last.at) / 1e3) })} \xB7 ${s.last.ms}ms` })
-        );
-        const trimmed = trimStatusLine(lang, s.last.trim);
-        if (trimmed !== null) lastCard.append(el("div", { class: "muted", text: trimmed }));
-        const recorded = coverageLine(lang, s.last.coverage);
-        if (recorded !== null) lastCard.append(el("div", { class: "muted", text: recorded }));
-        if (s.last.packet) lastCard.append(el(
-          "details",
-          { class: "help" },
-          el("summary", { text: L("status.packet") }),
-          el("pre", { class: "packet", text: s.last.packet })
-        ));
-        if (s.last.error) lastCard.append(el("div", { class: "mono muted", text: s.last.error }));
-      } else {
-        lastCard.append(el("div", { class: "muted", text: L("status.none") }));
-      }
-      const cards = [conn, features, lastCard];
-      if (s.insecure) cards.unshift(el("div", { class: "card err" }, el("div", { text: L("status.insecure") })));
-      const advice = deadlineAdvice(s.last);
-      if (advice) {
-        const open = el("button", { text: L("deadline.open_settings") });
-        open.addEventListener("click", () => select("settings"));
-        const took = advice.tookMs === null ? "" : L("deadline.took", { n: formatMs(advice.tookMs) });
-        const text2 = advice.level === "over" ? L("deadline.over", { d: formatMs(advice.deadlineMs), took, s: formatMs(advice.suggestMs) }) : L("deadline.near", { d: formatMs(advice.deadlineMs), n: formatMs(advice.tookMs ?? 0), s: formatMs(advice.suggestMs) });
-        cards.unshift(el(
-          "div",
-          { class: "card" },
-          el("h2", { class: advice.level === "over" ? "err" : "warn", text: L(`deadline.${advice.level}.title`) }),
-          el("p", { class: "sub", text: text2 }),
-          el("div", { class: "btns" }, open)
-        ));
-      }
-      const current2 = Number(await deps.getArg("reserved_memory_tokens")) || DEFAULT_RESERVED_TOKENS;
-      const budget = budgetAdvice(s.last, current2);
-      if (budget) {
-        const apply = el("button", { class: "primary", text: L("budget.apply", { n: budget.suggest }) });
-        const msg = el("div", { class: "msg" });
-        apply.addEventListener("click", async () => {
-          apply.disabled = true;
-          try {
-            await deps.setArg("reserved_memory_tokens", budget.suggest);
-            say(msg, L("budget.applied", { n: budget.suggest, d: budget.suggest - current2 }), "ok");
-          } catch (error) {
-            apply.disabled = false;
-            say(msg, errorText(lang, error), "err");
-          }
-        });
-        const text2 = L(budget.all ? "budget.text" : "budget.text_more", {
-          m: budget.offered,
-          c: budget.cut,
-          b: budget.budget,
-          s: budget.suggest,
-          d: budget.suggest - current2
-        });
-        cards.splice(1, 0, el(
-          "div",
-          { class: "card" },
-          el("h2", { class: "warn", text: L("budget.title", { c: budget.cut }) }),
-          el("p", { class: "sub", text: text2 }),
-          el("div", { class: "btns" }, apply),
-          msg
-        ));
-      }
-      if (s.last?.vectors === "fallback") {
-        cards.splice(1, 0, el(
-          "div",
-          { class: "card" },
-          el("h2", { class: "warn", text: L("vectors.title") }),
-          el("p", { class: "sub", text: L("vectors.text") })
-        ));
-      }
-      const problem = deps.hud.problem();
-      if (Number(await deps.getArg("hud")) !== 1) {
-        const turnOn = el("button", { text: L("hud.enable") });
-        const msg = el("div", { class: "msg" });
-        turnOn.addEventListener("click", async () => {
-          turnOn.disabled = true;
-          const result = await deps.hud.enable();
-          if (result === "on") return void refreshStatus();
-          turnOn.disabled = false;
-          say(msg, L(result === "denied" ? "hud.denied" : "hud.unsupported"), "warn");
-        });
-        cards.push(el(
-          "div",
-          { class: "card" },
-          el("h2", { text: L("hud.title") }),
-          el("div", { class: "muted", text: L("hud.hint") }),
-          el("div", { class: "btns" }, turnOn),
-          msg
-        ));
-      } else if (problem) {
-        cards.push(el(
-          "div",
-          { class: "card" },
-          el("h2", { text: L("hud.title") }),
-          el("div", { class: "warn", text: L("hud.broken", { e: problem }) })
-        ));
-      }
-      cards.unshift(await chatCard(s.enabled, s.connected));
-      if (!s.connected && !viewsOn) cards.unshift(onboardingCard());
-      const refresh = el("button", { text: L("refresh") });
-      refresh.addEventListener("click", () => void refreshStatus());
-      statusView.replaceChildren(...cards, el("div", { class: "btns" }, refresh));
-      void workerReq.then((raw) => {
-        const card = buildWorkerCard(raw, s.sidecarUrl);
-        if (card && s.connected && round === workerRound && conn.isConnected) conn.after(card);
-      });
-    }
-    const workerDismissMem = /* @__PURE__ */ new Map();
-    function getWorkerDismissal(scope) {
-      return workerDismissMem.get(scope) ?? loadWorkerDismissal(scope);
-    }
-    function setWorkerDismissal(scope, d) {
-      if (d) workerDismissMem.set(scope, d);
-      else workerDismissMem.delete(scope);
-      saveWorkerDismissal(scope, d);
-    }
-    function buildWorkerCard(raw, scope) {
-      const { level, lines } = workerLines(lang, raw);
-      if (!lines.length) return null;
-      const ws = raw;
-      const dismissed = level === "trouble" && isWorkerDismissed(ws, getWorkerDismissal(scope));
-      const effLevel = dismissed ? ws.queued_total + ws.running > 0 ? "working" : "idle" : level;
-      const errorLine = ws.last_error && effLevel === "trouble" ? lines.length - 1 : -1;
-      const card = el(
-        "div",
-        { class: "card" },
-        el("h2", { text: L("worker.title") }),
-        ...lines.map((text2, i) => el("div", { class: i === errorLine ? "warn" : "muted", text: text2 }))
-      );
-      if (effLevel === "trouble") {
-        const dismissBtn = el("button", { class: "mini ghost", text: L("worker.dismiss") });
-        dismissBtn.addEventListener("click", () => {
-          setWorkerDismissal(scope, workerDismissalOf(ws));
-          card.remove();
-        });
-        card.append(el("p", { class: "btns" }, dismissBtn));
-      }
-      return card;
-    }
-    async function chatCard(enabled2, connected, onChanged) {
-      const card = el("div", { class: "card" }, el("h2", { text: L("chat.title") }));
-      let state;
-      try {
-        state = await deps.chat.current();
-      } catch (error) {
-        card.append(el("div", { class: "err", text: errorText(lang, error) }));
-        return card;
-      }
-      if (state.id === null) {
-        card.append(el("div", { class: "muted", text: L("chat.none") }));
-        return card;
-      }
-      const id = state.id;
-      const off = state.off;
-      const flip = el("button", { class: off ? "primary" : "", text: L(off ? "chat.turn_on" : "chat.turn_off") });
-      const msg = el("div", { class: "msg" });
-      flip.addEventListener("click", async () => {
-        flip.disabled = true;
-        try {
-          await deps.chat.set(id, !off);
-          await refreshStatus();
-          onChanged?.();
-        } catch (error) {
-          flip.disabled = false;
-          say(msg, errorText(lang, error), "err");
-        }
-      });
-      card.append(
-        el(
-          "div",
-          { class: off ? "line warn" : "line" },
-          el("span", { class: off ? "dot warn" : "dot ok" }),
-          el("span", { text: L(off ? "chat.off" : "chat.on") })
-        ),
-        el("p", { class: "sub", text: L(off ? "chat.off_sub" : "chat.on_sub") }),
-        el("div", { class: "btns" }, flip),
-        msg
-      );
-      if (connected) {
-        const shownFor = ++usageRound;
-        void usageLine(id).then((spent) => {
-          if (spent && shownFor === usageRound && card.isConnected) card.insertBefore(spent, card.querySelector("p.sub"));
-        });
-      }
-      if (!enabled2) card.insertBefore(el(
-        "div",
-        { class: "line warn" },
-        el("span", { class: "dot warn" }),
-        el("span", { text: L("chat.all_off") })
-      ), card.children[1] ?? null);
-      return card;
-    }
-    async function usageLine(hostChatId) {
-      try {
-        const chats = await deps.api(
-          "GET",
-          `/v1/conversations?host=pocketrisu&host_chat_ref=${encodeURIComponent(hostChatId)}`,
-          void 0,
-          5e3
-        );
-        const chat = chats.find((c) => c.host_chat_ref === hostChatId);
-        if (!chat) return null;
-        const cov = await deps.api(
-          "GET",
-          `/v1/conversations/${encodeURIComponent(chat.id)}/coverage?usage=true`,
-          void 0,
-          5e3
-        );
-        const lines = [
-          cov.usage?.total ? el("div", { class: "muted", text: usageText(cov.usage.total, lang) }) : null,
-          // the facts a re-extraction dropped (PHASE-22 Q6), when there are any
-          typeof cov.dropped === "number" && cov.dropped > 0 ? el("div", { class: "muted", text: L("chat.dropped", { n: cov.dropped }) }) : null
-        ].filter((x) => x !== null);
-        return lines.length ? el("div", {}, ...lines) : null;
-      } catch {
-        return null;
-      }
-    }
+    let viewsOn = false;
+    let mapOn = false;
+    let graphOn = false;
     let inspectorPath = "/v1/inspector";
     let shownPath = null;
     let loads = 0;
-    let inspectorTabCtrl = null;
+    let actionConversation = null;
+    let hubConversation = null;
+    let activePrimary = "home";
+    let activeMemSub = "story";
+    let activeChatId = null;
+    let hostConversationId = null;
+    let activeChatName = "";
+    let attentionCount = 0;
+    let lastMeta = null;
+    let lastConnected = true;
+    let lastStatusKind = "ok";
+    let knownChats = [];
+    let chatPopOpen = false;
+    let closing = false;
+    const visited = [];
+    const navButtons = /* @__PURE__ */ new Map();
+    const attnBadges = [];
+    const settingsDirtyDots = [];
+    const preview = createPreviewTracker();
     const topBtn = el("button", {
       type: "button",
       class: "nmos-top-btn",
@@ -6081,82 +10059,112 @@ html,body{margin:0;background:${PALETTE.bg}}
     };
     root.addEventListener("scroll", updateTopBtn, { passive: true });
     topBtn.addEventListener("click", () => scrollPanelTop(0));
-    const visited = [];
     const inspectorBody = el("div", { class: "insp" });
     const inspectorBack = el("button", { text: L("insp.back") });
     const inspectorRefresh = el("button", { text: L("refresh") });
     const inspectorAddress = el("p", { class: "sub mono" });
-    const historyButton = el("button", { text: L("act.history") });
-    const retryButton = el("button", { text: L("act.retry"), style: "display:none" });
-    const cutButton = el("button", { text: L("act.cut"), style: "display:none" });
-    const cutSummaries = el("input", { type: "checkbox" });
-    const cutSummariesText = el("span");
-    const cutSummariesLabel = el("label", { class: "sub", style: "display:none" }, cutSummaries, cutSummariesText);
-    let cutInfo = null;
-    const rebuildButton = el("button", { text: L("act.rebuild") });
-    const deleteButton = el("button", { text: L("act.delete") });
-    const exportButton = el("button", { text: L("exp.chat") });
-    const notesButton = el("button", { text: L("notes.open") });
     const notesCard = el("div", { class: "card", style: "display:none" });
-    const factAddButton = el("button", { text: L("rp.fact_add") });
     const factAddCard = el("div", { class: "card", style: "display:none" });
-    let notesFor = null;
-    let hubConversation = null;
-    let viewsOn = false;
-    let mapOn = false;
-    let graphOn = false;
     const actionMsg = el("div", { class: "msg" });
-    const actions = el(
-      "div",
-      {},
-      el(
-        "div",
-        { class: "btns" },
-        retryButton,
-        historyButton,
-        cutButton,
-        cutSummariesLabel,
-        rebuildButton,
-        exportButton,
-        notesButton,
-        factAddButton,
-        deleteButton
-      ),
-      el("details", { class: "sub help" }, el("summary", { text: L("act.help") }), el("p", { text: L("act.sub") }))
-    );
     const linkCard = el("div", { class: "card", style: "display:none" });
     const noteCard = el("div", { class: "card note-card", style: "display:none" });
     const pinCard = el("div", { class: "card", style: "display:none" });
     const modeCard = el("div", { class: "card", style: "display:none" });
     const statusCard = el("div", { id: "nmos-status-windows", class: "card", style: "display:none" });
-    const picked = /* @__PURE__ */ new Set();
-    const chosen = /* @__PURE__ */ new Map();
-    let closers = /* @__PURE__ */ new Map();
-    const bulkClose = el("button");
-    const bulkPicked = /* @__PURE__ */ new Map();
-    let bulkGroups = /* @__PURE__ */ new Map();
-    let pendingBulk = null;
-    const bulkKinds = el("div", { class: "btns" });
-    const bulkApply = el("button");
-    const bulkRetract = el("button");
-    const bulkBar = el(
-      "div",
-      { class: "bulk-card", style: "display:none" },
-      el("div", { class: "btns" }, bulkClose, bulkApply, bulkRetract),
-      bulkKinds
-    );
     const inspbar = el("div", { class: "btns inspbar" }, inspectorBack, inspectorRefresh);
     const homeQuickBar = el("div", { class: "home-quick", style: "display:none" });
     const memSubBar = el("div", { class: "mem-subbar", style: "display:none" });
+    const chatPage = el("div", { "data-group": "chat", style: "display:none" });
+    const notes = createNotesController({ deps, lang, L, notesCard });
+    const repairs = createRepairsController({
+      deps,
+      lang,
+      L,
+      preview,
+      actionMsg,
+      factAddCard,
+      linkCard,
+      noteCard,
+      pinCard,
+      getInspectorPath: () => inspectorPath,
+      getLoads: () => loads,
+      showInspector: () => showInspector(),
+      go
+    });
+    const chatCards = createChatCards({
+      deps,
+      lang,
+      L,
+      statusView,
+      modeCard,
+      statusCard,
+      actionMsg,
+      isViewsOn: () => viewsOn,
+      getLoads: () => loads,
+      getActionConversation: () => actionConversation,
+      onOpenSettings: () => select("settings"),
+      onGoConnection: () => {
+        if (viewsOn) {
+          selectPrimary("settings");
+          settings.openGroup("connection");
+        } else select("settings");
+      },
+      onGoModels: () => {
+        if (viewsOn) {
+          selectPrimary("settings");
+          settings.openGroup("models");
+        } else select("settings");
+      },
+      onOpenCalls: () => openDiag("calls"),
+      onShowInspector: (path) => showInspector(path),
+      onDeleteDone: () => {
+        visited.length = 0;
+      },
+      onExportChat: (btn, conversation) => exportTo(deps, lang, L, btn, actionMsg, `/v1/archive?conversation=${conversation}`, "chat"),
+      onToggleNotes: (conversation) => {
+        if (notesCard.style.display !== "none") return void (notesCard.style.display = "none");
+        if (!notesCard.childElementCount) notes.buildNotes(conversation);
+        notesCard.style.display = "";
+      },
+      onToggleFactAdd: (conversation) => {
+        if (factAddCard.style.display !== "none") return void (factAddCard.style.display = "none");
+        factAddCard.style.display = "";
+        void repairs.buildFactAdd(conversation);
+      }
+    });
+    const inspector = createInspectorHelpers({
+      deps,
+      lang,
+      L,
+      root,
+      inspectorBody,
+      factAddCard,
+      repairs,
+      getInspectorPath: () => inspectorPath,
+      isGraphOn: () => graphOn,
+      scrollPanelTop,
+      go
+    });
+    const carryPins = createCarryPins({
+      deps,
+      lang,
+      L,
+      preview,
+      getActionConversation: () => actionConversation,
+      getKnownChats: () => knownChats,
+      setKnownChats: (chats) => {
+        knownChats = chats;
+      }
+    });
     inspectorView.append(
       inspbar,
       homeQuickBar,
       memSubBar,
-      actions,
+      chatCards.actions,
       actionMsg,
       notesCard,
       factAddCard,
-      bulkBar,
+      repairs.bulkBar,
       modeCard,
       statusCard,
       noteCard,
@@ -6165,919 +10173,52 @@ html,body{margin:0;background:${PALETTE.bg}}
       inspectorBody,
       inspectorAddress
     );
-    function updateBulk() {
-      bulkBar.style.display = picked.size || bulkGroups.size ? "" : "none";
-      bulkClose.style.display = picked.size ? "" : "none";
-      bulkClose.textContent = L("rp.bulk", { n: picked.size });
-      const marks = [...bulkPicked.values()];
-      for (const [button, side, key] of [[bulkApply, "apply", "bk.apply"], [bulkRetract, "retract", "bk.retract"]]) {
-        button.style.display = marks.length ? "" : "none";
-        button.textContent = pendingBulk === side ? L("bk.again") : L(key, { n: marks.filter((m) => m[side]).length });
-      }
-      bulkKinds.style.display = bulkGroups.size ? "" : "none";
-    }
-    async function runBulk(side, button) {
-      const conversation = inspectorConversation(inspectorPath);
-      if (!conversation || !bulkPicked.size) return;
-      const marks = [...bulkPicked.values()];
-      const sent = marks.map((m) => m[side]).filter((r) => r !== void 0);
-      const skipped = marks.length - sent.length;
-      if (!sent.length) return void say(actionMsg, L("bk.none", { n: skipped }), "warn");
-      const body = { items: sent.filter((r) => "kind" in r), undo: sent.flatMap((r) => "undo" in r ? [r.undo] : []) };
-      const path = `/v1/conversations/${conversation}/repairs/batch`;
-      button.disabled = true;
-      try {
-        if (pendingBulk !== side) {
-          const plan = await deps.api(
-            "POST",
-            path,
-            { ...body, preview: true },
-            15e3
-          );
-          if (plan.errors) {
-            const first = plan.plan.find((p) => p.error)?.error ?? "";
-            return void say(actionMsg, L("bk.refused", { n: plan.errors, e: first }), "err");
-          }
-          const what = Object.entries(plan.counts).map(([k, n]) => `${L(`rp.${k}`)} ${n}`).join(", ");
-          pendingBulk = side;
-          say(actionMsg, L("bk.confirm", { what, n: skipped }), "warn");
-          return;
-        }
-        pendingBulk = null;
-        await deps.api("POST", path, body, 3e4);
-        bulkPicked.clear();
-        say(actionMsg, L("bk.done", { n: sent.length }), "ok");
-        await showInspector();
-      } catch (error) {
-        pendingBulk = null;
-        say(actionMsg, errorText(lang, error), "err");
-      } finally {
-        button.disabled = false;
-        updateBulk();
-      }
-    }
-    bulkApply.addEventListener("click", () => void runBulk("apply", bulkApply));
-    bulkRetract.addEventListener("click", () => void runBulk("retract", bulkRetract));
-    function outcomeOf(item) {
-      const c = closers.get(item);
-      const outcome = c?.selects[0]?.value ?? c?.first;
-      return outcome ? { outcome } : {};
-    }
-    function repairControls(action) {
-      if (action.kind === "thread_close") return closeControls(action);
-      const field2 = (action.extra ?? "").split(".")[0];
-      const fieldKey = field2 === "subject" ? "rp.field_subject" : field2 === "object" ? "rp.field_object" : "rp.field_value";
-      const n = action.kind === "fact_correct" ? L(fieldKey) : action.extra ?? "";
-      const label = action.kind === "fact_correct" && action.extra?.endsWith(".lock") ? "rp.fact_correct_lock" : action.kind === "entity_note" ? action.extra === "edit" ? "rp.entity_note_edit" : "rp.entity_note_add" : `rp.${action.kind}`;
-      const tone = repairTone(action.kind);
-      const ic = repairIcon(action.kind);
-      const labelText = L(label, { n });
-      const button = ic ? el("button", { type: "button", class: `mini rp-btn rp-${tone}` }, icon(ic, 12), labelText) : el("button", { type: "button", class: `mini rp-btn rp-${tone}`, text: labelText });
-      const spot = el("div");
-      button.addEventListener("click", () => {
-        if (action.kind === "fact_correct") correctForm(action, button);
-        else if (action.kind === "fact_hidden") hiddenForm(action, button);
-        else if (action.kind === "entity_note") noteForm(action, button);
-        else if (action.kind === "branch_inherit") void branchInherit(action, button, spot);
-        else if (action.kind === "undo" && (action.extra === "name_split" || action.extra === "entity_exclude")) {
-          void undoSplit(action, button, spot);
-        } else if (action.kind === "entity_exclude") void notACharacter(action, button, spot);
-        else if (action.kind === "alias_join") void aliasJoin(action, button, spot);
-        else void repairNow(action, button);
-      });
-      return [button, spot];
-    }
-    function closeControls(action) {
-      const item = action.item;
-      const choices = closeOutcomes(action.extra);
-      if (inspectorPath.startsWith("/v1/views/")) {
-        const ends = (choices.length ? choices : [""]).map((o) => {
-          const b = el("button", { type: "button", class: "mini rp-btn rp-act" }, icon("check", 12), o ? outcomeLabel(o) : L("rp.thread_close"));
-          b.addEventListener("click", () => void repairNow(action, b, o ? { outcome: o } : {}));
-          return b;
-        });
-        return [el("span", { class: "rp-ask", text: L("rp.how_ended") }), ...ends];
-      }
-      let c = closers.get(item);
-      if (!c) closers.set(item, c = { first: choices[0], boxes: [], selects: [] });
-      const group = c;
-      const nodes = [];
-      const box = el("input", { type: "checkbox", "aria-label": L("rp.select") });
-      box.checked = picked.has(item);
-      box.addEventListener("change", () => {
-        if (box.checked) picked.add(item);
-        else picked.delete(item);
-        for (const other of group.boxes) other.checked = box.checked;
-        updateBulk();
-      });
-      group.boxes.push(box);
-      nodes.push(box);
-      if (choices.length > 1) {
-        const select2 = el(
-          "select",
-          { class: "mini", "aria-label": L("rp.outcome") },
-          ...choices.map((o) => el("option", { value: o, text: outcomeLabel(o) }))
-        );
-        const was = chosen.get(item);
-        if (was && choices.includes(was)) select2.value = was;
-        select2.addEventListener("change", () => {
-          chosen.set(item, select2.value);
-          for (const other of group.selects) other.value = select2.value;
-        });
-        group.selects.push(select2);
-        nodes.push(select2);
-      }
-      const button = el("button", { type: "button", class: "mini rp-btn rp-act" }, icon("check", 12), L("rp.thread_close"));
-      button.addEventListener("click", () => void repairNow(action, button, outcomeOf(item)));
-      nodes.push(button);
-      return nodes;
-    }
-    function outcomeLabel(outcome) {
-      const key = `oc.${outcome}`;
-      return STRING_KEYS.includes(key) ? L(key) : outcome;
-    }
-    function correctForm(action, button) {
-      const spot = button.parentElement;
-      if (!spot) return;
-      const rawField = (action.extra ?? "").split(".")[0];
-      const field2 = rawField === "subject" ? "subject" : rawField === "object" ? "object" : "value";
-      const bodyKey3 = field2 === "subject" ? "new_subject" : field2 === "object" ? "new_object" : "new_value";
-      const text2 = el("input", {
-        type: "text",
-        placeholder: L("rp.correct_prompt", { f: L(`rp.field_${field2}`) }),
-        "aria-label": L(`rp.field_${field2}`)
-      });
-      const turn = el("input", {
-        type: "number",
-        min: "0",
-        step: "1",
-        class: "turn",
-        placeholder: L("rp.turn_hint"),
-        "aria-label": L("rp.turn")
-      });
-      const save2 = el("button", { type: "button", class: "mini primary", text: L("save") });
-      const cancel = el("button", { type: "button", class: "mini", text: L("cancel") });
-      cancel.addEventListener("click", () => spot.replaceChildren(...repairControls(action)));
-      save2.addEventListener("click", () => {
-        const next = text2.value.trim();
-        if (!next) return void text2.focus();
-        const body = { [bodyKey3]: next };
-        if (action.extra?.endsWith(".lock")) body.lock = true;
-        const at = turn.value.trim();
-        if (at) {
-          const n = Number(at);
-          if (!Number.isInteger(n) || n < 0) return void say(actionMsg, L("rp.bad_turn"), "err");
-          body.turn = n;
-        }
-        void repairNow(action, save2, body);
-      });
-      spot.replaceChildren(el("span", { class: "rpform" }, text2, turn, save2, cancel));
-      text2.focus();
-    }
-    const NOTE_MAX_CHARS = 300;
-    function normNote(raw) {
-      return raw.trim().replace(/\s+/g, " ");
-    }
-    function noteForm(action, button) {
-      const spot = button.parentElement;
-      if (!spot) return;
-      const existing = button.closest(".v-card")?.querySelector(".v-note-text")?.textContent?.trim() ?? "";
-      const area = el("textarea", {
-        maxlength: String(NOTE_MAX_CHARS),
-        rows: "2",
-        placeholder: L("en.placeholder"),
-        "aria-label": L("rp.entity_note")
-      });
-      area.value = existing;
-      const counter = el("span", { class: "muted", text: L("en.count", { n: normNote(existing).length, max: NOTE_MAX_CHARS }) });
-      area.addEventListener("input", () => {
-        counter.textContent = L("en.count", { n: normNote(area.value).length, max: NOTE_MAX_CHARS });
-      });
-      const save2 = el("button", { class: "mini primary", text: L("save") });
-      const cancel = el("button", { class: "mini", text: L("cancel") });
-      cancel.addEventListener("click", () => spot.replaceChildren(...repairControls(action)));
-      save2.addEventListener("click", () => {
-        const cleaned = normNote(area.value);
-        if (!cleaned) {
-          say(actionMsg, L("en.empty"), "err");
-          return void area.focus();
-        }
-        if (cleaned.length > NOTE_MAX_CHARS) {
-          say(actionMsg, L("en.too_long", { max: NOTE_MAX_CHARS }), "err");
-          return void area.focus();
-        }
-        void repairNow(action, save2, { new_value: cleaned });
-      });
-      spot.replaceChildren(el(
-        "div",
-        { class: "rp-note-form" },
-        area,
-        el("div", { class: "note-meta" }, counter, el("span", { class: "btns" }, save2, cancel))
-      ));
-      area.focus();
-    }
-    function hiddenForm(action, button) {
-      const spot = button.parentElement;
-      if (!spot) return;
-      const who = el("input", { type: "text", placeholder: L("fh.char"), "aria-label": L("fh.char") });
-      const mode = el(
-        "select",
-        { class: "mini" },
-        el("option", { value: "1", text: L("fh.hide") }),
-        el("option", { value: "0", text: L("fh.unhide") })
-      );
-      const save2 = el("button", { type: "button", class: "mini primary", text: L("save") });
-      const cancel = el("button", { type: "button", class: "mini", text: L("cancel") });
-      cancel.addEventListener("click", () => spot.replaceChildren(...repairControls(action)));
-      save2.addEventListener("click", () => {
-        const name = who.value.trim();
-        if (!name) return void who.focus();
-        void repairNow(action, save2, { character: name, hidden: mode.value === "1" });
-      });
-      spot.replaceChildren(el("span", { class: "rpform" }, who, mode, save2, cancel));
-      who.focus();
-    }
-    async function branchInherit(action, button, spot) {
-      const conversation = inspectorConversation(inspectorPath) ?? action.item;
-      if (!conversation) return;
-      const path = `/v1/conversations/${conversation}/branch-inherit`;
-      button.disabled = true;
-      let preview;
-      try {
-        preview = await deps.api("POST", path, { dry_run: true }, 3e4);
-      } catch (error) {
-        say(actionMsg, errorText(lang, error), "err");
-        button.disabled = false;
-        return;
-      }
-      const c = preview.copied ?? {};
-      const total = Object.values(c).reduce((a, b) => a + (Number(b) || 0), 0);
-      if (preview.status !== "done" || total === 0) {
-        say(actionMsg, L("bi.empty", { s: preview.status ?? "empty" }), "ok");
-        spot.replaceChildren();
-        button.disabled = false;
-        return;
-      }
-      const ok = el("button", { class: "mini", text: L("bi.confirm") });
-      const cancel = el("button", { class: "mini", text: L("cancel") });
-      cancel.addEventListener("click", () => {
-        spot.replaceChildren();
-        button.disabled = false;
-      });
-      ok.addEventListener("click", async () => {
-        ok.disabled = true;
-        try {
-          const res = await deps.api("POST", path, { dry_run: false }, 6e4);
-          const rc = res.copied ?? {};
-          spot.replaceChildren();
-          say(actionMsg, L("bi.done", { x: rc.extractions ?? 0, s: rc.summaries ?? 0, r: rc.repairs ?? 0 }), "ok");
-          await showInspector();
-        } catch (error) {
-          say(actionMsg, errorText(lang, error), "err");
-          ok.disabled = false;
-        }
-      });
-      spot.replaceChildren(el(
-        "div",
-        { class: "preview" },
-        el("b", { text: L("bi.title") }),
-        el("div", { text: L("bi.preview", {
-          p: preview.prefix ?? 0,
-          x: c.extractions ?? 0,
-          s: c.summaries ?? 0,
-          e: c.embeddings ?? 0,
-          r: c.repairs ?? 0,
-          l: c.links ?? 0
-        }) }),
-        el("div", { class: "btns" }, ok, cancel)
-      ));
-    }
-    async function aliasJoin(action, button, spot) {
-      const conversation = inspectorConversation(inspectorPath);
-      const pair = aliasPair(action);
-      if (!conversation || !pair) return;
-      const path = `/v1/conversations/${conversation}/entity-links`;
-      const body = { entity_type: "character", ...pair, held_alias: Number(action.item) };
-      await withPreview(spot, button, `${path}/preview`, body, "pv.confirm_join", async (expect) => {
-        await deps.api("POST", path, { ...body, expect }, 15e3);
-        say(actionMsg, L("link.done", { a: pair.name, b: pair.same_as }), "ok");
-        await showInspector();
-      });
-    }
-    async function notACharacter(action, button, spot) {
-      const conversation = inspectorConversation(inspectorPath);
-      if (!conversation) return;
-      const path = `/v1/conversations/${conversation}/repairs`;
-      const body = { kind: "entity_exclude", item: action.item };
-      const preview = (scope) => deps.api("POST", `${path}/preview`, { ...body, scope }, 15e3);
-      button.disabled = true;
-      let p;
-      try {
-        p = await preview("cast");
-      } catch (error) {
-        say(actionMsg, errorText(lang, error), "err");
-        button.disabled = false;
-        return;
-      }
-      const also = el("input", { type: "checkbox", "aria-label": L("ex.also", { f: p.scopes.memory.facts }) });
-      const ok = el("button", { class: "mini", text: L("ex.confirm") });
-      const cancel = el("button", { class: "mini", text: L("cancel") });
-      cancel.addEventListener("click", () => {
-        spot.replaceChildren();
-        button.disabled = false;
-      });
-      ok.addEventListener("click", async () => {
-        ok.disabled = true;
-        const scope = also.checked ? "memory" : "cast";
-        try {
-          const expect = scope === "cast" ? p.fingerprint : (await preview("memory")).fingerprint;
-          await deps.api("POST", path, { ...body, scope, expect }, 15e3);
-          spot.replaceChildren();
-          say(actionMsg, L("ex.done"), "ok");
-          await showInspector();
-        } catch (error) {
-          say(actionMsg, errorText(lang, error), "err");
-          ok.disabled = false;
-        }
-      });
-      spot.replaceChildren(el(
-        "div",
-        { class: "preview" },
-        el("b", { text: L("pv.title") }),
-        el("div", { text: L("ex.cast", { p: p.scopes.cast.pairs }) }),
-        el("div", { class: "check" }, also, el("span", { text: L("ex.also", { f: p.scopes.memory.facts }) })),
-        el("div", { class: "btns" }, ok, cancel)
-      ));
-    }
-    async function undoSplit(action, button, spot) {
-      const conversation = inspectorConversation(inspectorPath);
-      if (!conversation) return;
-      const base = `/v1/conversations/${conversation}/repairs/${action.item}`;
-      await withPreview(spot, button, `${base}/remove/preview`, {}, "pv.confirm_undo", async (expect) => {
-        await deps.api("POST", `${base}/remove`, { expect }, 15e3);
-        say(actionMsg, L("rp.undone"), "ok");
-        await showInspector();
-      });
-    }
-    async function repairNow(action, button, extra = {}) {
-      const conversation = inspectorConversation(inspectorPath);
-      if (!conversation) return;
-      let path = `/v1/conversations/${conversation}/repairs`;
-      let body = { kind: action.kind, item: action.item, ...extra };
-      if (action.kind === "undo") {
-        path = `${path}/${action.item}/remove`;
-        body = {};
-      } else if (action.kind === "undo_batch") {
-        path = `${path}/batch/${action.item}/remove`;
-        body = {};
-      } else if (action.kind === "secret_found_out" || action.kind === "secret_keep") {
-        body.character = action.extra;
-      } else if (action.kind === "attention_dismiss" && action.extra) {
-        body.attention = action.extra;
-      }
-      button.disabled = true;
-      try {
-        const r = await deps.api("POST", path, body, 15e3);
-        picked.delete(action.item);
-        updateBulk();
-        const isUndo = action.kind === "undo" || action.kind === "undo_batch";
-        say(actionMsg, L(isUndo ? "rp.undone" : "rp.done"), "ok");
-        if (!isUndo && typeof r?.repair?.id === "string" && r.repair.id) showUndoToast(conversation, r.repair.id);
-        await showInspector();
-      } catch (error) {
-        say(actionMsg, errorText(lang, error), "err");
-        button.disabled = false;
-      }
-    }
-    bulkClose.addEventListener("click", async () => {
-      const conversation = inspectorConversation(inspectorPath);
-      if (!conversation || !picked.size) return;
-      bulkClose.disabled = true;
-      let done = 0;
-      let failed = 0;
-      let firstError = null;
-      for (const item of Array.from(picked)) {
-        try {
-          await deps.api(
-            "POST",
-            `/v1/conversations/${conversation}/repairs`,
-            { kind: "thread_close", item, ...outcomeOf(item) },
-            15e3
-          );
-          picked.delete(item);
-          done += 1;
-        } catch (error) {
-          failed += 1;
-          firstError ??= error;
-        }
-      }
-      if (failed) {
-        say(
-          actionMsg,
-          `${L("rp.bulk_done", { n: done })} ${L("rp.bulk_failed", { n: failed })} ${errorText(lang, firstError)}`,
-          "err"
-        );
-      } else {
-        say(actionMsg, L("rp.bulk_done", { n: done }), "ok");
-      }
-      bulkClose.disabled = false;
-      updateBulk();
-      await showInspector();
+    const settings = createSettingsController({
+      deps,
+      lang,
+      L,
+      settingsView,
+      statusView,
+      chatPage,
+      isViewsOn: () => viewsOn,
+      isDirtyReady: () => dirtyReady,
+      getSettingsDirtyDots: () => settingsDirtyDots,
+      refreshStatus: () => chatCards.refreshStatus(),
+      showChatPage
     });
-    let actionConversation = null;
-    function place() {
-      const open = Array.from(inspectorBody.querySelectorAll("details[id]")).filter((d) => d.open);
-      return {
-        path: inspectorPath,
-        scroll: root.scrollTop,
-        open: open.map((d) => d.id),
-        tab: inspectorTabCtrl ? inspectorTabCtrl.getState() : null
-      };
-    }
-    function restore(at) {
-      if (inspectorTabCtrl && at.tab) {
-        inspectorTabCtrl.setState(at.tab);
-        if (at.tab === "__all__") {
-          for (const d of Array.from(inspectorBody.querySelectorAll("details[id]"))) d.open = at.open.includes(d.id);
+    settingsView.append(
+      buildExportCard(deps, lang, L),
+      buildRestoreCard(deps, lang, L),
+      buildOrphansCard({
+        deps,
+        lang,
+        L,
+        onConversationsRemoved(removed) {
+          knownChats = knownChats.filter((c) => !removed.has(c.id));
+          if (activeChatId && removed.has(activeChatId)) {
+            activeChatId = null;
+            activeChatName = "";
+            updateChatLabel();
+          }
+          if (hubConversation && removed.has(hubConversation)) hubConversation = null;
+          if (hostConversationId && removed.has(hostConversationId)) hostConversationId = null;
+          visited.length = 0;
         }
-      } else {
-        for (const d of Array.from(inspectorBody.querySelectorAll("details[id]"))) d.open = at.open.includes(d.id);
-      }
-      root.scrollTop = at.scroll;
-    }
-    function enhance(page) {
-      closers = /* @__PURE__ */ new Map();
-      inspectorTabCtrl = null;
-      for (const slot of Array.from(page.querySelectorAll(".v-filter"))) {
-        const box = el("input", { type: "search", placeholder: L("chats.search"), "aria-label": L("chats.search") });
-        box.addEventListener("input", () => {
-          const q = box.value.trim().toLowerCase();
-          for (const row of Array.from(inspectorBody.querySelectorAll(".v-chat"))) {
-            row.style.display = !q || (row.textContent ?? "").toLowerCase().includes(q) ? "" : "none";
-          }
-        });
-        slot.append(box);
-      }
-      if (inspectorPath.includes("/memory")) {
-        const docMain = page.querySelector(".v-doc-main") ?? page.querySelector(".v-doc");
-        if (docMain) {
-          const docInput = el("input", { type: "search", placeholder: L("mem.search_doc"), "aria-label": L("mem.search_doc") });
-          const emptyNote = el("p", { class: "v-note doc-search-empty", style: "display:none", text: L("mem.search_empty") });
-          const searchBar = el("div", { class: "doc-search-bar" }, docInput, emptyNote);
-          let threadKind = "all";
-          const applyDocFilter = () => {
-            const q = docInput.value.trim().toLowerCase();
-            const active = q.length > 0 || threadKind !== "all";
-            let visibleSecs = 0;
-            for (const sec of Array.from(inspectorBody.querySelectorAll(".v-sec"))) {
-              const isOpenSec = sec.id === "s-open";
-              for (const det of Array.from(sec.querySelectorAll("details.v-more"))) {
-                if (active) {
-                  if (!("wasOpen" in det.dataset)) det.dataset.wasOpen = det.open ? "1" : "0";
-                  det.open = true;
-                } else if ("wasOpen" in det.dataset) {
-                  det.open = det.dataset.wasOpen === "1";
-                  delete det.dataset.wasOpen;
-                }
-              }
-              const rows = Array.from(sec.querySelectorAll(".v-line, .v-ev"));
-              if (!rows.length) {
-                const show = !q || (sec.textContent ?? "").toLowerCase().includes(q);
-                sec.style.display = show ? "" : "none";
-                if (show) visibleSecs += 1;
-                continue;
-              }
-              let shownRows = 0;
-              for (const row of rows) {
-                const textOk = !q || (row.textContent ?? "").toLowerCase().includes(q);
-                const kindOk = !isOpenSec || threadKind === "all" || !!row.querySelector(`.v-tag.k-${threadKind}`);
-                const show = textOk && kindOk;
-                row.style.display = show ? "" : "none";
-                if (show) shownRows += 1;
-              }
-              const showSec = shownRows > 0 || !active && !isOpenSec;
-              sec.style.display = showSec ? "" : "none";
-              if (showSec) visibleSecs += 1;
-            }
-            emptyNote.style.display = active && visibleSecs === 0 ? "" : "none";
-          };
-          docInput.addEventListener("input", applyDocFilter);
-          docMain.prepend(searchBar);
-          const openSec = page.querySelector("#s-open");
-          if (openSec) {
-            const kinds = ["promise", "goal", "threat", "question", "debt"].filter((k) => openSec.querySelector(`.v-tag.k-${k}`));
-            if (kinds.length > 1) {
-              const chips = el("div", { class: "filter-chips" });
-              const btns = [];
-              for (const k of ["all", ...kinds]) {
-                const b = el("button", {
-                  type: "button",
-                  class: `filter-chip${k === "all" ? " on" : ""}`,
-                  "data-th-kind": k,
-                  text: L(`mem.filter_${k}`)
-                });
-                b.addEventListener("click", () => {
-                  threadKind = k;
-                  for (const x of btns) x.classList.toggle("on", x.dataset.thKind === k);
-                  applyDocFilter();
-                });
-                btns.push(b);
-                chips.append(b);
-              }
-              const h2 = openSec.querySelector(".v-h2");
-              if (h2) h2.after(chips);
-              else openSec.prepend(chips);
-            }
-          }
-        }
-      }
-      if (inspectorPath.includes("/explore")) {
-        const slot = page.querySelector(".v-exp-toolbar-slot");
-        const cards = Array.from(page.querySelectorAll(".v-exp-card"));
-        const sections = Array.from(page.querySelectorAll(".v-sec[data-cat]"));
-        if (slot) {
-          const CATS = ["facts", "pairs", "threads", "epistemic", "items", "entities", "canon"];
-          const whoCounts = /* @__PURE__ */ new Map();
-          let canonCount = 0;
-          let nonCanonStoryCount = 0;
-          for (const c of cards) {
-            const isCanon = c.getAttribute("data-canon") === "1";
-            if (isCanon) canonCount += 1;
-            else if (["facts", "pairs", "items"].includes(c.getAttribute("data-cat") ?? "")) nonCanonStoryCount += 1;
-            const rawWho = c.getAttribute("data-who") ?? "";
-            for (const w of rawWho.split("|")) {
-              const name2 = w.trim();
-              if (name2) whoCounts.set(name2, (whoCounts.get(name2) ?? 0) + 1);
-            }
-          }
-          let activeCat = "all";
-          let includeCanon = canonCount > 0 && nonCanonStoryCount === 0;
-          const catBtns = /* @__PURE__ */ new Map();
-          const chipsRow = el("div", { class: "filter-chips" });
-          const presentCats = CATS.filter((k) => cards.some((c) => c.getAttribute("data-cat") === k));
-          for (const k of ["all", ...presentCats]) {
-            const btn = el("button", {
-              type: "button",
-              class: `filter-chip${k === "all" ? " on" : ""}`,
-              "data-exp-cat": k,
-              text: L(`exp.cat_${k}`)
-            });
-            btn.addEventListener("click", () => {
-              activeCat = k;
-              for (const [ck, b] of catBtns) b.classList.toggle("on", ck === k);
-              applyExploreFilter();
-              if (root.scrollTop > 220) scrollPanelTop(0);
-            });
-            catBtns.set(k, btn);
-            chipsRow.append(btn);
-          }
-          const searchInput = el("input", { type: "search", placeholder: L("exp.search"), "aria-label": L("exp.search") });
-          const controls = el("div", { class: "exp-controls" }, searchInput);
-          const whoNames = Array.from(whoCounts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([name2]) => name2);
-          let whoSelect = null;
-          if (whoNames.length) {
-            whoSelect = el(
-              "select",
-              { class: "exp-who", "aria-label": L("exp.who_label") },
-              el("option", { value: "", text: L("exp.who_all") }),
-              ...whoNames.map((name2) => el("option", { value: name2, text: name2 }))
-            );
-            whoSelect.addEventListener("change", () => applyExploreFilter());
-            controls.append(whoSelect);
-          }
-          if (canonCount > 0) {
-            const canonBtn = el("button", {
-              type: "button",
-              class: `filter-chip exp-canon-toggle${includeCanon ? " on" : ""}`,
-              text: L("exp.include_canon", { n: canonCount })
-            });
-            canonBtn.addEventListener("click", () => {
-              includeCanon = !includeCanon;
-              canonBtn.classList.toggle("on", includeCanon);
-              applyExploreFilter();
-            });
-            controls.append(canonBtn);
-          }
-          const convId = inspectorConversation(inspectorPath);
-          if (convId) {
-            const addBtn = el("button", { type: "button", class: "primary mini exp-add", text: L("exp.add_fact") });
-            addBtn.addEventListener("click", () => {
-              if (factAddCard.style.display !== "none") {
-                factAddCard.style.display = "none";
-                return;
-              }
-              factAddCard.style.display = "";
-              void buildFactAdd(convId);
-              factAddCard.scrollIntoView({ block: "nearest" });
-            });
-            controls.append(addBtn);
-          }
-          const emptyNote = el("div", { class: "exp-empty", style: "display:none", text: L("exp.empty") });
-          const toolbar = el("div", { class: "exp-toolbar" }, chipsRow, controls);
-          slot.replaceChildren(toolbar, emptyNote);
-          const applyExploreFilter = () => {
-            const q = searchInput.value.trim().toLowerCase();
-            const selectedWho = whoSelect?.value ?? "";
-            const perCat = /* @__PURE__ */ new Map();
-            let totalMatchingAll = 0;
-            let visibleTotal = 0;
-            for (const card of cards) {
-              const cat = card.getAttribute("data-cat") ?? "";
-              const isCanon = card.getAttribute("data-canon") === "1";
-              const whoOk = !selectedWho || (card.getAttribute("data-who") ?? "").split("|").includes(selectedWho);
-              const textOk = !q || (card.textContent ?? "").toLowerCase().includes(q);
-              const canonOkForAll = includeCanon || !isCanon;
-              if (whoOk && textOk && (cat === "canon" || canonOkForAll)) {
-                perCat.set(cat, (perCat.get(cat) ?? 0) + 1);
-                totalMatchingAll += 1;
-              }
-              const catOk = activeCat === "all" || cat === activeCat;
-              const canonOk = activeCat === "canon" || includeCanon || !isCanon;
-              const show = catOk && canonOk && whoOk && textOk;
-              card.style.display = show ? "" : "none";
-              if (show) visibleTotal += 1;
-            }
-            for (const [k, btn] of catBtns) {
-              const n = k === "all" ? totalMatchingAll : perCat.get(k) ?? 0;
-              btn.textContent = `${L(`exp.cat_${k}`)} (${n})`;
-            }
-            for (const sec of sections) {
-              const cat = sec.getAttribute("data-cat") ?? "";
-              const secCards = cards.filter((c) => c.getAttribute("data-cat") === cat);
-              const shown3 = secCards.filter((c) => c.style.display !== "none").length;
-              const catOk = activeCat === "all" || cat === activeCat;
-              const hasActiveFilter = q.length > 0 || selectedWho.length > 0 || activeCat !== "all";
-              sec.style.display = catOk && (shown3 > 0 || !hasActiveFilter && secCards.length === 0) ? "" : "none";
-              const badge = sec.querySelector(".v-h2 .v-n");
-              if (badge) badge.textContent = String(shown3);
-            }
-            emptyNote.style.display = cards.length > 0 && visibleTotal === 0 ? "" : "none";
-          };
-          searchInput.addEventListener("input", applyExploreFilter);
-          applyExploreFilter();
-        }
-      }
-      if (inspectorPath.startsWith("/v1/inspector/calls")) {
-        const tbl = page.querySelector("table");
-        const rows = tbl ? Array.from(tbl.querySelectorAll("tbody tr")) : [];
-        if (tbl && rows.length) {
-          let fails = 0;
-          for (const tr of rows) {
-            const outcome = (tr.children[2]?.textContent ?? "").trim().toLowerCase();
-            const isOk = outcome === "ok" || outcome === "\uC131\uACF5";
-            if (!isOk) {
-              tr.classList.add("call-fail");
-              fails += 1;
-            }
-          }
-          const allBtn = el("button", { type: "button", class: "filter-chip on", text: L("calls.filter_all", { n: rows.length }) });
-          const failBtn = el("button", { type: "button", class: "filter-chip", text: L("calls.filter_fail", { n: fails }) });
-          const setFailOnly = (only) => {
-            allBtn.classList.toggle("on", !only);
-            failBtn.classList.toggle("on", only);
-            for (const tr of rows) tr.style.display = only && !tr.classList.contains("call-fail") ? "none" : "";
-          };
-          allBtn.addEventListener("click", () => setFailOnly(false));
-          failBtn.addEventListener("click", () => setFailOnly(true));
-          tbl.before(el("div", { class: "filter-chips" }, allBtn, failBtn));
-        }
-      }
-      for (const box of Array.from(page.querySelectorAll("details > .tl-lazy"))) {
-        const section = box.parentElement;
-        section.addEventListener("toggle", () => {
-          if (section.open && !box.dataset.state) void loadTimeline(box, "");
-        });
-      }
-      const toc = page.querySelector("p.toc");
-      const detailSecs = Array.from(page.querySelectorAll('details[id^="s-"]'));
-      if (toc && detailSecs.length >= 2) {
-        const secById = new Map(detailSecs.map((d) => [d.id, d]));
-        const tocLinks = Array.from(toc.querySelectorAll("a")).filter((a) => {
-          const sid = sectionTarget(a.getAttribute("href"));
-          return Boolean(sid && secById.has(sid));
-        });
-        if (tocLinks.length >= 2) {
-          const defaultOpen = new Set(detailSecs.filter((d) => d.open).map((d) => d.id));
-          let showAll = false;
-          let activeId = (detailSecs.find((d) => d.open) ?? detailSecs[0]).id;
-          const toggleBtn = el("button", { type: "button", class: "mini toc-all" });
-          toc.classList.add("insp-tabs");
-          toc.setAttribute("role", "tablist");
-          for (const a of tocLinks) a.setAttribute("role", "tab");
-          toc.replaceChildren(...tocLinks, toggleBtn);
-          const triggerLazy = (d) => {
-            const lazyBox = d.querySelector(":scope > .tl-lazy");
-            if (lazyBox && !lazyBox.dataset.state) void loadTimeline(lazyBox, "");
-          };
-          const renderTabs = () => {
-            for (const d of detailSecs) {
-              if (showAll) {
-                d.style.display = "";
-                d.open = defaultOpen.has(d.id) || d.id === activeId;
-              } else {
-                const on = d.id === activeId;
-                d.style.display = on ? "" : "none";
-                if (on) {
-                  d.open = true;
-                  triggerLazy(d);
-                }
-              }
-            }
-            for (const a of tocLinks) {
-              const on = !showAll && sectionTarget(a.getAttribute("href")) === activeId;
-              a.classList.toggle("on", on);
-              a.setAttribute("aria-selected", on ? "true" : "false");
-            }
-            toggleBtn.textContent = L(showAll ? "insp.tab_one" : "insp.tab_all");
-            toggleBtn.classList.toggle("on", showAll);
-            toggleBtn.setAttribute("aria-pressed", showAll ? "true" : "false");
-          };
-          toggleBtn.addEventListener("click", () => {
-            showAll = !showAll;
-            renderTabs();
-          });
-          inspectorTabCtrl = {
-            getState: () => showAll ? "__all__" : activeId,
-            setState: (state) => {
-              if (state === "__all__") {
-                showAll = true;
-              } else if (secById.has(state)) {
-                showAll = false;
-                activeId = state;
-              }
-              renderTabs();
-            },
-            focus: (sectionId) => {
-              if (!secById.has(sectionId)) return false;
-              activeId = sectionId;
-              renderTabs();
-              return true;
-            },
-            selectSection: (sectionId) => {
-              if (showAll || !secById.has(sectionId)) return false;
-              activeId = sectionId;
-              renderTabs();
-              const secEl = secById.get(sectionId);
-              const secTop = secEl.getBoundingClientRect().top;
-              const tocBot = toc.getBoundingClientRect().bottom;
-              if (secTop < tocBot) scrollPanelTop(Math.max(0, root.scrollTop + secTop - tocBot - 10));
-              return true;
-            }
-          };
-          renderTabs();
-        }
-      }
-      const note = graphOn ? page.querySelector(".v-graph-note") : null;
-      if (note) {
-        const box = el("div", { class: "v-graph panel" });
-        note.replaceWith(box);
-        void loadGraph(box, note, false);
-      }
-      for (const spot of Array.from(page.querySelectorAll("span.rp[data-repair]"))) {
-        const action = repairAction(spot.getAttribute("data-repair"));
-        if (!action) continue;
-        spot.replaceChildren(...repairControls(action));
-        if (action.kind === "fact_retract" && spot.closest("#s-facts") && !spot.closest("details.fold") && !spot.closest('[data-canon="1"]') && !spot.parentElement?.querySelector('[data-repair^="fact_hidden:"]')) {
-          const hid = el("span", { class: "rp" });
-          hid.replaceChildren(...repairControls({ kind: "fact_hidden", item: action.item, extra: null }));
-          spot.after(hid);
-        }
-      }
-      for (const td of Array.from(page.querySelectorAll("td"))) {
-        const rps = Array.from(td.children).filter(
-          (c) => c.matches("span.rp") && c.childElementCount > 0
-        );
-        if (!rps.length) continue;
-        const hasContent = Array.from(td.childNodes).some((n) => n.nodeType === 3 && (n.textContent ?? "").trim().length > 0 || n.nodeType === 1 && !n.matches("span.rp, span.rq"));
-        const bar2 = el("div", { class: hasContent ? "rp-bar has-sep" : "rp-bar" });
-        bar2.append(...rps);
-        td.append(bar2);
-      }
-      for (const item of Array.from(picked)) if (!closers.has(item)) picked.delete(item);
-      bulkGroups = /* @__PURE__ */ new Map();
-      const shown2 = /* @__PURE__ */ new Set();
-      for (const spot of Array.from(page.querySelectorAll("span.rq[data-bulk]"))) {
-        const mark = bulkMark(spot.getAttribute("data-bulk"));
-        if (!mark) continue;
-        const key = JSON.stringify([mark.g, mark.apply ?? null, mark.retract ?? null]);
-        shown2.add(key);
-        const box = el("input", { type: "checkbox", "aria-label": L("bk.select") });
-        box.checked = bulkPicked.has(key);
-        box.addEventListener("change", () => {
-          if (box.checked) bulkPicked.set(key, mark);
-          else bulkPicked.delete(key);
-          pendingBulk = null;
-          updateBulk();
-        });
-        let group = bulkGroups.get(mark.g);
-        if (!group) bulkGroups.set(mark.g, group = { label: mark.l, boxes: [] });
-        group.boxes.push(box);
-        spot.replaceChildren(box);
-      }
-      for (const key of Array.from(bulkPicked.keys())) if (!shown2.has(key)) bulkPicked.delete(key);
-      pendingBulk = null;
-      bulkKinds.replaceChildren(...Array.from(bulkGroups.values(), (group) => {
-        const all = el("button", { class: "mini", text: L("bk.all", { k: group.label, n: group.boxes.length }) });
-        all.addEventListener("click", () => {
-          const on = !group.boxes.every((b) => b.checked);
-          for (const b of group.boxes) if (b.checked !== on) {
-            b.checked = on;
-            b.dispatchEvent(new Event("change"));
-          }
-        });
-        return all;
-      }));
-      updateBulk();
-      for (const span of Array.from(page.querySelectorAll("span.ts[title]"))) {
-        const shown3 = localTime(span.getAttribute("title") ?? "", lang);
-        if (!shown3) continue;
-        span.textContent = shown3.text;
-        span.setAttribute("title", shown3.title);
-      }
-      const who = page.querySelector("p.who");
-      if (!who) return;
-      const name = who.querySelector("span")?.textContent ?? "";
-      const picker = el("select", { "aria-label": name });
-      for (const choice of Array.from(who.querySelectorAll("a, b"))) {
-        const path = choice.tagName === "B" ? inspectorPath : inspectorApiPath(choice.getAttribute("href"));
-        if (path) picker.append(el("option", { value: path, text: choice.textContent ?? "", selected: choice.tagName === "B" }));
-      }
-      picker.addEventListener("change", () => go(picker.value));
-      who.replaceChildren(el("span", { class: "muted", text: name }), picker);
-    }
-    async function loadGraph(box, note, everyone) {
-      const from = inspectorPath;
-      const conv = /^\/v1\/views\/c\/[^/]+\/map(?:\?|$)/.test(from) ? inspectorConversation(from) : null;
-      if (!conv) return void box.replaceWith(note);
-      const focus = /\?focus=([0-9a-f-]{36})$/i.exec(from)?.[1];
-      box.replaceChildren(el("div", { class: "muted", text: L("insp.loading") }));
-      try {
-        const query = [focus ? `focus=${focus}` : "", everyone ? "all=1" : "", lang === "en" ? "lang=en" : ""].filter(Boolean).join("&");
-        const raw = await deps.api("GET", `/v1/views/c/${conv}/map/graph${query ? `?${query}` : ""}`, void 0, 15e3);
-        if (!box.isConnected || inspectorPath !== from) return;
-        const graph = parseGraph(raw);
-        if (!graph?.edges.length) return void box.replaceWith(note);
-        drawGraph(box, graph, (entity) => go(`/v1/views/c/${conv}/map?focus=${entity}`), (all) => void loadGraph(box, note, all), {
-          labels: {
-            search: L("graph.search"),
-            zoomIn: L("graph.zoom_in"),
-            zoomOut: L("graph.zoom_out"),
-            filterAll: L("graph.filter_all"),
-            filterSetting: L("graph.filter_setting"),
-            filterStory: L("graph.filter_story"),
-            filterChanged: L("graph.filter_changed"),
-            filterSplit: L("graph.filter_split"),
-            openPerson: L("graph.open_person"),
-            focusPerson: L("graph.focus_person"),
-            noTies: L("graph.no_ties")
-          },
-          openPerson: (entity) => go(`/v1/views/c/${conv}/person/${entity}`)
-        });
-      } catch {
-        if (box.isConnected) box.replaceWith(note);
-      }
-    }
-    async function loadTimeline(box, span) {
-      const from = inspectorPath;
-      box.dataset.state = "loading";
-      box.replaceChildren(el("div", { class: "muted", text: L("insp.loading") }));
-      try {
-        const asked = box.classList.contains("tl-status") ? "part=status" : "part=timeline";
-        const query = [asked, span ? `span=${span}` : "", lang === "en" ? "lang=en" : ""].filter(Boolean).join("&");
-        const r = await deps.api("GET", `${from}?${query}`, void 0, 15e3);
-        if (!box.isConnected || inspectorPath !== from) return;
-        const part = safeFragment(r.html);
-        placeMarks(part);
-        box.replaceChildren(part);
-        box.dataset.state = "loaded";
-      } catch (error) {
-        if (!box.isConnected) return;
-        delete box.dataset.state;
-        box.replaceChildren(el("div", { class: "card err", text: errorText(lang, error) }));
-      }
-    }
-    function showMark(mark) {
-      const timeline = mark.closest(".tl");
-      const row = mark.closest(".tl-row");
-      if (!timeline || !row) return;
-      timeline.querySelector(".tl-card")?.remove();
-      if (mark.classList.contains("sel")) return void mark.classList.remove("sel");
-      for (const on of Array.from(timeline.querySelectorAll(".sel"))) on.classList.remove("sel");
-      mark.classList.add("sel");
-      row.after(markDetail(mark, { canon: L("tl.canon"), owner: L("tl.owner") }));
-    }
+      })
+    );
+    root.append(settings.bar);
     let pendingSection = null;
     function go(path, section = null) {
       pendingSection = section;
       if (path === inspectorPath && !section) return void showInspector();
-      if (shownPath) visited.push(place());
+      if (shownPath) visited.push(inspector.place());
       if (visited.length > 30) visited.shift();
       void showInspector(path);
     }
     async function showInspector(path = inspectorPath, at) {
       const load = ++loads;
       const again = path === shownPath;
-      const keep = at ?? (again ? place() : void 0);
+      const keep = at ?? (again ? inspector.place() : void 0);
       inspectorPath = path;
       inspectorBack.style.display = visited.length ? "" : "none";
       const conversation = inspectorConversation(path);
@@ -7091,21 +10232,20 @@ html,body{margin:0;background:${PALETTE.bg}}
         notesCard.style.display = "none";
         factAddCard.replaceChildren();
         factAddCard.style.display = "none";
-        notesFor = null;
+        notes.resetFor();
         say(actionMsg, "");
-        disarm();
-        picked.clear();
-        updateBulk();
+        chatCards.disarm();
+        repairs.clearPicked();
       }
       const isView = path.startsWith("/v1/views/");
       const attentionMode = viewsOn && pendingSection === "s-attention";
       const rawInspector = Boolean(conversation && !isView && !attentionMode);
       if (rawInspector) {
-        restoreLegacyActions();
-        if (actionMsg.parentElement !== inspectorView) actions.after(actionMsg);
-        if (modeCard.parentElement !== inspectorView) bulkBar.after(modeCard, statusCard);
+        chatCards.restoreLegacyActions();
+        if (actionMsg.parentElement !== inspectorView) chatCards.actions.after(actionMsg);
+        if (modeCard.parentElement !== inspectorView) repairs.bulkBar.after(modeCard, statusCard);
       }
-      actions.style.display = rawInspector ? "" : "none";
+      chatCards.actions.style.display = rawInspector ? "" : "none";
       const shownEntity = inspectorEntity(path);
       if (!shownEntity) {
         linkCard.style.display = "none";
@@ -7164,30 +10304,28 @@ html,body{margin:0;background:${PALETTE.bg}}
         }
         const page = safeFragment(r.html ?? "");
         placeMarks(page);
-        enhance(page);
-        retryButton.style.display = page.querySelector(".has-failed") ? "" : "none";
-        if (page.querySelector(".has-cut") && conversation) void loadCut(conversation);
-        else showCut(null);
+        inspector.enhance(page);
+        chatCards.syncPageActions(page, conversation);
         inspectorBody.replaceChildren(page);
         shownPath = path;
         const focusSec = pendingSection;
         pendingSection = null;
         if (focusSec) {
-          inspectorTabCtrl?.focus(focusSec);
+          inspector.focusTab(focusSec);
           const target = inspectorBody.querySelector(`#${focusSec}`);
           if (target) {
             if (target instanceof HTMLDetailsElement) target.open = true;
             target.scrollIntoView({ block: "start" });
-          } else if (keep) restore(keep);
+          } else if (keep) inspector.restore(keep);
           else root.scrollTop = 0;
-        } else if (keep) restore(keep);
+        } else if (keep) inspector.restore(keep);
         else root.scrollTop = 0;
         updateTopBtn();
         if (viewsOn) syncShellForPath(path);
-        if (shownEntity) void showEntityCards(shownEntity.conversation, shownEntity.entity, load);
+        if (shownEntity) void repairs.showEntityCards(shownEntity.conversation, shownEntity.entity, load);
         else if (conversation && !isView && !attentionMode) {
-          void showMode(conversation, load);
-          void showStatusWindows(conversation, load);
+          void chatCards.showMode(conversation, load);
+          void chatCards.showStatusWindows(conversation, load);
         }
       } catch (error) {
         if (load !== loads) return;
@@ -7195,491 +10333,13 @@ html,body{margin:0;background:${PALETTE.bg}}
           if (fallbackToRaw()) return;
         }
         shownPath = null;
-        retryButton.style.display = "none";
-        showCut(null);
+        chatCards.resetPageActions();
         pinCard.style.display = "none";
         noteCard.style.display = "none";
         inspectorBody.replaceChildren(el("div", { class: "card err", text: errorText(lang, error) }));
       } finally {
         if (load === loads) inspectorBody.classList.remove("busy");
       }
-    }
-    async function showMode(conversation, load) {
-      let mode;
-      try {
-        mode = await deps.api("GET", `/v1/conversations/${conversation}/memory-mode`, void 0, 15e3);
-      } catch {
-        modeCard.style.display = "none";
-        return;
-      }
-      if (load !== loads) return;
-      const strict = el("input", { type: "checkbox" });
-      strict.checked = mode.strict;
-      const narrators = [
-        ["", L("mode.narrator_none")],
-        ["{{user}}", L("mode.narrator_user")],
-        ...mode.characters.map((n) => [n, n])
-      ];
-      if (mode.narrator && !narrators.some(([v]) => v === mode.narrator)) narrators.push([mode.narrator, mode.narrator]);
-      const narrator = el(
-        "select",
-        { "aria-label": L("mode.narrator") },
-        ...narrators.map(([value, text2]) => el("option", { value, text: text2 }))
-      );
-      narrator.value = mode.narrator ?? "";
-      const save2 = el("button", { class: "primary", text: L("mode.save") });
-      const msg = el("div", { class: "msg" });
-      save2.addEventListener("click", async () => {
-        save2.disabled = true;
-        try {
-          const r = await deps.api(
-            "PUT",
-            `/v1/conversations/${conversation}/memory-mode`,
-            { strict: strict.checked, narrator: narrator.value || null },
-            15e3
-          );
-          say(msg, L("mode.saved", { s: L(r.strict ? "mode.on" : "mode.off"), n: r.narrator ?? L("mode.narrator_none") }), "ok");
-        } catch (error) {
-          say(msg, errorText(lang, error), "err");
-        } finally {
-          save2.disabled = false;
-        }
-      });
-      modeCard.replaceChildren(
-        el("h2", { text: L("mode.title") }),
-        el("p", { class: "sub", text: L("mode.sub") }),
-        el("div", { class: "check" }, strict, el("span", { text: L("mode.strict") })),
-        el("p", { class: "sub", text: L("mode.strict_sub") }),
-        el("div", { class: "row" }, field(L("mode.narrator"), narrator)),
-        el("p", { class: "sub", text: L("mode.narrator_sub") }),
-        el("div", { class: "btns" }, save2),
-        msg,
-        ...await repliesOnly(conversation)
-      );
-      modeCard.style.display = "";
-    }
-    async function repliesOnly(conversation) {
-      let on;
-      try {
-        on = (await deps.api("GET", `/v1/conversations/${conversation}/replies-only`, void 0, 15e3)).on;
-      } catch {
-        return [];
-      }
-      const box = el("input", { type: "checkbox", "aria-label": L("ro.title") });
-      box.checked = on;
-      const msg = el("div", { class: "msg" });
-      box.addEventListener("change", async () => {
-        box.disabled = true;
-        try {
-          const r = await deps.api(
-            "PUT",
-            `/v1/conversations/${conversation}/replies-only`,
-            { on: box.checked },
-            15e3
-          );
-          box.checked = r.on;
-          say(msg, L(r.on ? "ro.on" : "ro.off"), "ok");
-        } catch (error) {
-          box.checked = !box.checked;
-          say(msg, errorText(lang, error), "err");
-        } finally {
-          box.disabled = false;
-        }
-      });
-      return [
-        el("div", { class: "check" }, box, el("span", { text: L("ro.title") })),
-        el("p", { class: "sub", text: L("ro.sub") }),
-        msg
-      ];
-    }
-    async function showStatusWindows(conversation, load) {
-      let found;
-      try {
-        found = await deps.api("GET", `/v1/conversations/${conversation}/status/candidates`, void 0, 15e3);
-      } catch {
-        statusCard.style.display = "none";
-        return;
-      }
-      if (load !== loads) return;
-      if (!found || !Array.isArray(found.candidates)) {
-        statusCard.style.display = "none";
-        return;
-      }
-      const msg = el("div", { class: "msg", role: "status" });
-      const card = found.card;
-      const cardLabel = found.card_name || card || "";
-      const act = async (button, method, path, body, done) => {
-        button.disabled = true;
-        try {
-          await deps.api(method, path, body, 3e4);
-          await showStatusWindows(conversation, load);
-          say(statusCard.querySelector(".msg"), done, "ok");
-        } catch (error) {
-          say(msg, errorText(lang, error), "err");
-          button.disabled = false;
-        }
-      };
-      const rows = found.candidates.map((c) => {
-        const preview = c.keys.slice(0, 8).map((k) => `${k}: ${c.values[k] ?? ""}`).join(" \xB7 ") + (c.keys.length > 8 ? " \u2026" : "");
-        const head = el(
-          "div",
-          { class: "line" },
-          el("span", { class: `dot ${c.tracked ? "ok" : "muted"}` }),
-          el("span", { text: L(c.tracked ? "sw.tracked" : "sw.found", { n: c.keys.length, c: c.count }) })
-        );
-        const box = el("div", { class: "sw-window" }, head, el("div", { class: "sub", text: preview }));
-        if (!card) return box;
-        if (!c.tracked) {
-          const track = el("button", { class: "primary", text: L("sw.track") });
-          track.addEventListener("click", () => void act(
-            track,
-            "POST",
-            "/v1/parsers/card/track",
-            { card, conversation_id: conversation, keys: c.keys },
-            L("sw.tracked_now", { card: cardLabel })
-          ));
-          box.append(el("div", { class: "btns" }, track));
-          return box;
-        }
-        const pins = c.keys.map((k) => {
-          const box2 = el("input", { type: "checkbox", value: k });
-          box2.checked = found.pins.includes(k);
-          return el("label", { class: "check" }, box2, el("span", { text: `\u{1F4CC} ${k}` }));
-        });
-        const savePins = el("button", { text: L("sw.save_pins") });
-        savePins.addEventListener("click", () => void act(savePins, "PUT", "/v1/parsers/card/pins", {
-          card,
-          conversation_id: conversation,
-          keys: pins.map((p) => p.querySelector("input")).filter((i) => i.checked).map((i) => i.value)
-        }, L("sw.pins_saved")));
-        const buttons = el("div", { class: "btns" }, savePins);
-        if (c.rule_id) {
-          const untrack = el("button", { text: L("sw.untrack") });
-          untrack.addEventListener("click", () => void act(
-            untrack,
-            "POST",
-            "/v1/parsers/card/untrack",
-            { card, conversation_id: conversation, rule_id: c.rule_id },
-            L("sw.untracked")
-          ));
-          buttons.append(untrack);
-        } else {
-          box.append(el("p", { class: "sub", text: L("sw.by_rule") }));
-        }
-        box.append(el("p", { class: "sub", text: L("sw.pins_sub") }), el("div", { class: "pins" }, ...pins), buttons);
-        return box;
-      });
-      statusCard.replaceChildren(
-        el("h2", { text: L("sw.title") }),
-        el("p", { class: "sub", text: card ? L("sw.sub", { card: cardLabel }) : L("sw.no_card") }),
-        ...rows.length ? rows : [el("p", { class: "muted", text: L("sw.none") })],
-        msg
-      );
-      statusCard.style.display = "";
-    }
-    const previewRound = /* @__PURE__ */ new WeakMap();
-    function nextRound(spot) {
-      const n = (previewRound.get(spot) ?? 0) + 1;
-      previewRound.set(spot, n);
-      return n;
-    }
-    async function withPreview(spot, button, previewPath, previewBody, confirmKey, commit, changed = false) {
-      const round = nextRound(spot);
-      button.disabled = true;
-      let p;
-      try {
-        p = await deps.api("POST", previewPath, previewBody, 15e3);
-      } catch (error) {
-        if (previewRound.get(spot) !== round) return;
-        say(actionMsg, errorText(lang, error), "err");
-        button.disabled = false;
-        return;
-      }
-      if (previewRound.get(spot) !== round) return;
-      const lines = previewText(p, (key, vars) => L(key, vars), outcomeLabel);
-      const box = el(
-        "div",
-        { class: "preview" },
-        el("b", { text: L("pv.title") }),
-        ...changed ? [el("div", { class: "warn", text: L("pv.changed") })] : [],
-        ...lines.map((text2) => el("div", { class: /^(주의|Note):/.test(text2) ? "warn" : "", text: text2 }))
-      );
-      const list = p.after.length > 1 ? p.reextract?.list ?? [] : [];
-      const turns = list.length;
-      const again = el("input", { type: "checkbox", "aria-label": L("pv.reextract", { n: turns }) });
-      if (turns > 0) box.append(el("div", { class: "check" }, again, el("span", { text: L("pv.reextract", { n: turns }) })));
-      const ok = el("button", { class: "mini", text: L(confirmKey) });
-      const cancel = el("button", { class: "mini", text: L("cancel") });
-      cancel.addEventListener("click", () => {
-        nextRound(spot);
-        spot.replaceChildren();
-        button.disabled = false;
-      });
-      ok.addEventListener("click", async () => {
-        ok.disabled = true;
-        try {
-          await commit(p.fingerprint, again.checked ? list : null);
-          spot.replaceChildren();
-        } catch (error) {
-          if (/HTTP 409\b/.test(String(error?.message ?? error))) {
-            void withPreview(spot, button, previewPath, previewBody, confirmKey, commit, true);
-            return;
-          }
-          say(actionMsg, errorText(lang, error), "err");
-          ok.disabled = false;
-        }
-      });
-      box.append(el("div", { class: "btns" }, ok, cancel));
-      spot.replaceChildren(box);
-    }
-    async function showEntityCards(conversation, entity, load) {
-      let entities;
-      try {
-        const rows = await deps.api("GET", `/v1/conversations/${conversation}/entities`, void 0, 15e3);
-        entities = Array.isArray(rows) ? rows : null;
-      } catch {
-        entities = null;
-      }
-      if (load !== loads) return;
-      showNote(conversation, entity, entities);
-      showPin(conversation, entity, entities);
-      showLinks(conversation, entity, entities ?? []);
-    }
-    let noteSaid = null;
-    function showNote(conversation, entity, entities) {
-      const row = entities?.find((e) => e.id === entity);
-      const said = noteSaid?.entity === entity ? noteSaid.key : null;
-      noteSaid = null;
-      if (!row || row.excluded === "memory") {
-        noteCard.style.display = "none";
-        noteCard.replaceChildren();
-        return;
-      }
-      const existing = row.note?.text ?? "";
-      const area = el("textarea", {
-        maxlength: String(NOTE_MAX_CHARS),
-        rows: "3",
-        placeholder: L("en.placeholder"),
-        "aria-label": L("en.title", { n: row.name })
-      });
-      area.value = existing;
-      const counter = el("span", { text: L("en.count", { n: normNote(existing).length, max: NOTE_MAX_CHARS }) });
-      area.addEventListener("input", () => {
-        counter.textContent = L("en.count", { n: normNote(area.value).length, max: NOTE_MAX_CHARS });
-      });
-      const save2 = el("button", { class: "primary", text: L("save") });
-      const btns = el("div", { class: "btns" }, save2);
-      const msg = el("div", { class: "msg", role: "status" });
-      if (said) say(msg, L(said), "ok");
-      save2.addEventListener("click", async () => {
-        const cleaned = normNote(area.value);
-        if (!cleaned) {
-          say(msg, L("en.empty"), "err");
-          return void area.focus();
-        }
-        if (cleaned.length > NOTE_MAX_CHARS) {
-          say(msg, L("en.too_long", { max: NOTE_MAX_CHARS }), "err");
-          return void area.focus();
-        }
-        save2.disabled = true;
-        say(msg, L("act.working"));
-        try {
-          await deps.api(
-            "POST",
-            `/v1/conversations/${conversation}/repairs`,
-            { kind: "entity_note", item: entity, new_value: cleaned },
-            15e3
-          );
-          noteSaid = { entity, key: "en.saved" };
-          say(msg, L("en.saved"), "ok");
-          await showInspector();
-        } catch (error) {
-          say(msg, errorText(lang, error), "err");
-          save2.disabled = false;
-        }
-      });
-      if (row.note?.id) {
-        const noteId = row.note.id;
-        const del = el("button", { class: "danger", text: L("en.delete") });
-        del.addEventListener("click", async () => {
-          del.disabled = true;
-          save2.disabled = true;
-          say(msg, L("act.working"));
-          try {
-            await deps.api("POST", `/v1/conversations/${conversation}/repairs/${noteId}/remove`, {}, 15e3);
-            noteSaid = { entity, key: "en.removed" };
-            say(msg, L("en.removed"), "ok");
-            await showInspector();
-          } catch (error) {
-            say(msg, errorText(lang, error), "err");
-            del.disabled = false;
-            save2.disabled = false;
-          }
-        });
-        btns.append(del);
-      }
-      noteCard.replaceChildren(
-        el("h2", { text: L("en.title", { n: row.name }) }),
-        el("p", { class: "sub", text: L("en.sub") }),
-        area,
-        el("div", { class: "note-meta" }, counter, btns),
-        msg
-      );
-      noteCard.style.display = "";
-    }
-    let pinSaid = null;
-    function showPin(conversation, entity, entities) {
-      const row = entities?.find((e) => e.id === entity);
-      const said = pinSaid?.entity === entity ? pinSaid.key : null;
-      pinSaid = null;
-      if (!row || row.type !== "character" || row.persona || row.excluded) {
-        pinCard.style.display = "none";
-        pinCard.replaceChildren();
-        return;
-      }
-      const pinned = typeof row.pinned === "string" && row.pinned ? row.pinned : null;
-      const box = el("input", { type: "checkbox" });
-      box.checked = pinned !== null;
-      const msg = el("div", { class: "msg", role: "status" });
-      if (said) say(msg, L(said), "ok");
-      box.addEventListener("change", async () => {
-        const on = box.checked;
-        box.disabled = true;
-        say(msg, "");
-        try {
-          if (on) await deps.api("POST", `/v1/conversations/${conversation}/repairs`, { kind: "entity_pin", item: entity }, 15e3);
-          else if (pinned) await deps.api("POST", `/v1/conversations/${conversation}/repairs/${pinned}/remove`, {}, 15e3);
-          pinSaid = { entity, key: on ? "pin.done" : "pin.undone" };
-          say(msg, L(pinSaid.key), "ok");
-          await showInspector();
-        } catch (error) {
-          box.checked = !on;
-          say(msg, errorText(lang, error), "err");
-        } finally {
-          box.disabled = false;
-        }
-      });
-      pinCard.replaceChildren(
-        el("h2", { text: L("pin.title", { n: row.name }) }),
-        el("p", { class: "sub", text: L("pin.sub") }),
-        el("label", { class: "check" }, box, el("span", { text: L("pin.toggle") })),
-        msg
-      );
-      pinCard.style.display = "";
-    }
-    function showLinks(conversation, entity, entities) {
-      const choices = linkChoices(entities, entity);
-      if (!choices) {
-        linkCard.style.display = "none";
-        return;
-      }
-      const { self, others } = choices;
-      const entityDest = (eid) => inspectorPath.startsWith("/v1/views/") ? `/v1/views/c/${conversation}/person/${eid}` : `/v1/inspector/c/${conversation}/e/${eid}`;
-      const msg = el("div", { class: "msg" });
-      const rows = [];
-      for (const link of self.links ?? []) {
-        const undo = el("button", { text: L("link.remove") });
-        const spot = el("div");
-        const base = `/v1/conversations/${conversation}/entity-links/${link.id}`;
-        undo.addEventListener("click", () => void withPreview(
-          spot,
-          undo,
-          `${base}/remove/preview`,
-          {},
-          "pv.confirm_undo",
-          async (expect, reextract) => {
-            await deps.api("POST", `${base}/remove`, { expect }, 15e3);
-            let failed = null;
-            let queued = 0;
-            if (reextract) {
-              try {
-                queued = (await deps.api("POST", `${base}/reextract`, { turns: reextract }, 15e3)).turns.length;
-              } catch (error) {
-                failed = error;
-              }
-            }
-            try {
-              const now = await deps.api("GET", `/v1/conversations/${conversation}/entities`, void 0, 15e3);
-              const next = entityNamed(now, self.type, self.name);
-              if (next && next.id !== entity) go(entityDest(next.id));
-              else await showInspector();
-            } catch {
-            }
-            if (failed && reextract) {
-              say(actionMsg, L("pv.reextract_failed", { e: errorText(lang, failed) }), "err");
-              const retry = el("button", { class: "mini", text: L("pv.retry") });
-              retry.addEventListener("click", async () => {
-                retry.disabled = true;
-                try {
-                  const r = await deps.api("POST", `${base}/reextract`, { turns: reextract }, 15e3);
-                  say(actionMsg, L("pv.reextracted", { n: r.turns.length }), "ok");
-                } catch (error) {
-                  say(actionMsg, L("pv.reextract_failed", { e: errorText(lang, error) }), "err");
-                  actionMsg.append(" ", retry);
-                  retry.disabled = false;
-                }
-              });
-              actionMsg.append(" ", retry);
-            } else {
-              say(actionMsg, reextract ? `${L("link.removed")} ${L("pv.reextracted", { n: queued })}` : L("link.removed"), "ok");
-            }
-          }
-        ));
-        rows.push(el("div", { class: "btns" }, el("span", { text: `${link.name} = ${link.same_as}` }), undo), spot);
-      }
-      const card = [el("h2", { text: L("link.title") }), el("p", { class: "sub", text: L("link.sub") }), ...rows];
-      const splits = [];
-      for (const alias of splitChoices(self)) {
-        const split = el("button", { text: L("split.do") });
-        const spot = el("div");
-        const body = { kind: "name_split", item: alias.name, other: alias.other, entity_type: self.type };
-        split.addEventListener("click", () => void withPreview(
-          spot,
-          split,
-          `/v1/conversations/${conversation}/repairs/preview`,
-          body,
-          "pv.confirm_split",
-          async (expect) => {
-            await deps.api("POST", `/v1/conversations/${conversation}/repairs`, { ...body, expect }, 15e3);
-            const now = await deps.api("GET", `/v1/conversations/${conversation}/entities`, void 0, 15e3);
-            const next = entityNamed(now, self.type, self.name);
-            say(actionMsg, L("split.done", { a: alias.name, b: alias.other }), "ok");
-            if (next && next.id !== entity) go(entityDest(next.id));
-            else await showInspector();
-          }
-        ));
-        splits.push(el("div", { class: "btns" }, el("span", { text: `${alias.name} ~ ${alias.other}` }), split), spot);
-      }
-      if (others.length) {
-        const pick = el(
-          "select",
-          { "aria-label": L("link.pick") },
-          ...others.map((e) => el("option", { value: e.name, text: `${e.name} (${e.mentions})` }))
-        );
-        const join = el("button", { text: L("link.join") });
-        const spot = el("div");
-        const path = `/v1/conversations/${conversation}/entity-links`;
-        join.addEventListener("click", () => {
-          const body = { entity_type: self.type, name: self.name, same_as: pick.value };
-          void withPreview(spot, join, `${path}/preview`, body, "pv.confirm_join", async (expect) => {
-            const r = await deps.api("POST", path, { ...body, expect }, 15e3);
-            say(actionMsg, L("link.done", { a: body.name, b: body.same_as }), "ok");
-            if (r.entity && r.entity.id !== entity) go(entityDest(r.entity.id));
-            else await showInspector();
-          });
-        });
-        pick.addEventListener("change", () => {
-          nextRound(spot);
-          spot.replaceChildren();
-          join.disabled = false;
-        });
-        card.push(el("div", { class: "row" }, field(L("link.pick"), pick), el("div", { class: "btns" }, join)), spot);
-      } else {
-        card.push(el("div", { class: "muted", text: L("link.none") }));
-      }
-      if (splits.length) card.push(el("h2", { text: L("split.title") }), el("p", { class: "sub", text: L("split.sub") }), ...splits);
-      linkCard.replaceChildren(...card, msg);
-      linkCard.style.display = "";
     }
     inspectorBody.addEventListener("click", (event) => {
       const clicked = event.target instanceof Element ? event.target : null;
@@ -7692,9 +10352,9 @@ html,body{margin:0;background:${PALETTE.bg}}
       if (row && !clicked?.closest("a, button, select, input, textarea, label, .rp")) return void row.classList.toggle("open");
       const choice = clicked?.closest(".tl-span[data-span]");
       const box = choice?.closest(".tl-lazy");
-      if (choice && box) return void loadTimeline(box, choice.getAttribute("data-span") ?? "");
+      if (choice && box) return void inspector.loadTimeline(box, choice.getAttribute("data-span") ?? "");
       const mark = clicked?.closest(".tl [data-v]");
-      if (mark) return showMark(mark);
+      if (mark) return inspector.showMark(mark);
       const link = clicked ? clicked.closest("a") : null;
       if (!link) return;
       event.preventDefault();
@@ -7702,7 +10362,7 @@ html,body{margin:0;background:${PALETTE.bg}}
       const section = sectionTarget(href);
       const path = inspectorApiPath(href);
       if (!path || path === inspectorPath) {
-        if (section && inspectorTabCtrl?.selectSection(section)) return;
+        if (section && inspector.selectTabSection(section)) return;
         const target = section ? inspectorBody.querySelector(`#${section}`) : null;
         if (target) {
           if (target instanceof HTMLDetailsElement) target.open = true;
@@ -7717,1803 +10377,16 @@ html,body{margin:0;background:${PALETTE.bg}}
       if (at) void showInspector(at.path, at);
     });
     inspectorRefresh.addEventListener("click", () => void showInspector());
-    const confirmable = [
-      [rebuildButton, "act.rebuild", "primary"],
-      [deleteButton, "act.delete", "danger"],
-      [cutButton, "act.cut", "primary"]
-    ];
-    let armed = null;
-    let armTimer = 0;
-    function disarm() {
-      window.clearTimeout(armTimer);
-      armed = null;
-      for (const [button, label] of confirmable) {
-        button.textContent = L(label);
-        button.className = "";
-      }
-    }
-    function confirmed(button, confirm, cls) {
-      if (armed === button) {
-        disarm();
-        return true;
-      }
-      disarm();
-      armed = button;
-      button.textContent = L(confirm);
-      button.className = cls;
-      armTimer = window.setTimeout(disarm, 6e3);
-      return false;
-    }
-    function actionError(error) {
-      return /HTTP 409/.test(error instanceof Error ? error.message : String(error)) ? L("act.off") : errorText(lang, error);
-    }
-    const count2 = (n) => n.toLocaleString("en-US");
-    function showCut(info) {
-      cutInfo = info && info.turns + info.windows > 0 ? info : null;
-      if (armed === cutButton) disarm();
-      cutButton.style.display = cutInfo ? "" : "none";
-      cutSummariesLabel.style.display = cutInfo && cutInfo.windows > 0 ? "" : "none";
-      if (!cutInfo || cutInfo.windows === 0) cutSummaries.checked = false;
-      if (cutInfo) cutSummariesText.textContent = " " + L("act.cut_summaries", { w: cutInfo.windows, low: count2(cutInfo.slow), high: count2(cutInfo.shigh) });
-    }
-    async function loadCut(conversation) {
-      let info = null;
-      try {
-        const r = await deps.api("GET", `/v1/conversations/${conversation}/cut-turns`);
-        const e = r.extract ?? {}, s = r.summarize ?? {};
-        info = {
-          turns: Number(e.turns) || 0,
-          windows: Number(s.windows) || 0,
-          low: Number(e.input_tokens?.[0]) || 0,
-          high: Number(e.input_tokens?.[1]) || 0,
-          slow: Number(s.input_tokens?.[0]) || 0,
-          shigh: Number(s.input_tokens?.[1]) || 0
-        };
-      } catch {
-        info = null;
-      }
-      if (actionConversation === conversation) showCut(info);
-      return cutInfo;
-    }
-    cutButton.addEventListener("click", async () => {
-      const conversation = actionConversation;
-      const info = cutInfo;
-      if (!conversation || !info) return;
-      const both = cutSummaries.checked && info.windows > 0;
-      if (armed !== cutButton) {
-        disarm();
-        armed = cutButton;
-        cutButton.textContent = both ? L("act.cut_confirm_sum", { n: info.turns, w: info.windows, low: count2(info.low + info.slow), high: count2(info.high + info.shigh) }) : L("act.cut_confirm", { n: info.turns, low: count2(info.low), high: count2(info.high) });
-        cutButton.className = "primary";
-        armTimer = window.setTimeout(disarm, 6e3);
-        return;
-      }
-      disarm();
-      cutButton.disabled = true;
-      say(actionMsg, L("act.working"));
-      try {
-        const r = await deps.api(
-          "POST",
-          `/v1/conversations/${conversation}/read-cut`,
-          { summaries: both },
-          3e4
-        );
-        const t2 = r.queued.extract ?? 0, s = r.queued.summarize ?? 0;
-        say(actionMsg, t2 + s ? L("act.cut_done", { t: t2, s }) : L("act.history_none"), "ok");
-        if (t2 + s) deps.hud.background(conversation);
-        await loadCut(conversation);
-        await showInspector();
-      } catch (error) {
-        say(actionMsg, actionError(error), "err");
-      } finally {
-        cutButton.disabled = false;
-      }
-    });
-    retryButton.addEventListener("click", async () => {
-      const conversation = actionConversation;
-      if (!conversation) return;
-      disarm();
-      retryButton.disabled = true;
-      say(actionMsg, L("act.working"));
-      try {
-        const r = await deps.api(
-          "POST",
-          `/v1/conversations/${conversation}/retry-failed`,
-          {},
-          3e4
-        );
-        const n = Object.values(r.retried ?? {}).reduce((a, b) => a + (Number(b) || 0), 0);
-        say(actionMsg, n ? L("act.retry_done", { n }) : L("act.retry_none"), "ok");
-        if (n) deps.hud.background(conversation);
-        await showInspector();
-      } catch (error) {
-        say(actionMsg, actionError(error), "err");
-      } finally {
-        retryButton.disabled = false;
-      }
-    });
-    historyButton.addEventListener("click", async () => {
-      const conversation = actionConversation;
-      if (!conversation) return;
-      disarm();
-      historyButton.disabled = true;
-      say(actionMsg, L("act.working"));
-      try {
-        const r = await deps.api("POST", `/v1/conversations/${conversation}/extract-history`, {}, 3e4);
-        const n = (r.queued.extract ?? 0) + (r.queued.embed ?? 0);
-        say(actionMsg, n ? L("act.history_done", { t: r.queued.extract ?? 0, m: r.queued.embed ?? 0 }) : L("act.history_none"), "ok");
-        if (n) deps.hud.background(conversation);
-        await showInspector();
-      } catch (error) {
-        say(actionMsg, actionError(error), "err");
-      } finally {
-        historyButton.disabled = false;
-      }
-    });
-    rebuildButton.addEventListener("click", async () => {
-      const conversation = actionConversation;
-      if (!conversation || !confirmed(rebuildButton, "act.rebuild_confirm", "primary")) return;
-      rebuildButton.disabled = true;
-      say(actionMsg, L("act.working"));
-      try {
-        const r = await deps.api("POST", `/v1/conversations/${conversation}/rebuild`, {}, 3e4);
-        say(actionMsg, L("act.rebuild_done", { d: r.discarded ?? 0, t: r.queued.extract ?? 0 }), "ok");
-        deps.hud.background(conversation);
-        await showInspector();
-      } catch (error) {
-        say(actionMsg, actionError(error), "err");
-      } finally {
-        rebuildButton.disabled = false;
-      }
-    });
-    deleteButton.addEventListener("click", async () => {
-      const conversation = actionConversation;
-      if (!conversation || !confirmed(deleteButton, "act.delete_confirm", "danger")) return;
-      deleteButton.disabled = true;
-      say(actionMsg, L("act.working"));
-      try {
-        const r = await deps.api("POST", `/v1/conversations/${conversation}/delete`, {}, 6e4);
-        visited.length = 0;
-        await showInspector("/v1/inspector");
-        say(actionMsg, L("act.delete_done", { m: r.deleted.messages ?? 0 }), "ok");
-      } catch (error) {
-        say(actionMsg, errorText(lang, error), "err");
-      } finally {
-        deleteButton.disabled = false;
-      }
-    });
-    notesButton.addEventListener("click", () => {
-      const conversation = actionConversation;
-      if (!conversation) return;
-      if (notesCard.style.display !== "none") return void (notesCard.style.display = "none");
-      if (!notesCard.childElementCount) buildNotes(conversation);
-      notesCard.style.display = "";
-    });
-    factAddButton.addEventListener("click", () => {
-      const conversation = actionConversation;
-      if (!conversation) return;
-      if (factAddCard.style.display !== "none") return void (factAddCard.style.display = "none");
-      factAddCard.style.display = "";
-      void buildFactAdd(conversation);
-    });
-    async function buildFactAdd(conversation) {
-      factAddCard.replaceChildren(el("b", { text: L("fa.title") }), el("p", { class: "sub", text: L("act.working") }));
-      let msgs;
-      try {
-        msgs = await deps.api("GET", `/v1/conversations/${conversation}/messages?limit=40`, void 0, 15e3);
-      } catch (error) {
-        factAddCard.replaceChildren(el("b", { text: L("fa.title") }), el("p", { class: "msg err", text: errorText(lang, error) }));
-        return;
-      }
-      if (!msgs.length) {
-        factAddCard.replaceChildren(el("b", { text: L("fa.title") }), el("p", { class: "sub", text: L("fa.no_msgs") }));
-        return;
-      }
-      const preds = [
-        { pred: "has_status", subjectTypes: ["character"], objectTypes: null, needsValue: true },
-        { pred: "located_in", subjectTypes: ["character", "item", "group"], objectTypes: ["place"], needsValue: false },
-        { pred: "identity", subjectTypes: ["character"], objectTypes: null, needsValue: true },
-        { pred: "has_trait", subjectTypes: ["character"], objectTypes: null, needsValue: true },
-        { pred: "relationship", subjectTypes: ["character"], objectTypes: ["character"], needsValue: true },
-        { pred: "role_toward", subjectTypes: ["character"], objectTypes: ["character"], needsValue: true },
-        { pred: "feels_toward", subjectTypes: ["character"], objectTypes: ["character"], needsValue: true },
-        { pred: "addresses", subjectTypes: ["character"], objectTypes: ["character"], needsValue: true },
-        { pred: "possesses", subjectTypes: ["character", "group"], objectTypes: ["item"], needsValue: false },
-        { pred: "destroyed", subjectTypes: ["item"], objectTypes: null, needsValue: true },
-        { pred: "member_of", subjectTypes: ["character"], objectTypes: ["group"], needsValue: false },
-        { pred: "knows", subjectTypes: ["character"], objectTypes: null, needsValue: true },
-        { pred: "goal", subjectTypes: ["character", "group"], objectTypes: null, needsValue: true },
-        { pred: "question", subjectTypes: ["character", "group"], objectTypes: null, needsValue: true },
-        { pred: "threat", subjectTypes: ["character", "group", "place"], objectTypes: null, needsValue: true },
-        { pred: "owes", subjectTypes: ["character", "group"], objectTypes: ["character", "group"], needsValue: true },
-        { pred: "promised", subjectTypes: ["character"], objectTypes: ["character"], needsValue: true },
-        { pred: "event", subjectTypes: ["character", "place", "item", "group", "concept"], objectTypes: null, needsValue: true },
-        { pred: "world_fact", subjectTypes: ["item", "place", "group", "concept"], objectTypes: null, needsValue: true }
-      ];
-      const msgSel = el("select", { "aria-label": L("fa.msg") }, ...msgs.map((m) => el("option", { value: m.host_logical_id, text: `t${m.turn} #${m.position} (${m.name || m.role}) ${m.preview.slice(0, 48)}` })));
-      const predSel = el("select", { "aria-label": L("fa.pred") }, ...preds.map((spec) => el("option", { value: spec.pred, text: L(`fp.${spec.pred}`) })));
-      const subjTypeSel = el("select", { "aria-label": L("fa.subj_type") });
-      const objTypeSel = el("select", { "aria-label": L("fa.obj_type") });
-      const subj = el("input", { type: "text", placeholder: L("fa.subj"), "aria-label": L("fa.subj") });
-      const obj = el("input", { type: "text", placeholder: L("fa.obj"), "aria-label": L("fa.obj") });
-      const val = el("input", { type: "text", placeholder: L("fa.val"), "aria-label": L("fa.val") });
-      const hid = el("input", { type: "text", placeholder: L("fa.hidden"), "aria-label": L("fa.hidden") });
-      const currentSpec = () => preds.find((x) => x.pred === predSel.value) ?? preds[0];
-      const syncPredFields = () => {
-        const spec = currentSpec();
-        const prevSubj = subjTypeSel.value;
-        subjTypeSel.replaceChildren(...spec.subjectTypes.map((t2) => el("option", { value: t2, text: L(`et.${t2}`) })));
-        subjTypeSel.value = spec.subjectTypes.includes(prevSubj) ? prevSubj : spec.subjectTypes[0];
-        subjTypeSel.style.display = spec.subjectTypes.length > 1 ? "" : "none";
-        const hasObj = spec.objectTypes !== null && spec.objectTypes.length > 0;
-        obj.style.display = hasObj ? "" : "none";
-        if (hasObj && spec.objectTypes) {
-          const prevObj = objTypeSel.value;
-          objTypeSel.replaceChildren(...spec.objectTypes.map((t2) => el("option", { value: t2, text: L(`et.${t2}`) })));
-          objTypeSel.value = spec.objectTypes.includes(prevObj) ? prevObj : spec.objectTypes[0];
-          objTypeSel.style.display = spec.objectTypes.length > 1 ? "" : "none";
-        } else {
-          objTypeSel.replaceChildren();
-          objTypeSel.style.display = "none";
-        }
-        val.style.display = spec.needsValue ? "" : "none";
-      };
-      predSel.addEventListener("change", syncPredFields);
-      syncPredFields();
-      const save2 = el("button", { class: "primary", text: L("save") });
-      const cancel = el("button", { text: L("cancel") });
-      const formMsg = el("div", { class: "msg" });
-      cancel.addEventListener("click", () => {
-        factAddCard.style.display = "none";
-      });
-      save2.addEventListener("click", async () => {
-        const s = subj.value.trim();
-        if (!s) return void say(formMsg, L("fa.need_subj"), "err");
-        const spec = currentSpec();
-        const o = spec.objectTypes ? obj.value.trim() || null : null;
-        const v = spec.needsValue ? val.value.trim() || null : null;
-        const hidden = hid.value.split(",").map((x) => x.trim()).filter(Boolean);
-        const fact = {
-          predicate: spec.pred,
-          subject: s,
-          subject_type: subjTypeSel.value || spec.subjectTypes[0],
-          ...o && spec.objectTypes ? { object: o, object_type: objTypeSel.value || spec.objectTypes[0] } : {},
-          ...v ? { value: v } : {},
-          ...hidden.length ? { hidden_from: hidden } : {}
-        };
-        save2.disabled = true;
-        say(formMsg, L("act.working"));
-        try {
-          await deps.api(
-            "POST",
-            `/v1/conversations/${conversation}/repairs`,
-            { kind: "fact_add", item: msgSel.value, fact },
-            15e3
-          );
-          factAddCard.replaceChildren();
-          factAddCard.style.display = "none";
-          say(actionMsg, L("rp.done"), "ok");
-          await showInspector();
-        } catch (error) {
-          say(formMsg, errorText(lang, error), "err");
-          save2.disabled = false;
-        }
-      });
-      factAddCard.replaceChildren(
-        el("b", { text: L("fa.title") }),
-        el("div", { class: "row" }, msgSel),
-        el("div", { class: "row" }, predSel, subjTypeSel),
-        el("div", { class: "row" }, subj, objTypeSel, obj),
-        el("div", { class: "row" }, val, hid),
-        el("div", { class: "btns" }, save2, cancel),
-        formMsg
-      );
-    }
-    const notesCache = /* @__PURE__ */ new Map();
-    let notesElapsedTimer = null;
-    function clearNotesTimer() {
-      if (notesElapsedTimer !== null) {
-        clearInterval(notesElapsedTimer);
-        notesElapsedTimer = null;
-      }
-    }
-    function buildNotes(conversation, target = notesCard, studio = false) {
-      notesFor = conversation;
-      clearNotesTimer();
-      const specs = [
-        { key: "notes.diverged", kind: "diverged", on: true, desc: "notes.desc_diverged", badge: "notes.badge_llm", badgeCls: "b-llm", calls: 1 },
-        { key: "notes.chronicle", kind: "chronicle", on: false, desc: "notes.desc_chronicle", badge: "notes.badge_llm", badgeCls: "b-llm", calls: 1 },
-        { key: "notes.address", kind: "address", on: false, desc: "notes.desc_address", badge: "notes.badge_free", badgeCls: "b-free", calls: 0 },
-        { key: "notes.custom", kind: "custom", on: false, desc: "notes.desc_custom", badge: "notes.badge_unchecked", badgeCls: "b-warn", calls: 1 }
-      ];
-      const estBar = el("div", { class: "notes-est" });
-      const kinds = specs.map((s) => {
-        const box = el("input", { type: "checkbox", value: s.kind });
-        box.checked = s.on;
-        if (!studio) {
-          return { box, calls: s.calls, row: el("div", { class: "check" }, box, el("span", { text: L(s.key) })) };
-        }
-        const card = el(
-          "label",
-          { class: `note-opt${s.on ? " on" : ""}` },
-          box,
-          el(
-            "div",
-            { class: "note-opt-body" },
-            el(
-              "div",
-              { class: "note-opt-top" },
-              el("span", { class: "note-opt-title", text: L(s.key) }),
-              el("span", { class: `badge ${s.badgeCls}`, text: L(s.badge) })
-            ),
-            el("div", { class: "note-opt-desc", text: L(s.desc) })
-          )
-        );
-        box.addEventListener("change", () => {
-          card.classList.toggle("on", box.checked);
-          updateEst();
-        });
-        return { box, calls: s.calls, row: card };
-      });
-      const updateEst = () => {
-        const calls2 = kinds.reduce((sum, k) => sum + (k.box.checked ? k.calls : 0), 0);
-        estBar.replaceChildren(
-          icon(calls2 > 0 ? "sparkles" : "check", 14),
-          el("span", { text: calls2 > 0 ? L("notes.calls_est", { n: calls2 }) : L("notes.calls_free") })
-        );
-      };
-      if (studio) updateEst();
-      const custom = kinds[3].box;
-      const prompt = el("textarea", {
-        rows: 6,
-        maxlength: String(PROMPT_MAX),
-        spellcheck: "false",
-        style: "font-family:inherit",
-        "aria-label": L("notes.custom_prompt"),
-        placeholder: L("notes.custom_placeholder")
-      });
-      const count3 = el("p", { class: "sub" });
-      const counted = () => {
-        count3.textContent = L("notes.custom_count", { n: prompt.value.trim().length, max: PROMPT_MAX });
-      };
-      prompt.addEventListener("input", counted);
-      counted();
-      const presetRow = el("div", { class: "note-presets" });
-      let userPresets = studio ? loadNotePresets() : [];
-      const builtInPresets = studio ? [
-        { name: L("notes.preset_feelings"), prompt: L("notes.preset_feelings_body") },
-        { name: L("notes.preset_threads"), prompt: L("notes.preset_threads_body") },
-        { name: L("notes.preset_npcs"), prompt: L("notes.preset_npcs_body") }
-      ] : [];
-      const renderPresets = () => {
-        if (!studio) return;
-        const all = [...builtInPresets, ...userPresets];
-        const cur = prompt.value.trim();
-        const chips = all.map((p) => {
-          const b = el("button", { type: "button", class: `filter-chip${cur === p.prompt ? " on" : ""}`, text: p.name });
-          b.addEventListener("click", () => {
-            prompt.value = p.prompt;
-            counted();
-            renderPresets();
-          });
-          return b;
-        });
-        const savePreset = el("button", { type: "button", class: "mini ghost", text: `+ ${L("notes.preset_save")}` });
-        savePreset.addEventListener("click", () => {
-          const bodyText = prompt.value.trim();
-          if (!bodyText) return;
-          const firstLine = bodyText.split("\n")[0].trim().slice(0, 18) || "Preset";
-          userPresets = [{ name: firstLine, prompt: bodyText }, ...userPresets.filter((p) => p.prompt !== bodyText)].slice(0, 6);
-          saveNotePresets(userPresets);
-          renderPresets();
-        });
-        presetRow.replaceChildren(
-          el("span", { class: "muted", style: "font-size:12px", text: `${L("notes.presets_label")}:` }),
-          ...chips,
-          savePreset
-        );
-      };
-      if (studio) {
-        prompt.addEventListener("input", renderPresets);
-        renderPresets();
-      }
-      const setting = el("input", { type: "checkbox" });
-      const customArea = el(
-        "div",
-        { style: "display:none;margin:8px 0 12px" },
-        ...studio ? [presetRow] : [],
-        prompt,
-        count3,
-        el("div", { class: "check" }, setting, el("span", { text: L("notes.custom_setting") })),
-        el("p", { class: "sub", text: L("notes.custom_setting_sub") }),
-        el("p", { class: "sub", text: L("notes.custom_unchecked") })
-      );
-      custom.addEventListener("change", () => {
-        customArea.style.display = custom.checked ? "" : "none";
-      });
-      let saved = "";
-      void deps.api("GET", "/v1/notes/prompt", void 0, 15e3).then((r) => {
-        saved = typeof r?.prompt === "string" ? r.prompt : "";
-        if (!prompt.value) {
-          prompt.value = saved;
-          counted();
-          renderPresets();
-        }
-      }).catch(() => {
-      });
-      const length = el(
-        "select",
-        { "aria-label": L("notes.length") },
-        el("option", { value: "3000", text: L("notes.short") }),
-        el("option", { value: "6000", text: L("notes.long") })
-      );
-      const language2 = el(
-        "select",
-        { "aria-label": L("notes.language") },
-        el("option", { value: "chat", text: L("notes.lang_chat") }),
-        el("option", { value: "en", text: L("notes.lang_en") })
-      );
-      const secrets = el("input", { type: "checkbox" });
-      const warn = el("p", { class: "sub warn", text: L("notes.secrets_warn"), style: "display:none" });
-      secrets.addEventListener("change", () => {
-        warn.style.display = secrets.checked ? "" : "none";
-      });
-      const make2 = el("button", { class: "primary" }, ...studio ? [icon("sparkles", 15)] : [], L("notes.make"));
-      const cancelBtn = el("button", { class: "danger mini", style: "display:none", text: L("notes.cancel", { s: 0 }) });
-      const msg = el("div", { class: "msg" });
-      const cached = studio ? notesCache.get(conversation) : void 0;
-      const results = el("div", {}, ...cached ? [el("p", { class: "sub", text: L("notes.cached_hint") }), noteResult(cached, msg, studio)] : studio ? [el("div", { class: "studio-empty", text: L("notes.empty_hint") })] : []);
-      let runSeq = 0;
-      cancelBtn.addEventListener("click", () => {
-        runSeq += 1;
-        clearNotesTimer();
-        make2.disabled = false;
-        cancelBtn.style.display = "none";
-        say(msg, L("notes.cancelled"), "muted");
-        const prev = studio ? notesCache.get(conversation) : void 0;
-        results.replaceChildren(...prev ? [el("p", { class: "sub", text: L("notes.cached_hint") }), noteResult(prev, msg, studio)] : studio ? [el("div", { class: "studio-empty", text: L("notes.empty_hint") })] : []);
-      });
-      make2.addEventListener("click", async () => {
-        const sections = kinds.filter((k) => k.box.checked).map((k) => k.box.value);
-        if (!sections.length) return say(msg, L("notes.pick"), "warn");
-        const text2 = prompt.value.trim();
-        if (custom.checked && !text2) return say(msg, L("notes.custom_empty"), "warn");
-        const myRun = ++runSeq;
-        let elapsed = 0;
-        make2.disabled = true;
-        say(msg, L("act.working"));
-        const waitBox = el("div", { class: "studio-empty", text: studio ? L("notes.working_sec", { s: 0 }) : L("act.working") });
-        results.replaceChildren(...studio ? [waitBox] : []);
-        if (studio) {
-          cancelBtn.textContent = L("notes.cancel", { s: 0 });
-          cancelBtn.style.display = "";
-          clearNotesTimer();
-          notesElapsedTimer = setInterval(() => {
-            if (myRun !== runSeq) return clearNotesTimer();
-            elapsed += 1;
-            waitBox.textContent = L("notes.working_sec", { s: elapsed });
-            cancelBtn.textContent = L("notes.cancel", { s: elapsed });
-          }, 1e3);
-        }
-        let unsaved = false;
-        if (custom.checked && text2 !== saved) {
-          try {
-            await deps.api("PUT", "/v1/notes/prompt", { prompt: text2 }, 15e3);
-            saved = text2;
-          } catch {
-            unsaved = true;
-          }
-        }
-        const body = {
-          sections,
-          chars: Number(length.value),
-          secrets: secrets.checked,
-          ...language2.value !== "chat" ? { language: language2.value } : {}
-        };
-        if (custom.checked) Object.assign(body, { custom_prompt: text2, custom_setting: setting.checked });
-        try {
-          const r = await deps.api(
-            "POST",
-            `/v1/conversations/${conversation}/notes`,
-            body,
-            9e5
-          );
-          if (notesFor !== conversation || myRun !== runSeq) return;
-          notesCache.set(conversation, r);
-          results.replaceChildren(noteResult(r, msg, studio));
-          const done = r.text ? L("notes.done") : L("notes.part_none", { part: L("notes.title") });
-          say(msg, unsaved ? `${done} ${L("notes.custom_unsaved")}` : done, r.text && !unsaved ? "ok" : "warn");
-        } catch (error) {
-          if (myRun !== runSeq) return;
-          say(msg, errorText(lang, error), "err");
-        } finally {
-          if (myRun === runSeq) {
-            clearNotesTimer();
-            make2.disabled = false;
-            cancelBtn.style.display = "none";
-          }
-        }
-      });
-      if (!studio) {
-        target.replaceChildren(
-          el("h2", { text: L("notes.title") }),
-          el("p", { class: "sub", text: L("notes.sub") }),
-          ...kinds.map((k) => k.row),
-          customArea,
-          el("div", { class: "row" }, field(L("notes.length"), length), field(L("notes.language"), language2)),
-          el("div", { class: "check" }, secrets, el("span", { text: L("notes.secrets") })),
-          warn,
-          el("div", { class: "btns" }, make2),
-          msg,
-          results
-        );
-        return;
-      }
-      const leftCol = el(
-        "div",
-        { class: "studio-col" },
-        el("h3", { text: L("notes.config_head") }),
-        ...kinds.map((k) => k.row),
-        customArea,
-        el("div", { class: "row" }, field(L("notes.length"), length), field(L("notes.language"), language2)),
-        el("div", { class: "check" }, secrets, el("span", { text: L("notes.secrets") })),
-        warn,
-        estBar,
-        el("div", { class: "btns" }, make2, cancelBtn),
-        msg
-      );
-      const rightCol = el(
-        "div",
-        { class: "studio-col" },
-        el("h3", { text: L("notes.preview_head") }),
-        results
-      );
-      target.replaceChildren(
-        el("div", { class: "studio-head" }, el("h2", { text: L("notes.title") }), el("p", { class: "sub", text: L("notes.studio_sub") })),
-        el("div", { class: "notes-studio" }, leftCol, rightCol)
-      );
-    }
-    function noteResult(r, msg, studio = false) {
-      const how = (p) => {
-        const part = L(`notes.part.${p.kind}`);
-        if (p.reason === "no_scenes") return L("notes.part_no_scenes", { part });
-        if (p.reason === "none") return L("notes.part_none", { part });
-        if (p.reason === "no_model" || p.reason === "failed" || p.reason === "held") {
-          return L(`notes.part_${p.reason}`, { part });
-        }
-        const bits = [L(`notes.made_${p.made}`)];
-        if (p.cached) bits.push(L("notes.cached"));
-        if (p.held) bits.push(L("notes.held", { n: p.held }));
-        if (p.entries !== void 0) bits.push(L("notes.entries", { n: p.entries, m: p.left_out ?? 0 }));
-        if (p.kind === "custom") bits.push(L("notes.unchecked"));
-        return L("notes.part_made", { part, how: bits.join(", ") });
-      };
-      const stale = r.sections.reduce((n, p) => Math.max(n, p.stale ?? 0), 0);
-      const about = el(
-        "ul",
-        { class: "sub" },
-        ...r.sections.map((p) => el("li", { text: how(p) })),
-        ...stale ? [el("li", { text: L("notes.stale", { n: stale }) })] : []
-      );
-      if (!r.text) return el("div", {}, about);
-      const box = el("textarea", {
-        readonly: true,
-        rows: 14,
-        spellcheck: "false",
-        style: "font-family:inherit",
-        "aria-label": L("notes.result")
-      });
-      box.value = r.text;
-      const copy = el("button", { class: "primary" }, icon("copy", 15), L("notes.copy"));
-      copy.addEventListener("click", async () => {
-        const copied = await copyText(box, navigator.clipboard);
-        say(msg, L(copied ? "notes.copied" : "notes.copy_hint"), copied ? "ok" : "warn");
-      });
-      const secButtons = [];
-      if (studio) {
-        const sections = splitNoteSections(r.text);
-        if (sections.length > 1) {
-          for (const sec of sections) {
-            const sb = el(
-              "button",
-              { type: "button", class: "mini", title: L("notes.copy_section") },
-              icon("copy", 13),
-              sec.title
-            );
-            sb.addEventListener("click", async () => {
-              const temp = el("textarea", {
-                readonly: true,
-                "aria-hidden": "true",
-                style: "position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none"
-              });
-              temp.value = sec.body;
-              document.body.append(temp);
-              let copied = false;
-              try {
-                copied = await copyText(temp, navigator.clipboard);
-              } finally {
-                temp.remove();
-              }
-              if (!copied) {
-                const at = box.value.indexOf(sec.body);
-                if (at >= 0) {
-                  box.focus();
-                  box.setSelectionRange(at, at + sec.body.length);
-                }
-              }
-              say(msg, copied ? L("notes.section_copied", { title: sec.title }) : L("notes.copy_hint"), copied ? "ok" : "warn");
-            });
-            secButtons.push(sb);
-          }
-        }
-      }
-      return el(
-        "div",
-        {},
-        el("h2", { text: L("notes.result") }),
-        about,
-        el("p", { class: "sub", text: L("notes.chars", { n: r.chars }) }),
-        ...secButtons.length ? [el("div", { class: "note-sec-row" }, ...secButtons)] : [],
-        box,
-        el("div", { class: "btns" }, copy)
-      );
-    }
-    exportButton.addEventListener("click", async () => {
-      const conversation = actionConversation;
-      if (!conversation) return;
-      await exportTo(exportButton, actionMsg, `/v1/archive?conversation=${conversation}`, "chat");
-    });
-    async function exportTo(button, msg, path, kind) {
-      button.disabled = true;
-      say(msg, L("exp.working"));
-      try {
-        const size = await deps.download(path, archiveName(kind, /* @__PURE__ */ new Date()));
-        say(msg, L("exp.saved", { mb: (size / 1048576).toFixed(1) }), "ok");
-      } catch (error) {
-        say(msg, errorText(lang, error), "err");
-      } finally {
-        button.disabled = false;
-      }
-    }
-    const hudBox = el("input", { type: "checkbox" });
-    const hudMsg = el("div", { class: "msg" });
-    hudBox.addEventListener("change", async () => {
-      hudBox.disabled = true;
-      try {
-        if (!hudBox.checked) {
-          await deps.hud.disable();
-          return say(hudMsg, L("hud.off"), "muted");
-        }
-        const result = await deps.hud.enable();
-        hudBox.checked = result === "on";
-        if (result === "on") say(hudMsg, L("hud.on"), "ok");
-        else say(hudMsg, L(result === "denied" ? "hud.denied" : "hud.unsupported"), "warn");
-      } catch (error) {
-        say(hudMsg, errorText(lang, error), "err");
-      } finally {
-        hudBox.disabled = false;
-      }
-    });
-    settingsView.append(el(
-      "div",
-      { class: "card" },
-      el("h2", { text: L("hud.title") }),
-      el("p", { class: "sub", text: L("hud.sub") }),
-      el("div", { class: "check" }, hudBox, el("span", { text: L("hud.toggle") })),
-      hudMsg
-    ));
-    const url = el("input", { spellcheck: "false" });
-    const route = el("select", {}, ...["auto", "direct", "server"].map((v) => el("option", { value: v, text: v })));
-    const enabled = el("input", { type: "checkbox" });
-    const reserved = el("input", { type: "number", min: 100, max: PANEL_MAX_RESERVED_TOKENS });
-    const deadline = el("input", { type: "number", min: 200, max: MAX_DEADLINE_MS, step: 100 });
-    const token = el("input", { type: "password", placeholder: L("conn.token_placeholder"), autocomplete: "off" });
-    let install = null;
-    settingsView.append(el(
-      "div",
-      { class: "card" },
-      el("h2", { text: L("conn.title") }),
-      el("p", { class: "sub", text: L("conn.sub") }),
-      field(L("conn.url"), url),
-      field(L("conn.token"), token),
-      el("div", { class: "row" }, field(L("conn.route"), route), field(L("conn.budget"), reserved), field(L("conn.deadline"), deadline)),
-      el("div", { class: "check" }, enabled, el("span", { text: L("conn.enabled") })),
-      el("p", { class: "sub", text: L("conn.hint") }),
-      el("p", { class: "sub", text: L("conn.deadline_hint") })
-    ));
-    function modelSection(kind, title2, sub, presets, onPreset, extra) {
-      const preset = el("select", {}, ...presets.map((p, i) => el("option", {
-        value: String(i),
-        text: p.label.includes(".") ? L(p.label) : p.label
-      })));
-      const endpoint = el("input", { placeholder: "https://\u2026/v1", spellcheck: "false" });
-      const model = el("input", { placeholder: L(kind === "llm" ? "model.llm_placeholder" : "model.emb_placeholder"), spellcheck: "false" });
-      const list = el("select", { style: "display:none" });
-      const key = el("input", { type: "password", placeholder: L("model.key_placeholder"), autocomplete: "off" });
-      const msg = el("div", { class: "msg" });
-      const load = el("button", { text: L("model.load") });
-      const test = el("button", { text: L("model.test") });
-      const keyFile = el("input", { type: "file", accept: ".json,application/json", style: "display:none" });
-      const pickKey = el("button", { text: L("model.key_file"), style: "display:none" });
-      const syncPickKey = () => {
-        pickKey.style.display = kind === "llm" && isVertexEndpoint(endpoint.value) ? "" : "none";
-      };
-      pickKey.addEventListener("click", () => keyFile.click());
-      keyFile.addEventListener("change", async () => {
-        const file = keyFile.files?.[0];
-        keyFile.value = "";
-        if (!file) return;
-        let text2;
-        try {
-          text2 = (await file.text()).trim();
-        } catch (error) {
-          return say(msg, errorText(lang, error), "err");
-        }
-        const project = serviceAccountProject(text2);
-        if (!project) return say(msg, L("model.key_file_bad"), "err");
-        const vertexModel = presets.find((p) => p.url === VERTEX_URL)?.model;
-        key.value = text2;
-        endpoint.value = endpointForKey(endpoint.value, text2);
-        preset.value = String(presetIndex(presets, endpoint.value));
-        if (!model.value.trim().startsWith("google/") && vertexModel) model.value = vertexModel;
-        update();
-        say(msg, L("model.key_file_ok", { project }), "ok");
-        load.click();
-      });
-      preset.addEventListener("change", () => {
-        const p = presets[Number(preset.value)];
-        if (p.url !== "custom") endpoint.value = fillProject(presetUrl(p.url, install), key.value);
-        if (p.model) model.value = p.model;
-        if (!p.url) model.value = "";
-        say(msg, p.hint ? L(p.hint) : p.url.includes("{project}") ? L("model.vertex_hint") : "");
-        onPreset?.(p);
-        syncPickKey();
-        update();
-      });
-      endpoint.addEventListener("input", syncPickKey);
-      key.addEventListener("input", () => {
-        endpoint.value = fillProject(endpoint.value, key.value);
-      });
-      list.addEventListener("change", () => {
-        model.value = list.value;
-        update();
-      });
-      load.addEventListener("click", async () => {
-        say(msg, L("model.loading"));
-        try {
-          const r = await deps.api(
-            "POST",
-            "/v1/config/models",
-            { kind, url: endpoint.value.trim(), api_key: key.value.trim() || void 0 }
-          );
-          if (!r.ok) return say(msg, L("model.list_failed", { e: r.error ?? "" }), "err");
-          list.replaceChildren(
-            el("option", { value: "", text: L("model.pick", { n: r.models.length }) }),
-            ...r.models.map((m) => el("option", { value: m, text: m }))
-          );
-          list.style.display = "";
-          say(msg, L("model.found", { n: r.models.length }), "ok");
-        } catch (error) {
-          say(msg, errorText(lang, error), "err");
-        }
-      });
-      test.addEventListener("click", async () => {
-        const more = extra ? extra.test() : {};
-        if (!more) return say(msg, L("extra.invalid"), "err");
-        test.disabled = true;
-        say(msg, L("model.testing"));
-        try {
-          const r = await deps.api(
-            "POST",
-            "/v1/config/test",
-            { kind, url: endpoint.value.trim(), model: model.value.trim(), api_key: key.value.trim() || void 0, ...more }
-          );
-          say(msg, r.ok ? L("model.test_ok", { ms: r.ms }) + (r.dimensions ? L("model.dims", { n: r.dimensions }) : "") : L("model.test_failed", { e: r.error ?? "" }), r.ok ? "ok" : "err");
-        } catch (error) {
-          say(msg, errorText(lang, error), "err");
-        } finally {
-          test.disabled = false;
-        }
-      });
-      settingsView.append(el(
-        "div",
-        { class: "card" },
-        el("h2", { text: L(title2) }),
-        el("p", { class: "sub", text: L(sub) }),
-        field(L("model.provider"), preset),
-        field(L("model.endpoint"), endpoint),
-        field(L("model.model"), model),
-        list,
-        field(L("model.key"), key),
-        ...extra?.nodes ?? [],
-        el("div", { class: "btns" }, pickKey, load, test),
-        keyFile,
-        msg
-      ));
-      return {
-        values: () => ({ url: endpoint.value, model: model.value, key: key.value }),
-        fill(cfg) {
-          preset.value = String(presetIndex(presets, cfg.url));
-          endpoint.value = cfg.url;
-          model.value = cfg.model;
-          key.value = "";
-          key.placeholder = L(cfg.api_key_set ? "model.key_saved" : "model.key_placeholder");
-          syncPickKey();
-        }
-      };
-    }
-    let extraKnown = false;
-    const extraText = el("textarea", {
-      rows: 4,
-      spellcheck: "false",
-      placeholder: "{}",
-      style: "min-height:96px",
-      "aria-label": L("extra.body")
-    });
-    const extraErr = el("div", { class: "msg err", text: L("extra.invalid"), style: "display:none" });
-    const effortCustom = el("option", { value: "custom", text: L("extra.custom") });
-    const effort = el(
-      "select",
-      { "aria-label": L("extra.effort") },
-      el("option", { value: "", text: "\u2014" }),
-      ...EFFORTS.map((e) => el("option", { value: e, text: e }))
-    );
-    const effortRow = el("div", {}, field(L("extra.effort"), effort), el("p", { class: "sub", text: L("extra.effort_sub") }));
-    const noTemp = el("input", { type: "checkbox" });
-    const extraBox = el(
-      "div",
-      { style: "display:none" },
-      field(L("extra.body"), extraText),
-      extraErr,
-      el("p", { class: "sub", text: L("extra.body_sub") }),
-      effortRow,
-      el("div", { class: "check" }, noTemp, el("span", { text: L("extra.no_temp") })),
-      el("p", { class: "sub", text: L("extra.no_temp_sub") })
-    );
-    const writeEffort = () => {
-      if (effort.value !== "custom") extraText.value = withEffort(extraText.value, effort.value || null);
-    };
-    effort.addEventListener("input", writeEffort);
-    effort.addEventListener("change", writeEffort);
-    function syncExtra() {
-      extraBox.style.display = extraKnown ? "" : "none";
-      effortRow.style.display = isOpenRouter(llm.values().url) ? "" : "none";
-      const s = effortOf(extraText.value);
-      if (s.state === "custom") effort.append(effortCustom);
-      else effortCustom.remove();
-      effort.value = s.state === "value" ? s.effort : s.state === "custom" ? "custom" : "";
-      effort.disabled = s.state === "invalid";
-      extraErr.style.display = s.state === "invalid" ? "" : "none";
-    }
-    const extraValues = () => extraKnown ? { extra: extraText.value, noTemp: noTemp.checked } : {};
-    const llm = modelSection("llm", "llm.title", "llm.sub", LLM_PRESETS, void 0, { nodes: [extraBox], test: () => {
-      if (!extraKnown) return {};
-      const body = bodyOf(extraText.value);
-      return body && { extra_body: body, no_temperature: noTemp.checked };
-    } });
-    const emb = modelSection(
-      "embeddings",
-      "emb.title",
-      "emb.sub",
-      EMBED_PRESETS,
-      (p) => {
-        if (p.minSim !== void 0) minSim.value = String(p.minSim);
-      }
-    );
-    let rerankKnown = false;
-    const rerankUrl = el("input", { placeholder: "https://\u2026/v1", spellcheck: "false" });
-    const rerankModel = el("input", { placeholder: L("rerank.model_placeholder"), spellcheck: "false" });
-    const rerankKey = el("input", { type: "password", placeholder: L("model.key_placeholder"), autocomplete: "off" });
-    const rerankTimeout = el("input", { type: "number", min: MIN_RERANK_TIMEOUT_MS, max: MAX_RERANK_TIMEOUT_MS, step: 50 });
-    const rerankDot = el("span", { class: "dot" });
-    const rerankStateText = el("span", { text: L("rerank.off") });
-    const rerankState = el("div", { class: "line muted" }, rerankDot, rerankStateText);
-    const rerankCard = el(
-      "div",
-      { class: "card", style: "display:none" },
-      el("h2", { text: L("rerank.title") }),
-      rerankState,
-      el("p", { class: "sub", text: L("rerank.sub") }),
-      field(L("rerank.url"), rerankUrl),
-      field(L("model.model"), rerankModel),
-      field(L("model.key"), rerankKey),
-      field(L("rerank.timeout"), rerankTimeout)
-    );
-    settingsView.append(rerankCard);
-    const rerank = {
-      values: () => ({ url: rerankUrl.value, model: rerankModel.value, key: rerankKey.value, timeout: rerankTimeout.value }),
-      fill(cfg) {
-        rerankKnown = Boolean(cfg);
-        if (cfg) {
-          rerankUrl.value = cfg.url;
-          rerankModel.value = cfg.model;
-          rerankKey.value = "";
-          rerankKey.placeholder = L(cfg.key_set ? "model.key_saved" : "model.key_placeholder");
-          rerankTimeout.value = String(cfg.timeout_ms);
-          rerankState.className = cfg.configured ? "line ok" : "line muted";
-          rerankDot.className = cfg.configured ? "dot ok" : "dot";
-          rerankStateText.textContent = L(cfg.configured ? "rerank.on" : "rerank.off");
-        } else {
-          rerankUrl.value = "";
-          rerankModel.value = "";
-          rerankKey.value = "";
-          rerankKey.placeholder = L("model.key_placeholder");
-          rerankTimeout.value = "";
-          rerankState.className = "line muted";
-          rerankDot.className = "dot";
-          rerankStateText.textContent = L("rerank.off");
-        }
-        rerankCard.style.display = rerankKnown && (!viewsOn || currentGroup === "models") ? "" : "none";
-      }
-    };
-    const threshold = el("input", { type: "number", step: 0.05, min: 0.05, max: 1 });
-    const minSim = el("input", { type: "number", step: 0.01, min: 0, max: 1 });
-    const embedWait = el("input", { type: "number", step: 100, min: 100, max: 5e3 });
-    const topK = el("input", { type: "number", min: 0, max: 20 });
-    const factsLimit = el("input", { type: "number", min: 0, max: 30 });
-    const backfill = el("input", { type: "number", min: 0, max: 5e3 });
-    const summaries = el("input", { type: "checkbox" });
-    const canonFacts = el("input", { type: "checkbox" });
-    const pinAt = el("input", { type: "checkbox", disabled: true });
-    let pinAtKnown = false;
-    const extractOnOutput = el("input", { type: "checkbox", disabled: true });
-    let extractOnOutputKnown = false;
-    const embedChunks = el("input", {
-      type: "number",
-      min: MIN_EMBED_MAX_CHUNKS,
-      max: MAX_EMBED_MAX_CHUNKS,
-      step: 1,
-      disabled: true
-    });
-    let embedChunksKnown = false;
-    const embedChunksHint = el("p", { class: "sub" });
-    const showEmbedChunks = () => {
-      const chars = embedChunkChars(embedChunks.value);
-      embedChunksHint.textContent = !embedChunksKnown ? L("tune.embed_chunks_fixed") : chars === null ? L("tune.embed_chunks_range", { min: MIN_EMBED_MAX_CHUNKS, max: MAX_EMBED_MAX_CHUNKS }) : L("tune.embed_chunks_hint", {
-        n: embedChunks.value.trim(),
-        chars: chars.toLocaleString("en-US"),
-        d: DEFAULT_EMBED_MAX_CHUNKS,
-        dchars: (DEFAULT_EMBED_MAX_CHUNKS * EMBED_CHUNK_CHARS).toLocaleString("en-US")
-      });
-    };
-    embedChunks.addEventListener("input", showEmbedChunks);
-    showEmbedChunks();
-    settingsView.append(el(
-      "div",
-      { class: "card" },
-      el("h2", { text: L("tune.title") }),
-      el("p", { class: "sub", text: L("tune.sub") }),
-      el(
-        "div",
-        { class: "row" },
-        field(L("tune.threshold"), threshold),
-        field(L("tune.min_sim"), minSim),
-        field(L("tune.embed_wait"), embedWait)
-      ),
-      el("p", { class: "sub", text: L("tune.embed_wait_hint") }),
-      el("div", { class: "row" }, field(L("tune.embed_chunks"), embedChunks)),
-      embedChunksHint,
-      el("div", { class: "row" }, field(L("tune.top_k"), topK), field(L("tune.facts"), factsLimit), field(L("tune.backfill"), backfill)),
-      el("div", { class: "check" }, summaries, el("span", { text: L("tune.summaries") })),
-      el("p", { class: "sub", text: L("tune.summaries_hint") }),
-      el("div", { class: "check" }, canonFacts, el("span", { text: L("tune.canon_facts") })),
-      el("p", { class: "sub", text: L("tune.canon_facts_hint") }),
-      el("div", { class: "check" }, extractOnOutput, el("span", { text: L("tune.extract_on_output") })),
-      el("p", { class: "sub", text: L("tune.extract_on_output_hint") }),
-      el("div", { class: "check" }, pinAt, el("span", { text: L("tune.pin_at") })),
-      el("p", { class: "sub", text: L("tune.pin_at_hint") })
-    ));
-    const trimOn = el("input", { type: "checkbox" });
-    const trimKeep = el("input", { type: "number", min: MIN_KEEP_RECENT_TURNS, max: MAX_KEEP_RECENT_TURNS, step: 1 });
-    trimKeep.value = String(DEFAULT_KEEP_RECENT_TURNS);
-    const trimWarn = el("div", { class: "warn", text: L("trimset.needs_summaries"), style: "display:none" });
-    const syncTrimWarn = () => {
-      trimWarn.style.display = trimOn.checked && !summaries.checked ? "" : "none";
-    };
-    settingsView.append(el(
-      "div",
-      { class: "card" },
-      el("h2", { text: L("trimset.title") }),
-      el("p", { class: "sub", text: L("trimset.sub") }),
-      el("div", { class: "check" }, trimOn, el("span", { text: L("trimset.on") })),
-      field(L("trimset.keep"), trimKeep),
-      trimWarn
-    ));
-    const rules = el("textarea", {
-      id: "nmos-parser-draft",
-      spellcheck: "false",
-      "aria-label": L("rules.draft"),
-      placeholder: L("rules.none")
-    });
-    const parserTarget = el("input", {
-      id: "nmos-parser-target",
-      list: "nmos-parser-cards",
-      "aria-label": L("rules.target"),
-      placeholder: L("rules.choose_target")
-    });
-    const parserCards = el("datalist", { id: "nmos-parser-cards" });
-    const parserActive = el("div", { id: "nmos-parser-active", class: "sub", style: "white-space:pre-line" });
-    const parserStored = el("pre", {});
-    const parserPreview = el("p", { id: "nmos-parser-preview", class: "sub" });
-    const parserMessage = el("div", { class: "msg", role: "status" });
-    const parserApply = el("button", { id: "nmos-parser-apply", text: L("rules.apply") });
-    const parserClear = el("button", { text: L("rules.prepare_disable") });
-    const parserFile = el("input", { id: "nmos-parser-file", type: "file", accept: ".json,application/json", style: "display:none" });
-    const parserPick = el("button", { text: L("rules.import") });
-    const parserPreset = el("select", { id: "nmos-parser-preset", "aria-label": L("rules.preset") });
-    const parserName = el("input", { id: "nmos-parser-name", "aria-label": L("rules.preset_name") });
-    const parserSavePreset = el("button", { id: "nmos-parser-save-preset", text: L("rules.save_preset") });
-    const parserRemovePreset = el("button", { id: "nmos-parser-remove-preset", text: L("rules.remove_preset") });
-    const example = el("button", { text: L("rules.example") });
-    let parserSupported = false;
-    let parserBusy = false;
-    let parserPresets = [];
-    let appliedDraft = "";
-    let appliedTarget = "";
-    const knownCards = /* @__PURE__ */ new Set();
-    const parserDirty = () => rules.value !== appliedDraft || parserTarget.value !== appliedTarget;
-    function updateParser() {
-      const parsed = parserDraft(rules.value);
-      const target = parserTarget.value.trim();
-      parserApply.disabled = parserBusy || !parserSupported || !target || !parsed.ok;
-      parserApply.textContent = L(parsed.ok && parsed.rules.length === 0 ? "rules.disable" : "rules.apply");
-      parserSavePreset.disabled = parserBusy || !parserSupported || !parserName.value.trim() || !parsed.ok;
-      parserRemovePreset.disabled = parserBusy || !parserSupported || !parserPreset.value;
-      parserPreview.textContent = !target ? L("rules.choose_target") : !parsed.ok ? L(parsed.error === "blank" ? "rules.blank" : parsed.error === "json" ? "rules.invalid_json" : "rules.invalid_shape") : L("rules.preview", { card: target, n: parsed.rules.length });
-      syncDirtyDots();
-    }
-    function fillParsers(cfg) {
-      parserSupported = cfg.parsers.spec !== void 0 && Array.isArray(cfg.parsers.presets);
-      const spec = cfg.parsers.spec ?? cfg.parsers.rules;
-      const bindings = parserBindings(spec);
-      const notes = bindings.cards.map(({ name, count: count3 }) => L("rules.binding", { card: name, n: count3 }));
-      if (bindings.unbound) notes.push(L("rules.unbound", { n: bindings.unbound }));
-      if (!notes.length) notes.push(L("rules.no_active"));
-      if (!parserSupported) notes.push(L("rules.upgrade"));
-      notes.push(...cfg.parsers.errors);
-      parserActive.textContent = notes.join("\n");
-      parserStored.textContent = JSON.stringify(spec ?? { rules: [] }, null, 2);
-      for (const { name } of bindings.cards) knownCards.add(name);
-      parserCards.replaceChildren(...[...knownCards].sort().map((name) => el("option", { value: name })));
-      parserPresets = cfg.parsers.presets ?? [];
-      const selected = parserPreset.value;
-      parserPreset.replaceChildren(
-        el("option", { value: "", text: L("rules.choose_preset") }),
-        ...parserPresets.map((p) => el("option", { value: p.name, text: p.name }))
-      );
-      parserPreset.value = parserPresets.some((p) => p.name === selected) ? selected : "";
-      updateParser();
-    }
-    parserPick.addEventListener("click", () => parserFile.click());
-    parserFile.addEventListener("change", async () => {
-      const file = parserFile.files?.[0];
-      parserFile.value = "";
-      if (!file) return;
-      try {
-        rules.value = await file.text();
-        parserPreset.value = "";
-        say(parserMessage, L("rules.loaded"));
-        updateParser();
-      } catch (error) {
-        say(parserMessage, errorText(lang, error), "err");
-      }
-    });
-    parserPreset.addEventListener("change", () => {
-      const chosen2 = parserPresets.find((p) => p.name === parserPreset.value);
-      if (chosen2) {
-        rules.value = JSON.stringify({ rules: chosen2.rules }, null, 2);
-        parserName.value = chosen2.name;
-      }
-      updateParser();
-    });
-    for (const control of [rules, parserTarget, parserName]) control.addEventListener("input", updateParser);
-    example.addEventListener("click", () => {
-      rules.value = JSON.stringify(PARSER_EXAMPLE, null, 2);
-      updateParser();
-    });
-    parserClear.addEventListener("click", () => {
-      rules.value = JSON.stringify({ rules: [] }, null, 2);
-      updateParser();
-    });
-    parserApply.addEventListener("click", async () => {
-      const parsed = parserDraft(rules.value);
-      const card = parserTarget.value.trim();
-      if (parserBusy || !parserSupported || !card || !parsed.ok) return;
-      const draft = rules.value;
-      const target = parserTarget.value;
-      parserBusy = true;
-      updateParser();
-      try {
-        const cfg = await deps.api("PUT", "/v1/parsers/card", { card, rules: parsed.rules });
-        fillParsers(cfg);
-        appliedDraft = draft;
-        appliedTarget = target;
-        say(parserMessage, L("rules.applied", { card, n: parsed.rules.length }), "ok");
-      } catch (error) {
-        say(parserMessage, errorText(lang, error), "err");
-      } finally {
-        parserBusy = false;
-        updateParser();
-      }
-    });
-    async function savePresets(next, selected) {
-      if (parserBusy || !parserSupported) return;
-      parserBusy = true;
-      updateParser();
-      try {
-        const cfg = await deps.api("PUT", "/v1/config", { parser_presets: next });
-        fillParsers(cfg);
-        parserPreset.value = selected;
-        say(parserMessage, L("rules.preset_saved"), "ok");
-      } catch (error) {
-        say(parserMessage, errorText(lang, error), "err");
-      } finally {
-        parserBusy = false;
-        updateParser();
-      }
-    }
-    parserSavePreset.addEventListener("click", () => {
-      const parsed = parserDraft(rules.value);
-      const name = parserName.value.trim();
-      if (!parsed.ok || !name) return;
-      void savePresets([...parserPresets.filter((p) => p.name !== name), { name, rules: presetRules(parsed.rules) }], name);
-    });
-    parserRemovePreset.addEventListener("click", () => {
-      const name = parserPreset.value;
-      if (name) void savePresets(parserPresets.filter((p) => p.name !== name), "");
-    });
-    settingsView.append(el(
-      "div",
-      { class: "card" },
-      el("h2", { text: L("rules.title") }),
-      el("p", { class: "sub", text: L("rules.where") }),
-      el(
-        "details",
-        {},
-        el("summary", { text: L("rules.all_cards") }),
-        parserActive,
-        el("details", {}, el("summary", { text: L("rules.stored") }), parserStored)
-      ),
-      el(
-        "details",
-        {},
-        el("summary", { text: L("rules.advanced") }),
-        el("p", { class: "sub", text: L("rules.scope") }),
-        field(L("rules.target"), parserTarget),
-        parserCards,
-        el("div", { class: "btns" }, parserPick, example),
-        parserFile,
-        field(L("rules.preset"), parserPreset),
-        field(L("rules.draft"), rules),
-        el("p", { class: "sub", text: L("rules.sub") }),
-        field(L("rules.preset_name"), parserName),
-        el("div", { class: "btns" }, parserSavePreset, parserRemovePreset),
-        parserPreview,
-        el("div", { class: "btns" }, parserApply, parserClear)
-      ),
-      parserMessage
-    ));
-    updateParser();
-    const exportEmbeddings = el("input", { type: "checkbox" });
-    const exportAll = el("button", { text: L("exp.all") });
-    const exportMsg = el("div", { class: "msg" });
-    exportAll.addEventListener("click", () => void exportTo(
-      exportAll,
-      exportMsg,
-      `/v1/archive${exportEmbeddings.checked ? "?embeddings=true" : ""}`,
-      "all"
-    ));
-    settingsView.append(el(
-      "div",
-      { class: "card", id: "nmos-backup" },
-      el("h2", { text: L("exp.title") }),
-      el("p", { class: "sub", text: L("exp.sub") }),
-      el("div", { class: "check" }, exportEmbeddings, el("span", { text: L("exp.embeddings") })),
-      el("div", { class: "btns" }, exportAll),
-      exportMsg
-    ));
-    const restoreFile = el("input", { type: "file", accept: ".zip,application/zip", style: "display:none" });
-    const restorePick = el("button", { text: L("rst.pick") });
-    const restoreMsg = el("div", { class: "msg" });
-    const restoreSummary = el("div", {});
-    const restoreGo = el("button", { text: L("rst.restore"), style: "display:none" });
-    const restoreCancel = el("button", { text: L("rst.cancel"), style: "display:none" });
-    let restoreId = null;
-    const restoreIdle = (id) => {
-      restoreId = id;
-      restorePick.disabled = false;
-      restoreGo.style.display = restoreCancel.style.display = id ? "" : "none";
-      restoreGo.disabled = restoreCancel.disabled = false;
-    };
-    restorePick.addEventListener("click", () => restoreFile.click());
-    restoreFile.addEventListener("change", async () => {
-      const file = restoreFile.files?.[0];
-      restoreFile.value = "";
-      if (!file) return;
-      restoreSummary.replaceChildren();
-      restoreIdle(null);
-      if (!globalThis.crypto?.subtle) return say(restoreMsg, L("rst.insecure"), "err");
-      restorePick.disabled = true;
-      try {
-        const up = await uploadArchive(deps.api, file, (sent, total) => say(restoreMsg, L("rst.uploading", {
-          pct: total ? Math.floor(sent / total * 100) : 100,
-          sent: (sent / 1048576).toFixed(1),
-          total: (total / 1048576).toFixed(1)
-        })));
-        say(restoreMsg, L("rst.checking"));
-        await deps.api("POST", `/v1/archive/uploads/${up.id}/check`, {});
-        const view2 = await waitFor(deps.api, up.id, ["checked", "refused"]);
-        if (view2.state === "refused" || !view2.summary) {
-          say(restoreMsg, L("rst.refused", { why: view2.detail ?? "" }), "err");
-          restoreIdle(null);
-          return;
-        }
-        showSummary(view2.summary);
-        const blocked = view2.summary.conversations.some((c) => c.here);
-        say(restoreMsg, blocked ? L("rst.blocked") : "", blocked ? "err" : "muted");
-        restoreIdle(up.id);
-        restoreGo.disabled = blocked;
-      } catch (error) {
-        say(restoreMsg, errorText(lang, error), "err");
-        restoreIdle(null);
-      }
-    });
-    function showSummary(s) {
-      const head = L("rst.summary", {
-        scope: L(s.scope === "install" ? "rst.scope_install" : "rst.scope_chats"),
-        n: s.conversations.length,
-        version: s.nmos_version ?? "?",
-        date: (s.created_at ?? "").slice(0, 10)
-      });
-      const list = el("ul", {}, ...s.conversations.map((c) => el("li", {
-        text: `${c.character ?? L("rst.no_character")} \u2014 ${c.chat ?? `${L("rst.no_chat")} (${c.host_chat_ref.slice(0, 8)})`}` + (c.here ? ` (${L("rst.here")})` : "")
-      })));
-      restoreSummary.replaceChildren(
-        el("p", { class: "sub", text: head }),
-        list,
-        ...s.settings_added.length ? [el("p", { class: "sub", text: L("rst.settings", {
-          keys: s.settings_added.map((x) => x.value !== void 0 ? `${x.key} = ${String(x.value)}` : x.key).join(", ")
-        }) })] : [],
-        ...s.migrations.length ? [el("p", { class: "sub", text: L("rst.migrations", { list: s.migrations.join(", ") }) })] : []
-      );
-    }
-    restoreGo.addEventListener("click", async () => {
-      const id = restoreId;
-      if (!id) return;
-      restoreGo.disabled = restoreCancel.disabled = restorePick.disabled = true;
-      say(restoreMsg, L("rst.restoring"));
-      try {
-        await deps.api("POST", `/v1/archive/uploads/${id}/restore`, {});
-        const view2 = await waitFor(deps.api, id, ["restored", "failed"]);
-        if (view2.state === "restored" && view2.result) {
-          say(restoreMsg, L("rst.done", { n: view2.result.conversations.length, jobs: view2.result.queued_jobs ?? 0 }) + (view2.detail ? ` ${view2.detail}` : ""), "ok");
-        } else {
-          say(restoreMsg, L("rst.failed", { why: view2.detail ?? "" }), "err");
-        }
-        restoreSummary.replaceChildren();
-      } catch (error) {
-        say(restoreMsg, errorText(lang, error), "err");
-      }
-      restoreIdle(null);
-    });
-    restoreCancel.addEventListener("click", async () => {
-      const id = restoreId;
-      restoreIdle(null);
-      restoreSummary.replaceChildren();
-      say(restoreMsg, "");
-      if (id) await deps.api("DELETE", `/v1/archive/uploads/${id}`).catch(() => void 0);
-    });
-    settingsView.append(el(
-      "div",
-      { class: "card" },
-      el("h2", { text: L("rst.title") }),
-      el("p", { class: "sub", text: L("rst.sub") }),
-      el("div", { class: "btns" }, restorePick, restoreGo, restoreCancel),
-      restoreFile,
-      restoreSummary,
-      restoreMsg
-    ));
-    let orphanRows = [];
-    let orphanSelected = /* @__PURE__ */ new Set();
-    let orphanArmed = false;
-    let orphanBusy = false;
-    let orphanTotalHost = 0;
-    let orphanMatchedActive = 0;
-    const orphanScan = el("button", { text: L("orph.scan") });
-    const orphanSummary = el("p", { class: "sub", style: "display:none;margin-top:12px" });
-    const orphanSelectAll = el("input", { type: "checkbox", class: "orph-select-all" });
-    const orphanCount = el("span", { class: "muted", style: "font-size:13px" });
-    const orphanHead = el(
-      "div",
-      { class: "orph-head", style: "display:none" },
-      el("label", { class: "orph-all" }, orphanSelectAll, el("span", { text: L("orph.select_all") })),
-      orphanCount
-    );
-    const orphanList = el("div", { class: "orph-list", style: "display:none" });
-    const orphanBanner = el("div", { class: "orph-banner", style: "display:none" });
-    const orphanDelete = el("button", {
-      class: "danger",
-      style: "display:none",
-      disabled: true,
-      text: L("orph.delete", { n: 0 })
-    });
-    const orphanMsg = el("div", { class: "msg" });
-    const formatCarryTargetList = (targets) => targets.map((tg) => {
-      const name = orphanLabel(tg, L("orph.unnamed"));
-      return tg.target_missing ? L("orph.carry_target_missing", { name }) : name;
-    }).join(", ");
-    function syncOrphanControls() {
-      const sum = selectionSummary(orphanRows, orphanSelected);
-      const hasRows = sum.totalCount > 0;
-      orphanHead.style.display = hasRows ? "" : "none";
-      orphanList.style.display = hasRows ? "" : "none";
-      orphanDelete.style.display = hasRows ? "" : "none";
-      if (!hasRows) {
-        orphanBanner.style.display = "none";
-        orphanSelectAll.checked = false;
-        orphanSelectAll.indeterminate = false;
-        orphanDelete.disabled = true;
-        return;
-      }
-      orphanSelectAll.checked = sum.allSelected;
-      orphanSelectAll.indeterminate = sum.indeterminate;
-      orphanSelectAll.disabled = orphanBusy;
-      orphanCount.textContent = L("orph.selected_count", { n: sum.selectedCount, total: sum.totalCount });
-      if (sum.activeCarryTargets.length > 0) {
-        orphanBanner.textContent = L("orph.carry_banner", {
-          n: sum.activeCarryTargets.length,
-          targets: formatCarryTargetList(sum.activeCarryTargets)
-        });
-        orphanBanner.style.display = "";
-      } else {
-        orphanBanner.style.display = "none";
-      }
-      orphanDelete.disabled = orphanBusy || sum.selectedCount === 0;
-      orphanDelete.textContent = orphanArmed ? L("orph.delete_confirm", { n: sum.selectedCount }) : L("orph.delete", { n: sum.selectedCount });
-    }
-    function disarmOrphan() {
-      if (!orphanArmed) return;
-      orphanArmed = false;
-      say(orphanMsg, "");
-    }
-    function renderOrphanList() {
-      orphanList.replaceChildren(...orphanRows.map((row) => {
-        const box = el("input", { type: "checkbox", "data-orph-id": row.id });
-        box.checked = orphanSelected.has(row.id);
-        box.disabled = orphanBusy;
-        box.addEventListener("change", () => {
-          if (box.checked) orphanSelected.add(row.id);
-          else orphanSelected.delete(row.id);
-          disarmOrphan();
-          syncOrphanControls();
-        });
-        const metaBits = [row.messages > 0 ? L("orph.msgs", { n: row.messages }) : L("orph.stub")];
-        const when = formatOrphanDate(row.last_retrieval || row.created_at);
-        if (when) metaBits.push(L(row.last_retrieval ? "orph.last_used" : "orph.created", { when }));
-        const bodyChildren = [
-          el("span", { class: "orph-title", text: orphanLabel(row, L("orph.unnamed")) }),
-          el("span", { class: "orph-meta", text: metaBits.join(" \xB7 ") })
-        ];
-        if (row.carried_by.length > 0) {
-          bodyChildren.push(el("span", {
-            class: "orph-carry-warn",
-            text: L("orph.carry_badge", { targets: formatCarryTargetList(row.carried_by) })
-          }));
-        }
-        const hasCarry = row.carried_by.length > 0;
-        return el(
-          "label",
-          { class: `orph-row${hasCarry ? " has-carry" : ""}` },
-          box,
-          el("span", { class: "orph-row-body" }, ...bodyChildren)
-        );
-      }));
-      syncOrphanControls();
-    }
-    orphanSelectAll.addEventListener("change", () => {
-      if (orphanSelectAll.checked) orphanSelected = new Set(orphanRows.map((r) => r.id));
-      else orphanSelected.clear();
-      for (const box of Array.from(orphanList.querySelectorAll("input[data-orph-id]"))) {
-        box.checked = orphanSelectAll.checked;
-      }
-      disarmOrphan();
-      syncOrphanControls();
-    });
-    orphanScan.addEventListener("click", async () => {
-      if (orphanBusy) return;
-      orphanBusy = true;
-      orphanArmed = false;
-      orphanRows = [];
-      orphanSelected = /* @__PURE__ */ new Set();
-      orphanSummary.style.display = "none";
-      orphanScan.disabled = true;
-      renderOrphanList();
-      say(orphanMsg, L("orph.scanning"));
-      try {
-        const scan = deps.scanHostChats ? await deps.scanHostChats() : { ok: false, reason: "unsupported" };
-        if (!scan.ok) {
-          const key = scan.reason === "denied" ? "orph.err_denied" : scan.reason === "invalid" ? "orph.err_invalid" : "orph.err_unsupported";
-          say(orphanMsg, L(key), "err");
-          return;
-        }
-        if (scan.chatIds.length === 0) {
-          say(orphanMsg, L("orph.err_empty_host"), "warn");
-          return;
-        }
-        const preview = await deps.api(
-          "POST",
-          "/v1/conversations/orphans/preview",
-          { host: "pocketrisu", active_chat_refs: scan.chatIds },
-          3e4
-        );
-        if (!preview.orphans.length) {
-          say(orphanMsg, L("orph.none", { matched: preview.matched_active, total: preview.total_host_conversations }), "ok");
-          return;
-        }
-        orphanRows = preview.orphans;
-        orphanSelected = /* @__PURE__ */ new Set();
-        orphanTotalHost = preview.total_host_conversations;
-        orphanMatchedActive = preview.matched_active;
-        orphanSummary.textContent = L("orph.summary", {
-          total: orphanTotalHost,
-          n: orphanRows.length,
-          matched: orphanMatchedActive
-        });
-        orphanSummary.style.display = "";
-        say(orphanMsg, "");
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
-        say(orphanMsg, /-> HTTP (?:404|405)\b/.test(msg) ? L("orph.no_sidecar") : errorText(lang, error), "err");
-      } finally {
-        orphanBusy = false;
-        orphanScan.disabled = false;
-        renderOrphanList();
-      }
-    });
-    orphanDelete.addEventListener("click", async () => {
-      if (orphanBusy) return;
-      const sum = selectionSummary(orphanRows, orphanSelected);
-      if (sum.selectedCount === 0) return;
-      if (!orphanArmed) {
-        orphanArmed = true;
-        syncOrphanControls();
-        say(orphanMsg, sum.activeCarryTargets.length > 0 ? L("orph.delete_warn_carry", { n: sum.selectedCount, m: sum.totalMessages, c: sum.activeCarryTargets.length }) : L("orph.delete_warn", { n: sum.selectedCount, m: sum.totalMessages }), "err");
-        return;
-      }
-      orphanArmed = false;
-      orphanBusy = true;
-      orphanScan.disabled = true;
-      renderOrphanList();
-      say(orphanMsg, L("orph.deleting"));
-      const removed = /* @__PURE__ */ new Set();
-      let deletedConvs = 0;
-      let deletedMsgs = 0;
-      let deletedCarry = 0;
-      try {
-        for (const batch of chunkIds(Array.from(orphanSelected))) {
-          const res = await deps.api("POST", "/v1/conversations/delete-batch", { ids: batch }, 12e4);
-          for (const item of res.deleted ?? []) removed.add(item.id);
-          for (const id of res.not_found ?? []) removed.add(id);
-          deletedConvs += res.totals?.conversations ?? (res.deleted?.length ?? 0);
-          deletedMsgs += res.totals?.messages ?? 0;
-          deletedCarry += res.totals?.carry_links ?? 0;
-        }
-        say(orphanMsg, deletedCarry > 0 ? L("orph.done_carry", { n: deletedConvs, m: deletedMsgs, c: deletedCarry }) : L("orph.done", { n: deletedConvs, m: deletedMsgs }), "ok");
-      } catch (error) {
-        say(orphanMsg, errorText(lang, error), "err");
-      } finally {
-        if (removed.size > 0) {
-          orphanRows = orphanRows.filter((r) => !removed.has(r.id)).map((r) => ({ ...r, carried_by: r.carried_by.filter((t2) => !removed.has(t2.id)) }));
-          orphanTotalHost = Math.max(orphanMatchedActive + orphanRows.length, orphanTotalHost - deletedConvs);
-          for (const id of removed) orphanSelected.delete(id);
-          knownChats = knownChats.filter((c) => !removed.has(c.id));
-          if (activeChatId && removed.has(activeChatId)) {
-            activeChatId = null;
-            activeChatName = "";
-            updateChatLabel();
-          }
-          if (hubConversation && removed.has(hubConversation)) hubConversation = null;
-          if (hostConversationId && removed.has(hostConversationId)) hostConversationId = null;
-          visited.length = 0;
-          if (!orphanRows.length) {
-            orphanSummary.style.display = "none";
-          } else {
-            orphanSummary.textContent = L("orph.summary", {
-              total: orphanTotalHost,
-              n: orphanRows.length,
-              matched: orphanMatchedActive
-            });
-          }
-        }
-        orphanBusy = false;
-        orphanScan.disabled = false;
-        renderOrphanList();
-      }
-    });
-    settingsView.append(el(
-      "div",
-      { class: "card", id: "nmos-orphans" },
-      el("h2", { text: L("orph.title") }),
-      el("p", { class: "sub", text: L("orph.sub") }),
-      el("div", { class: "btns" }, orphanScan),
-      orphanSummary,
-      orphanHead,
-      orphanList,
-      orphanBanner,
-      el("div", { class: "btns" }, orphanDelete),
-      orphanMsg
-    ));
-    const barText = el("span", { class: "text muted" });
-    const revert = el("button", { text: L("revert") });
-    const save = el("button", { class: "primary", text: L("save") });
-    const bar = el("div", { class: "bar" }, barText, revert, save);
-    root.append(bar);
-    function values() {
-      return {
-        conn: {
-          url: url.value,
-          route: route.value,
-          enabled: enabled.checked,
-          reserved: reserved.value,
-          deadline: deadline.value,
-          token: token.value
-        },
-        llm: { ...llm.values(), ...extraValues() },
-        emb: emb.values(),
-        rerank: rerank.values(),
-        tune: {
-          threshold: threshold.value,
-          minSim: minSim.value,
-          embedWait: embedWait.value,
-          topK: topK.value,
-          facts: factsLimit.value,
-          backfill: backfill.value,
-          summaries: summaries.checked,
-          canonFacts: canonFacts.checked,
-          pinAt: pinAt.checked,
-          embedChunks: embedChunks.value,
-          extractOnOutput: extractOnOutput.checked
-        },
-        trim: { on: trimOn.checked, keep: trimKeep.value }
-      };
-    }
-    let baseline = values();
-    let closing = false;
-    const dirty = () => dirtySections(baseline, values());
-    const SECTION_TO_GROUP = {
-      conn: "connection",
-      llm: "models",
-      emb: "models",
-      rerank: "models",
-      tune: "memory",
-      trim: "memory"
-    };
-    let activeModalCancel = null;
-    let workerAutoOn = false;
-    let workerAutoTimer = null;
-    function stopWorkerAuto() {
-      if (workerAutoTimer !== null) {
-        clearInterval(workerAutoTimer);
-        workerAutoTimer = null;
-      }
-    }
-    function syncDirtyDots() {
-      if (!dirtyReady) return;
-      const groups = new Set(dirty().map((s) => SECTION_TO_GROUP[s]));
-      if (parserDirty()) groups.add("rules");
-      for (const btn of Array.from(groupList.querySelectorAll("button[data-group]"))) {
-        const dot = btn.querySelector(".dirty-dot");
-        if (dot) dot.style.display = groups.has(btn.dataset.group) ? "" : "none";
-      }
-      for (const dot of settingsDirtyDots) dot.style.display = groups.size ? "" : "none";
-    }
-    function update(message) {
-      const d = dirty();
-      syncTrimWarn();
-      syncExtra();
-      syncDirtyDots();
-      save.disabled = d.length === 0;
-      revert.disabled = d.length === 0;
-      if (message) say(barText, message.text, message.kind);
-      else if (d.length) say(barText, L("unsaved", { s: d.map((s) => L(SECTION_TITLE[s])).join(", ") }), "warn");
-      else say(barText, "", "muted");
-    }
-    settingsView.addEventListener("input", () => update());
-    settingsView.addEventListener("change", () => update());
-    async function loadConn() {
-      url.value = await deps.getArg("sidecar_url") || "http://127.0.0.1:8790";
-      route.value = await deps.getArg("route") || "auto";
-      enabled.checked = Number(await deps.getArg("disabled")) !== 1;
-      reserved.value = String(Number(await deps.getArg("reserved_memory_tokens")) || DEFAULT_RESERVED_TOKENS);
-      deadline.value = String(Number(await deps.getArg("deadline_ms")) || DEFAULT_DEADLINE_MS);
-      token.value = await deps.getArg("auth_token") || "";
-      hudBox.checked = Number(await deps.getArg("hud")) === 1;
-    }
-    async function loadTrim() {
-      const stored = trimArgs({
-        on: Number(await deps.getArg("trim_old_turns")) === 1,
-        keep: String(await deps.getArg("keep_recent_turns") ?? "")
-      });
-      trimOn.checked = stored.trim_old_turns === 1;
-      trimKeep.value = String(stored.keep_recent_turns);
-    }
-    function fillServer(cfg) {
-      install = cfg.install ?? null;
-      llm.fill(cfg.llm);
-      emb.fill(cfg.embeddings);
-      rerank.fill(cfg.rerank);
-      extraKnown = typeof cfg.llm.extra_body === "object" && cfg.llm.extra_body !== null;
-      extraText.value = extraKnown ? showBody(cfg.llm.extra_body) : "";
-      noTemp.checked = cfg.llm.no_temperature === true;
-      threshold.value = String(cfg.recall.threshold);
-      minSim.value = String(cfg.recall.vector_min_sim);
-      embedWait.value = cfg.recall.embed_timeout_ms === void 0 ? "" : String(cfg.recall.embed_timeout_ms);
-      embedWait.disabled = cfg.recall.embed_timeout_ms === void 0;
-      topK.value = String(cfg.recall.top_k);
-      factsLimit.value = String(cfg.recall.facts_limit);
-      backfill.value = String(cfg.extraction.backfill);
-      summaries.checked = cfg.extraction.summaries !== false;
-      canonFacts.checked = cfg.extraction.canon_facts !== false;
-      pinAtKnown = typeof cfg.recall.pin_at_mentions === "boolean";
-      pinAt.checked = cfg.recall.pin_at_mentions === true;
-      pinAt.disabled = !pinAtKnown;
-      embedChunksKnown = typeof cfg.embeddings.max_chunks === "number";
-      embedChunks.value = embedChunksKnown ? String(cfg.embeddings.max_chunks) : "";
-      embedChunks.disabled = !embedChunksKnown;
-      extractOnOutputKnown = typeof cfg.extraction.on_output === "boolean";
-      extractOnOutput.checked = cfg.extraction.on_output === true;
-      extractOnOutput.disabled = !extractOnOutputKnown;
-      showEmbedChunks();
-      fillParsers(cfg);
-    }
-    async function loadAll() {
-      await loadConn();
-      await loadTrim();
-      try {
-        fillServer(await deps.api("GET", "/v1/config", void 0, 5e3));
-      } catch {
-      }
-      baseline = values();
-      update();
-      void deps.api("GET", "/v1/conversations?host=pocketrisu", void 0, 5e3).then((chats) => {
-        if (!Array.isArray(chats)) return;
-        for (const c of chats) if (c.host_character_name?.trim()) knownCards.add(c.host_character_name.trim());
-        parserCards.replaceChildren(...[...knownCards].sort().map((name) => el("option", { value: name })));
-      }).catch(() => {
-      });
-    }
-    const jobsOf = (q) => Object.values(q ?? {}).reduce((a, b) => a + b, 0);
-    function askModelChange(p, turns) {
-      return new Promise((resolve) => {
-        const name = `nmos-model-change-${Date.now()}`;
-        const carry = el("input", { type: "radio", name, value: "continue" });
-        const redo = el("input", { type: "radio", name, value: "recent" });
-        const canon = el("input", { type: "checkbox" });
-        carry.checked = true;
-        const extra = Math.max(0, (p.queued.canon?.canon ?? 0) - (p.queued.continue?.canon ?? 0));
-        const go2 = el("button", { class: "primary", text: L("save") });
-        const back = el("button", { text: L("cancel") });
-        const done = (answer) => {
-          activeModalCancel = null;
-          bar.classList.remove("modal-open");
-          bar.replaceChildren(barText, revert, save);
-          resolve(answer);
-        };
-        activeModalCancel = () => done(null);
-        go2.addEventListener("click", () => done({ mode: redo.checked ? "recent" : "continue", canon: canon.checked }));
-        back.addEventListener("click", () => done(null));
-        bar.classList.add("modal-open");
-        bar.replaceChildren(el(
-          "div",
-          { class: "model-change" },
-          el("h2", { text: L("mc.title") }),
-          el("p", { class: "sub", text: L("mc.sub") }),
-          el("label", { class: "check" }, carry, el("span", { text: L("mc.continue", { n: jobsOf(p.queued.continue) }) })),
-          el("label", { class: "check" }, redo, el("span", { text: L("mc.recent", { t: turns, n: jobsOf(p.queued.recent) }) })),
-          el("label", { class: "check" }, canon, el("span", { text: L("mc.canon", { n: extra }) })),
-          el("div", { class: "btns" }, back, go2)
-        ));
-      });
-    }
-    async function saveAll() {
-      const d = dirty();
-      if (!d.length) {
-        update({ text: L("no_changes"), kind: "muted" });
-        return true;
-      }
-      if (extraKnown && !bodyOf(extraText.value)) {
-        update({ text: L("extra.invalid"), kind: "err" });
-        return false;
-      }
-      save.disabled = true;
-      say(barText, L("saving"));
-      const v = values();
-      let connSaved = 0;
-      let connTotal = 0;
-      let connComplete = !d.includes("conn");
-      let trimComplete = !d.includes("trim");
-      try {
-        if (d.includes("trim")) {
-          const args = trimArgs(v.trim);
-          await deps.setArg("trim_old_turns", args.trim_old_turns);
-          await deps.setArg("keep_recent_turns", args.keep_recent_turns);
-          trimComplete = true;
-          trimKeep.value = String(args.keep_recent_turns);
-          baseline = { ...baseline, trim: values().trim };
-          if (d.length === 1) {
-            update({ text: L("saved"), kind: "ok" });
-            return true;
-          }
-        }
-        if (d.includes("conn")) {
-          parserSupported = false;
-          updateParser();
-          const args = connArgs(v.conn);
-          connTotal = Object.keys(args).length;
-          for (const [k, value] of Object.entries(args)) {
-            await deps.setArg(k, value);
-            connSaved += 1;
-          }
-          connComplete = true;
-          reserved.value = String(args.reserved_memory_tokens);
-          deadline.value = String(args.deadline_ms);
-          baseline = { ...baseline, conn: values().conn };
-        }
-        const body = configBody(d, v, {
-          pinAt: pinAtKnown,
-          rerank: rerankKnown,
-          embedChunks: embedChunksKnown,
-          extractOnOutput: extractOnOutputKnown
-        }, baseline);
-        const tight = (d.includes("tune") || d.includes("conn")) && embedWaitTooLong(v.tune.embedWait, v.conn.deadline) ? ` ${L("tune.embed_wait_tight", { w: v.tune.embedWait.trim(), d: v.conn.deadline.trim() || String(DEFAULT_DEADLINE_MS) })}` : "";
-        if (!Object.keys(body).length) {
-          fillServer(await deps.api("GET", "/v1/config", void 0, 5e3));
-          baseline = values();
-          update({ text: L("saved") + tight, kind: tight ? "warn" : "ok" });
-          return true;
-        }
-        const modelChanged = d.includes("llm") && modelChange(baseline, v);
-        if (modelChanged) {
-          const p = await deps.api("POST", "/v1/config/preview", body, 1e4).catch(() => null);
-          if (p?.model_change) {
-            const answer = await askModelChange(p, v.tune.backfill.trim() || backfill.value);
-            if (!answer) {
-              update({ text: L("mc.cancelled"), kind: "muted" });
-              return false;
-            }
-            body.on_model_change = answer;
-          }
-        }
-        const r = await deps.api("PUT", "/v1/config", body);
-        fillServer(r);
-        baseline = values();
-        const parts = [r.queued_jobs ? L("saved_queued", { n: r.queued_jobs }) : L("saved")];
-        if (r.queued_jobs) deps.hud.background();
-        update({ text: parts.join(" ") + tight, kind: tight ? "warn" : "ok" });
-        return true;
-      } catch (error) {
-        const text2 = errorText(lang, error);
-        update({ text: !trimComplete ? text2 : !connComplete ? L("conn_save_failed", { n: connSaved, total: connTotal, e: text2 }) : d.includes("conn") ? L("conn_saved_server_failed", { e: text2 }) : text2, kind: "err" });
-        return false;
-      }
-    }
-    save.addEventListener("click", () => void saveAll());
-    revert.addEventListener("click", () => void loadAll());
     let onDocClick = null;
     let onDocKey = null;
     function cleanupPanel() {
-      window.clearTimeout(armTimer);
-      stopWorkerAuto();
-      clearNotesTimer();
-      hideToast();
-      activeModalCancel = null;
+      chatCards.cleanup();
+      notes.clearTimer();
+      settings.clearModalCancel();
       if (onDocClick) document.removeEventListener("click", onDocClick);
       if (onDocKey) document.removeEventListener("keydown", onDocKey);
-      closers.clear();
-      bulkGroups.clear();
-      picked.clear();
-      bulkPicked.clear();
-      inspectorTabCtrl = null;
+      repairs.cleanup();
+      inspector.resetTabCtrl();
       knownChats = [];
       lastMeta = null;
     }
@@ -9525,36 +10398,35 @@ html,body{margin:0;background:${PALETTE.bg}}
     }
     close.addEventListener("click", () => {
       if (closing) return;
-      if (!dirty().length && !parserDirty()) return shut();
+      if (!settings.dirty().length && !settings.parserDirty()) return shut();
       closing = true;
       const saveClose = el("button", { class: "primary", text: L("save_and_close") });
       const discard = el("button", { text: L("discard_and_close") });
       const cancel = el("button", { text: L("cancel") });
-      const restore2 = (refresh = true) => {
+      const restore = (refresh = true) => {
         closing = false;
-        bar.replaceChildren(barText, revert, save);
-        if (refresh) update();
+        settings.restoreBar(refresh);
       };
       saveClose.addEventListener("click", async () => {
         saveClose.disabled = true;
-        if (await saveAll()) shut();
-        else restore2(false);
+        if (await settings.saveAll()) shut();
+        else restore(false);
       });
       discard.addEventListener("click", shut);
-      cancel.addEventListener("click", () => restore2());
+      cancel.addEventListener("click", () => restore());
       select("settings");
-      bar.replaceChildren(
-        el("span", { class: "text warn", text: L(parserDirty() ? "rules.close_draft" : "close_unsaved") }),
+      settings.bar.replaceChildren(
+        el("span", { class: "text warn", text: L(settings.parserDirty() ? "rules.close_draft" : "close_unsaved") }),
         cancel,
         discard,
-        ...parserDirty() ? [] : [saveClose]
+        ...settings.parserDirty() ? [] : [saveClose]
       );
     });
     language.addEventListener("change", async () => {
-      if (dirty().length || parserDirty()) {
+      if (settings.dirty().length || settings.parserDirty()) {
         language.value = lang;
         select("settings");
-        update({ text: L("lang_unsaved"), kind: "warn" });
+        settings.update({ text: L("lang_unsaved"), kind: "warn" });
         return;
       }
       const next = langOf(language.value);
@@ -9563,21 +10435,6 @@ html,body{margin:0;background:${PALETTE.bg}}
       root.remove();
       current = await render(deps, next, shown);
     });
-    let activePrimary = "home";
-    let activeMemSub = "story";
-    let activeChatId = null;
-    let hostConversationId = null;
-    let activeChatName = "";
-    let attentionCount = 0;
-    let lastMeta = null;
-    let lastConnected = true;
-    let lastStatusKind = "ok";
-    let knownChats = [];
-    let chatPopOpen = false;
-    let currentGroup = "chat";
-    const navButtons = /* @__PURE__ */ new Map();
-    const attnBadges = [];
-    const settingsDirtyDots = [];
     let chatBtnLabel = null;
     let chatPop = null;
     let chatSearchInput = null;
@@ -9719,9 +10576,9 @@ html,body{margin:0;background:${PALETTE.bg}}
       } else if (activePrimary === "memory") {
         openMemorySub(activeMemSub, false);
       } else if (activePrimary === "notes") {
-        notesFor = null;
+        notes.resetFor();
         openNotesStudio(chat.id);
-      } else if (activePrimary === "settings" && currentGroup === "chat") {
+      } else if (activePrimary === "settings" && settings.getCurrentGroup() === "chat") {
         showChatPage();
       }
     }
@@ -9734,7 +10591,7 @@ html,body{margin:0;background:${PALETTE.bg}}
         const found = knownChats.find((c) => c.id === hostConversationId);
         if (found) activeChatName = found.name;
         updateChatLabel();
-        if (activePrimary === "settings" && currentGroup === "chat") showChatPage();
+        if (activePrimary === "settings" && settings.getCurrentGroup() === "chat") showChatPage();
         else void goHome();
       });
       return el(
@@ -9755,13 +10612,13 @@ html,body{margin:0;background:${PALETTE.bg}}
       settingsView.style.display = "none";
       statusView.style.display = "none";
       inspectorView.style.display = "";
-      bar.style.display = "none";
+      settings.bar.style.display = "none";
       shown = "inspector";
       root.classList.add("wide");
       setPrimaryNav("memory");
       homeQuickBar.style.display = "none";
       memSubBar.style.display = "";
-      stopWorkerAuto();
+      chatCards.stopWorkerAuto();
       renderMemSubBar("diag", mode);
       if (mode === "calls") {
         go("/v1/inspector/calls");
@@ -9779,7 +10636,7 @@ html,body{margin:0;background:${PALETTE.bg}}
       if (!viewsOn) return;
       const round = ++quickRound;
       const items = [];
-      const workerReq = fetchWorkerStatus();
+      const workerReq = chatCards.fetchWorkerStatus();
       let s = null;
       try {
         s = await deps.status();
@@ -9791,7 +10648,7 @@ html,body{margin:0;background:${PALETTE.bg}}
       const other = otherChatBanner();
       if (other) items.push(other);
       if (s && !s.connected) {
-        items.push(onboardingCard());
+        items.push(chatCards.onboardingCard());
       }
       try {
         const state = await deps.chat.current();
@@ -9846,7 +10703,7 @@ html,body{margin:0;background:${PALETTE.bg}}
           const open = el("button", { class: "mini", text: L("deadline.open_settings") });
           open.addEventListener("click", () => {
             selectPrimary("settings");
-            openGroup("connection");
+            settings.openGroup("connection");
           });
           const took = advice.tookMs === null ? "" : L("deadline.took", { n: formatMs(advice.tookMs) });
           const text2 = advice.level === "over" ? L("deadline.over", { d: formatMs(advice.deadlineMs), took, s: formatMs(advice.suggestMs) }) : L("deadline.near", { d: formatMs(advice.deadlineMs), n: formatMs(advice.tookMs ?? 0), s: formatMs(advice.suggestMs) });
@@ -9903,77 +10760,15 @@ html,body{margin:0;background:${PALETTE.bg}}
       homeQuickBar.replaceChildren(...items);
       const rawWorker = await workerReq;
       if (round !== quickRound || !homeQuickBar.isConnected || homeQuickBar.style.display === "none") return;
-      const wShown = workerLines(lang, rawWorker);
-      const workerScope = s?.sidecarUrl ?? "";
-      const ws = rawWorker;
-      const dismissed = wShown.lines.length > 0 && wShown.level === "trouble" && isWorkerDismissed(ws, getWorkerDismissal(workerScope));
-      const effLevel = dismissed ? ws.queued_total + ws.running > 0 ? "working" : "idle" : wShown.level;
-      if (wShown.lines.length && (effLevel === "working" || effLevel === "trouble")) {
-        const errIdx = ws.last_error && effLevel === "trouble" ? wShown.lines.length - 1 : -1;
-        const autoBtn = el("button", {
-          class: `mini${workerAutoOn ? " primary" : ""}`,
-          text: L(workerAutoOn ? "worker.auto_on" : "worker.auto_off")
-        });
-        autoBtn.addEventListener("click", () => {
-          workerAutoOn = !workerAutoOn;
-          if (workerAutoOn) {
-            stopWorkerAuto();
-            workerAutoTimer = setInterval(() => {
-              if (activePrimary === "home" && homeQuickBar.style.display !== "none") void refreshHomeQuick();
-              else stopWorkerAuto();
-            }, 5e3);
-          } else stopWorkerAuto();
-          autoBtn.classList.toggle("primary", workerAutoOn);
-          autoBtn.textContent = L(workerAutoOn ? "worker.auto_on" : "worker.auto_off");
-        });
-        const callsBtn = el("button", { class: "mini", text: L("worker.open_calls") });
-        callsBtn.addEventListener("click", () => openDiag("calls"));
-        const actBtns = [callsBtn];
-        const cid = activeChatId ?? hubConversation;
-        if (effLevel === "trouble") {
-          if (cid && (ws.dead_recent > 0 || ws.retrying > 0)) {
-            const retry = el("button", { class: "primary mini", text: L("act.retry") });
-            retry.addEventListener("click", () => void retryFrom(cid));
-            actBtns.unshift(retry);
-          }
-          const modelsBtn = el("button", { class: "mini", text: L("worker.open_models") });
-          modelsBtn.addEventListener("click", () => {
-            selectPrimary("settings");
-            openGroup("models");
-          });
-          const dismissBtn = el("button", { class: "mini ghost", "data-worker-dismiss": "1", text: L("worker.dismiss") });
-          dismissBtn.addEventListener("click", () => {
-            setWorkerDismissal(workerScope, workerDismissalOf(ws));
-            updateStatusPill(s, lastMeta);
-            void refreshHomeQuick();
-          });
-          actBtns.push(modelsBtn, dismissBtn);
-        }
-        const wCard = el(
-          "div",
-          { class: `worker-home${effLevel === "trouble" ? " trouble" : ""}` },
-          el(
-            "div",
-            { class: "worker-home-head" },
-            el(
-              "span",
-              { class: "worker-home-title" },
-              el("span", { class: `dot ${effLevel === "trouble" ? "warn" : "ok"}` }),
-              el("span", { text: L("worker.title") })
-            ),
-            el("div", { style: "display:flex;gap:6px;flex-wrap:wrap" }, autoBtn, ...actBtns)
-          ),
-          el(
-            "div",
-            { class: "worker-home-lines" },
-            ...wShown.lines.map((line, i) => el("div", { class: i === errIdx ? "warn" : "muted", text: line }))
-          )
-        );
-        homeQuickBar.append(wCard);
-        if (effLevel === "trouble") updateStatusPill(s, { ...lastMeta ?? {}, working: { state: "failed", failed: ws.dead_recent + ws.retrying } });
-      } else {
-        stopWorkerAuto();
-      }
+      chatCards.appendHomeWorkerCard({
+        rawWorker,
+        homeQuickBar,
+        status: s,
+        cid: activeChatId ?? hubConversation,
+        isHomeVisible: () => activePrimary === "home" && homeQuickBar.style.display !== "none",
+        onRefresh: () => void refreshHomeQuick(),
+        onUpdateStatusPill: (st, working) => updateStatusPill(st, working ? { ...lastMeta ?? {}, working } : lastMeta)
+      });
     }
     function renderMemSubBar(sub, diagMode = "working") {
       activeMemSub = sub;
@@ -10028,13 +10823,13 @@ html,body{margin:0;background:${PALETTE.bg}}
       settingsView.style.display = "none";
       statusView.style.display = "none";
       inspectorView.style.display = "";
-      bar.style.display = "none";
+      settings.bar.style.display = "none";
       shown = "inspector";
       root.classList.add("wide");
       setPrimaryNav("memory");
       homeQuickBar.style.display = "none";
       memSubBar.style.display = "";
-      stopWorkerAuto();
+      chatCards.stopWorkerAuto();
       renderMemSubBar(sub, "working");
       if (!cid) {
         inspbar.style.display = "none";
@@ -10054,15 +10849,15 @@ html,body{margin:0;background:${PALETTE.bg}}
       settingsView.style.display = "none";
       statusView.style.display = "none";
       notesStudioView.style.display = "";
-      bar.style.display = "none";
+      settings.bar.style.display = "none";
       root.classList.add("wide");
       setPrimaryNav("notes");
       if (!cid) {
         notesStudioView.replaceChildren(el("div", { class: "card muted", text: L("notes.no_chat") }));
         return;
       }
-      if (notesFor !== cid || !notesStudioView.childElementCount) {
-        buildNotes(cid, notesStudioView, true);
+      if (notes.getFor() !== cid || !notesStudioView.childElementCount) {
+        notes.buildNotes(cid, notesStudioView, true);
       }
     }
     function syncShellForPath(path) {
@@ -10083,7 +10878,7 @@ html,body{margin:0;background:${PALETTE.bg}}
         return;
       }
       homeQuickBar.style.display = "none";
-      stopWorkerAuto();
+      chatCards.stopWorkerAuto();
       if (shown !== "inspector") return;
       setPrimaryNav("memory");
       memSubBar.style.display = "";
@@ -10151,7 +10946,7 @@ html,body{margin:0;background:${PALETTE.bg}}
         settingsView.style.display = "none";
         statusView.style.display = "none";
         inspectorView.style.display = "";
-        bar.style.display = "none";
+        settings.bar.style.display = "none";
         shown = "inspector";
         go("/v1/views/chats");
       });
@@ -10213,7 +11008,7 @@ html,body{margin:0;background:${PALETTE.bg}}
         closeChatPop();
         if (!lastConnected) {
           selectPrimary("settings");
-          openGroup("connection");
+          settings.openGroup("connection");
           return;
         }
         openDiag(lastStatusKind === "err" || lastStatusKind === "warn" ? "calls" : "working");
@@ -10241,10 +11036,7 @@ html,body{margin:0;background:${PALETTE.bg}}
       };
       onDocKey = (e) => {
         if (e.key !== "Escape") return;
-        if (activeModalCancel) {
-          activeModalCancel();
-          return;
-        }
+        if (settings.cancelModal()) return;
         if (chatPopOpen) {
           closeChatPop();
           return;
@@ -10259,7 +11051,7 @@ html,body{margin:0;background:${PALETTE.bg}}
           return;
         }
         if (closing) {
-          bar.querySelector("button")?.click();
+          settings.bar.querySelector("button")?.click();
           return;
         }
         close.click();
@@ -10272,7 +11064,7 @@ html,body{margin:0;background:${PALETTE.bg}}
       notesStudioView.style.display = "none";
       if (viewsOn && next === "settings") {
         setPrimaryNav("settings");
-        openGroup(currentGroup);
+        settings.openGroup(settings.getCurrentGroup());
       }
       const views = [
         ["status", statusView, tabStatus],
@@ -10283,11 +11075,11 @@ html,body{margin:0;background:${PALETTE.bg}}
         view2.style.display = name === next ? "" : "none";
         button.className = name === next ? "on" : "";
       }
-      bar.style.display = next === "settings" ? "" : "none";
+      settings.bar.style.display = next === "settings" ? "" : "none";
       root.classList.toggle("has-bar", next === "settings");
       root.classList.toggle("wide", viewsOn || next === "inspector");
       updateTopBtn();
-      if (next === "status") void refreshStatus();
+      if (next === "status") void chatCards.refreshStatus();
       if (next === "inspector") void showInspector();
     }
     tabStatus.addEventListener("click", () => select("status"));
@@ -10295,19 +11087,19 @@ html,body{margin:0;background:${PALETTE.bg}}
     tabSettings.addEventListener("click", () => select("settings"));
     function doAct(act) {
       if (act === "settings" || act === "backup") {
-        if (act === "backup") currentGroup = "backup";
+        if (act === "backup") settings.setCurrentGroup("backup");
         select("settings");
-        if (act === "backup") openGroup("backup");
+        if (act === "backup") settings.openGroup("backup");
         return;
       }
-      if (act === "retry") return void retryFrom(inspectorConversation(inspectorPath));
+      if (act === "retry") return void chatCards.retryFrom(inspectorConversation(inspectorPath));
       if (act === "notes") {
         const cid = activeChatId ?? hubConversation;
         if (viewsOn) {
           openNotesStudio(cid);
         } else if (cid) {
           notesCard.replaceChildren();
-          buildNotes(cid);
+          notes.buildNotes(cid);
           notesCard.style.display = "";
           notesCard.scrollIntoView({ block: "start" });
         }
@@ -10318,95 +11110,6 @@ html,body{margin:0;background:${PALETTE.bg}}
       inspectorPath = await hubPath();
       select("inspector");
     }
-    const GROUPS = ["chat", "connection", "models", "memory", "rules", "display", "backup"];
-    const GROUP_ICONS = {
-      chat: "chat",
-      connection: "plug",
-      models: "cpu",
-      memory: "database",
-      rules: "shield",
-      display: "eye",
-      backup: "archive"
-    };
-    const groupList = el("div", { class: "groups" });
-    const settingsPane = el("div", { class: "settings-pane" });
-    const settingsShell = el("div", { class: "settings-shell" }, groupList, settingsPane);
-    const chatPage = el("div", { "data-group": "chat", style: "display:none" });
-    const legacyActionBtns = actions.firstElementChild;
-    function restoreLegacyActions() {
-      if (historyButton.parentElement !== legacyActionBtns || factAddButton.parentElement !== legacyActionBtns) {
-        legacyActionBtns.replaceChildren(
-          retryButton,
-          historyButton,
-          cutButton,
-          cutSummariesLabel,
-          rebuildButton,
-          exportButton,
-          notesButton,
-          factAddButton,
-          deleteButton
-        );
-      }
-    }
-    function groupSettings() {
-      const byTitle = {
-        [L("hud.title")]: "display",
-        [L("conn.title")]: "connection",
-        [L("llm.title")]: "models",
-        [L("emb.title")]: "models",
-        [L("rerank.title")]: "models",
-        [L("tune.title")]: "memory",
-        [L("trimset.title")]: "memory",
-        [L("rules.title")]: "rules",
-        [L("exp.title")]: "backup",
-        [L("rst.title")]: "backup",
-        [L("orph.title")]: "backup"
-      };
-      const existingCards = Array.from(settingsView.children);
-      for (const card of existingCards) {
-        const group = byTitle[card.querySelector("h2")?.textContent ?? ""];
-        if (group) card.dataset.group = group;
-      }
-      statusView.dataset.group = "connection";
-      settingsPane.replaceChildren(chatPage, statusView, ...existingCards);
-      settingsView.replaceChildren(settingsShell);
-      const makeGroupBtn = (g) => {
-        const b = el(
-          "button",
-          { class: "group", "data-group": g },
-          icon(GROUP_ICONS[g], 16),
-          el(
-            "span",
-            { class: "grp-txt" },
-            el("b", { text: L(`grp.${g}`) }),
-            el("span", { class: "sub", text: L(`grp.${g}_sub`) })
-          ),
-          el("span", { class: "dirty-dot", style: "display:none" })
-        );
-        b.addEventListener("click", () => openGroup(g));
-        return b;
-      };
-      groupList.replaceChildren(
-        el("div", { class: "grp-label", text: L("set.scope_chat") }),
-        makeGroupBtn("chat"),
-        el("div", { class: "grp-label", text: L("set.scope_global") }),
-        ...GROUPS.filter((g) => g !== "chat").map(makeGroupBtn)
-      );
-    }
-    function pages() {
-      return Array.from(settingsPane.children).filter((x) => x instanceof HTMLElement && "group" in x.dataset);
-    }
-    function openGroup(group) {
-      currentGroup = group;
-      for (const btn of Array.from(groupList.querySelectorAll("button[data-group]"))) {
-        btn.classList.toggle("on", btn.dataset.group === group);
-      }
-      for (const page of pages()) {
-        page.style.display = page.dataset.group === group && (page !== rerankCard || rerankKnown) ? "" : "none";
-      }
-      if (group === "connection") void refreshStatus();
-      if (group === "chat") showChatPage();
-    }
     function showChatPage() {
       const cid = activeChatId ?? hubConversation;
       if (!cid) {
@@ -10414,482 +11117,25 @@ html,body{margin:0;background:${PALETTE.bg}}
         return;
       }
       actionConversation = cid;
-      disarm();
+      chatCards.disarm();
       const other = otherChatBanner();
       const switchSlot = el("div");
       if (!other) {
-        void deps.status().then((s) => chatCard(s.enabled, s.connected, () => {
-          if (shown === "settings" && currentGroup === "chat" && actionConversation === cid) showChatPage();
+        void deps.status().then((s) => chatCards.chatCard(s.enabled, s.connected, () => {
+          if (shown === "settings" && settings.getCurrentGroup() === "chat" && actionConversation === cid) showChatPage();
         })).then((card) => {
           if (switchSlot.isConnected && actionConversation === cid) switchSlot.replaceChildren(card);
         }).catch(() => {
         });
       }
-      const maintRow = (titleText, desc, badgeKey, badgeCls, btn, danger = false) => el(
-        "div",
-        { class: `maint-row${danger ? " danger-row" : ""}` },
-        el(
-          "div",
-          { class: "maint-info" },
-          el("div", { class: "maint-title" }, el("span", { text: titleText }), el("span", { class: `badge ${badgeCls}`, text: L(badgeKey) })),
-          el("div", { class: "maint-desc", text: L(desc) })
-        ),
-        btn
-      );
-      const maintRows = [];
-      if (retryButton.style.display !== "none") {
-        maintRows.push(maintRow(L("act.retry"), "set.act_retry_desc", "set.badge_llm", "b-llm", retryButton));
-      }
-      const cutSlot = el("div", { style: "display:none" });
-      void loadCut(cid).then((info) => {
-        if (!info || !cutSlot.isConnected || actionConversation !== cid) return;
-        cutSlot.replaceChildren(el(
-          "div",
-          { class: "maint-row" },
-          el(
-            "div",
-            { class: "maint-info" },
-            el("div", { class: "maint-title" }, el("span", { text: L("act.cut") }), el("span", { class: "badge b-llm", text: L("set.badge_llm") })),
-            el("div", { class: "maint-desc", text: L("set.act_cut_desc", { n: info.turns, low: count2(info.low), high: count2(info.high) }) }),
-            cutSummariesLabel
-          ),
-          cutButton
-        ));
-        cutSlot.style.display = "";
-      });
-      maintRows.push(
-        maintRow(L("act.history"), "set.act_history_desc", "set.badge_llm", "b-llm", historyButton),
-        cutSlot,
-        maintRow(L("act.rebuild"), "set.act_rebuild_desc", "set.badge_warn", "b-warn", rebuildButton),
-        maintRow(L("exp.chat"), "set.act_export_desc", "set.badge_local", "b-free", exportButton),
-        maintRow(L("act.delete"), "set.act_delete_desc", "set.badge_danger", "b-danger", deleteButton, true)
-      );
-      const maintCard = el(
-        "div",
-        { class: "card" },
-        el("h2", { text: L("set.maint_title") }),
-        el("p", { class: "sub", text: L("set.maint_sub") }),
-        el("div", { class: "maint-list" }, ...maintRows),
-        actionMsg
-      );
+      const maintCard = chatCards.buildMaintenanceCard(cid);
       const pinsCard = el("div", { class: "card" }, el("h2", { text: L("pins.title") }), el("p", { class: "sub", text: L("pin.sub") }));
       const carryCard = el("div", { class: "card", style: "display:none" });
       chatPage.replaceChildren(...other ? [other] : [switchSlot], modeCard, statusCard, pinsCard, carryCard, maintCard);
-      void showPins(cid, pinsCard);
-      void showCarry(cid, carryCard);
-      void showMode(cid, loads);
-      void showStatusWindows(cid, loads);
-    }
-    async function showCarry(conversation, card, said) {
-      const carryHead = () => [
-        el("h2", { text: L("carry.title") }),
-        el("p", { class: "sub", text: L("carry.sub") }),
-        el("p", { class: "sub", text: L("carry.policy_note") })
-      ];
-      let state;
-      try {
-        const res = await deps.api("GET", `/v1/conversations/${conversation}/carry`, void 0, 15e3);
-        if (!res || typeof res !== "object" || !("in_force" in res)) {
-          card.style.display = "none";
-          card.replaceChildren();
-          return;
-        }
-        state = res;
-      } catch (error) {
-        if (!card.isConnected || actionConversation !== conversation) return;
-        if (isCarryNotFound(error)) {
-          card.style.display = "none";
-          card.replaceChildren();
-          return;
-        }
-        const errMsg = el("div", { class: "msg", role: "status" });
-        say(errMsg, carryErrorText(lang, error, errorText), "err");
-        card.replaceChildren(...carryHead(), errMsg);
-        card.style.display = "";
-        return;
-      }
-      if (!card.isConnected || actionConversation !== conversation) return;
-      const msg = el("div", { class: "msg", role: "status" });
-      if (said) say(msg, L(said), "ok");
-      const previewSpot = el("div");
-      const carryCharacters = (rows) => rows.filter((e) => e && e.type === "character" && !e.persona && e.excluded !== "memory" && typeof e.name === "string").map((e, i) => ({ name: String(e.name), mentions: Number(e.mentions) || 0, i })).sort((a, b) => b.mentions - a.mentions || a.i - b.i).map((e) => e.name);
-      async function openPreview(trigger, req, changed = false) {
-        const round = nextRound(previewSpot);
-        say(msg, "");
-        trigger.disabled = true;
-        const discover = req.mode === "regression" && req.entity_names.length === 0;
-        const body = {
-          source_conversation_id: req.source_conversation_id,
-          mode: discover ? "continue" : req.mode,
-          entity_names: discover ? [] : [...req.entity_names],
-          cutoff_turn: req.cutoff_turn
-        };
-        let first = null;
-        let chars = [];
-        try {
-          first = await deps.api("POST", `/v1/conversations/${conversation}/carry/preview`, body, 15e3);
-          chars = first.characters ?? [];
-        } catch (error) {
-          if (previewRound.get(previewSpot) !== round) return;
-          const refused = () => {
-            say(msg, carryErrorText(lang, error, errorText), "err");
-            trigger.disabled = false;
-          };
-          if (!discover || !carryRefusal(error instanceof Error ? error.message : String(error))) {
-            refused();
-            return;
-          }
-          let rows;
-          try {
-            rows = await deps.api("GET", `/v1/conversations/${req.source_conversation_id}/entities`, void 0, 15e3);
-          } catch {
-            rows = null;
-          }
-          if (previewRound.get(previewSpot) !== round) return;
-          if (!Array.isArray(rows)) {
-            refused();
-            return;
-          }
-          chars = carryCharacters(rows);
-        }
-        if (previewRound.get(previewSpot) !== round) return;
-        let active = discover ? null : first;
-        let pickedNames = discover ? [] : [...req.entity_names];
-        const detailsSpot = el("div");
-        const ok = el("button", { class: "primary", text: L("carry.link_btn") });
-        const cancel = el("button", { text: L("cancel") });
-        ok.disabled = active === null;
-        function renderDetails(pv, loading = false) {
-          if (loading) {
-            detailsSpot.replaceChildren(el("div", { class: "muted", text: L("carry.loading") }));
-            return;
-          }
-          if (!pv) {
-            const hint = chars.length ? L("carry.pv_chars_pick") : L("carry.pv_chars_none");
-            detailsSpot.replaceChildren(el("div", { class: "muted", text: hint }));
-            return;
-          }
-          const modeText = L(pv.mode === "regression" ? "carry.mode_regression" : "carry.mode_continue");
-          const headLine = L("carry.pv_source", {
-            source: carrySourceLabel(pv.source),
-            mode: modeText,
-            cutoff: carryCutoffLabel(lang, pv.cutoff.turn)
-          });
-          const items = [
-            el("div", { text: headLine }),
-            el("div", { text: carryCountsLine(lang, pv.counts) })
-          ];
-          if (pv.first_lines.length) {
-            items.push(
-              el("div", { class: "muted", style: "margin-top:6px", text: L("carry.pv_lines") }),
-              ...pv.first_lines.map((line) => el("div", { text: `\xB7 ${line}` }))
-            );
-          } else {
-            items.push(el("div", { class: "muted", text: L("carry.pv_lines_empty") }));
-          }
-          if (pv.replaces) items.push(el("div", { class: "warn", style: "margin-top:6px", text: L("carry.pv_replaces") }));
-          detailsSpot.replaceChildren(...items);
-        }
-        const box = el("div", { class: "preview" }, el("b", { text: L("carry.pv_title") }));
-        if (changed) box.append(el("div", { class: "warn", text: L("carry.changed") }));
-        if (req.mode === "regression") {
-          const allChars = [...chars, ...pickedNames.filter((n) => !chars.includes(n))];
-          box.append(el("div", { style: "margin-top:6px;font-weight:500", text: L("carry.pv_chars") }));
-          if (allChars.length) {
-            const boxes = [];
-            const syncCap = () => {
-              const count3 = boxes.filter((b) => b.checked).length;
-              for (const b of boxes) b.disabled = !b.checked && count3 >= CARRY_MAX_NAMES;
-            };
-            const charList = el("div", { class: "pins" }, ...allChars.map((name) => {
-              const cb = el("input", { type: "checkbox", value: name });
-              cb.checked = pickedNames.includes(name);
-              boxes.push(cb);
-              cb.addEventListener("change", async () => {
-                syncCap();
-                const chosen2 = boxes.filter((b) => b.checked).map((b) => b.value);
-                pickedNames = chosen2;
-                say(msg, "");
-                if (chosen2.length === 0) {
-                  nextRound(previewSpot);
-                  active = null;
-                  ok.disabled = true;
-                  renderDetails(null);
-                  return;
-                }
-                const subRound = nextRound(previewSpot);
-                active = null;
-                ok.disabled = true;
-                renderDetails(null, true);
-                try {
-                  const pv = await deps.api("POST", `/v1/conversations/${conversation}/carry/preview`, {
-                    source_conversation_id: req.source_conversation_id,
-                    mode: "regression",
-                    entity_names: chosen2,
-                    cutoff_turn: req.cutoff_turn
-                  }, 15e3);
-                  if (previewRound.get(previewSpot) !== subRound) return;
-                  active = pv;
-                  renderDetails(pv);
-                  ok.disabled = false;
-                } catch (error) {
-                  if (previewRound.get(previewSpot) !== subRound) return;
-                  renderDetails(null);
-                  say(msg, carryErrorText(lang, error, errorText), "err");
-                }
-              });
-              return el("label", { class: "check" }, cb, el("span", { text: name }));
-            }));
-            syncCap();
-            box.append(charList);
-          }
-        }
-        renderDetails(active);
-        cancel.addEventListener("click", () => {
-          nextRound(previewSpot);
-          previewSpot.replaceChildren();
-          trigger.disabled = false;
-          say(msg, "");
-        });
-        ok.addEventListener("click", async () => {
-          if (!active) return;
-          const chosenNames = req.mode === "regression" ? [...pickedNames] : [];
-          if (req.mode === "regression" && chosenNames.length === 0) return;
-          ok.disabled = true;
-          say(msg, "");
-          const linkBody = {
-            source_conversation_id: req.source_conversation_id,
-            mode: req.mode,
-            entity_names: chosenNames,
-            cutoff_turn: req.cutoff_turn,
-            expect: active.fingerprint
-          };
-          try {
-            await deps.api("POST", `/v1/conversations/${conversation}/carry`, linkBody, 15e3);
-            previewSpot.replaceChildren();
-            await showCarry(conversation, card, "carry.linked");
-          } catch (error) {
-            if (isCarryConflict(error)) {
-              void openPreview(trigger, {
-                source_conversation_id: req.source_conversation_id,
-                mode: req.mode,
-                entity_names: chosenNames,
-                cutoff_turn: req.cutoff_turn
-              }, true);
-              return;
-            }
-            say(msg, carryErrorText(lang, error, errorText), "err");
-            ok.disabled = false;
-          }
-        });
-        box.append(
-          detailsSpot,
-          el("p", { class: "sub", style: "margin-top:8px", text: L("carry.pv_notice") }),
-          el("div", { class: "btns" }, ok, cancel)
-        );
-        previewSpot.replaceChildren(box);
-      }
-      if (state.in_force) {
-        const link = state.in_force;
-        const modeText = L(link.mode === "regression" ? "carry.mode_regression" : "carry.mode_continue");
-        const lt = localTime(link.created_at, lang);
-        const takenEl = el("div", { class: "muted", text: L("carry.taken_at", { time: lt ? lt.text : link.created_at }) });
-        if (lt) takenEl.title = lt.title;
-        const sourceText = carrySourceLabel(link.source);
-        const summaryLines = [
-          el(
-            "div",
-            { class: "line" },
-            el("span", { class: "badge b-info", text: L("carry.linked_badge") }),
-            el("strong", { text: sourceText })
-          ),
-          el("div", { text: `${modeText} \xB7 ${carryCutoffLabel(lang, link.cutoff_turn)}` }),
-          el("div", {
-            text: link.mode === "regression" ? L("carry.only_remember", { names: link.entity_names.join(", ") }) : L("carry.linked_continue", { source: sourceText })
-          }),
-          takenEl
-        ];
-        const readAgainBtn = el("button", { text: L("carry.read_again") });
-        const unlinkBtn = el("button", { text: L("carry.unlink") });
-        let unlinkArmed = false;
-        let unlinkTimer = 0;
-        const disarmUnlink = () => {
-          window.clearTimeout(unlinkTimer);
-          unlinkArmed = false;
-          unlinkBtn.textContent = L("carry.unlink");
-          unlinkBtn.className = "";
-        };
-        readAgainBtn.addEventListener("click", () => {
-          disarmUnlink();
-          void openPreview(readAgainBtn, {
-            source_conversation_id: link.source_conversation_id,
-            mode: link.mode,
-            entity_names: [...link.entity_names],
-            cutoff_turn: link.cutoff_turn
-          });
-        });
-        unlinkBtn.addEventListener("click", async () => {
-          if (!unlinkArmed) {
-            unlinkArmed = true;
-            unlinkBtn.textContent = L("carry.unlink_confirm");
-            unlinkBtn.className = "danger";
-            unlinkTimer = window.setTimeout(disarmUnlink, 6e3);
-            return;
-          }
-          disarmUnlink();
-          nextRound(previewSpot);
-          previewSpot.replaceChildren();
-          readAgainBtn.disabled = true;
-          unlinkBtn.disabled = true;
-          say(msg, "");
-          try {
-            await deps.api("DELETE", `/v1/conversations/${conversation}/carry`, void 0, 15e3);
-            await showCarry(conversation, card, "carry.unlinked");
-          } catch (error) {
-            readAgainBtn.disabled = false;
-            unlinkBtn.disabled = false;
-            say(msg, carryErrorText(lang, error, errorText), "err");
-          }
-        });
-        card.replaceChildren(
-          ...carryHead(),
-          ...summaryLines,
-          el("div", { class: "btns" }, readAgainBtn, unlinkBtn),
-          previewSpot,
-          msg
-        );
-        card.style.display = "";
-        return;
-      }
-      if (!knownChats.length) {
-        try {
-          const rows = await deps.api("GET", "/v1/conversations?host=pocketrisu", void 0, 5e3);
-          if (Array.isArray(rows) && rows.length) {
-            knownChats = rows.map((r) => {
-              const ch = (r.host_character_name ?? "").trim();
-              const ti = (r.host_chat_name ?? r.title ?? "").trim();
-              const name = ch && ti && ti !== ch ? `${ch} \xB7 ${ti}` : ch || ti || r.id.slice(0, 8);
-              const turns = typeof r.messages === "number" ? r.messages : typeof r.message_count === "number" ? r.message_count : void 0;
-              return { id: r.id, name, character: ch, title: ti, turns };
-            });
-          }
-        } catch {
-        }
-        if (!card.isConnected || actionConversation !== conversation) return;
-      }
-      const choices = knownChats.filter((c) => c.id !== conversation);
-      if (!choices.length) {
-        card.replaceChildren(
-          ...carryHead(),
-          el("div", { class: "muted", text: L("carry.no_other") }),
-          msg
-        );
-        card.style.display = "";
-        return;
-      }
-      const sourceSelect = el(
-        "select",
-        { "aria-label": L("carry.source") },
-        ...choices.map((c) => el("option", { value: c.id, text: c.name }))
-      );
-      const radioName = `nmos-carry-mode-${conversation}`;
-      const continueRadio = el("input", { type: "radio", name: radioName, value: "continue" });
-      continueRadio.checked = true;
-      const regressionRadio = el("input", { type: "radio", name: radioName, value: "regression" });
-      const cutoffInput = el("input", {
-        type: "number",
-        min: "0",
-        step: "1",
-        placeholder: L("carry.cutoff_placeholder"),
-        "aria-label": L("carry.cutoff")
-      });
-      const previewBtn = el("button", { class: "primary", text: L("carry.preview_btn") });
-      const resetPreview = () => {
-        nextRound(previewSpot);
-        previewSpot.replaceChildren();
-        previewBtn.disabled = false;
-        say(msg, "");
-      };
-      sourceSelect.addEventListener("change", resetPreview);
-      continueRadio.addEventListener("change", resetPreview);
-      regressionRadio.addEventListener("change", resetPreview);
-      cutoffInput.addEventListener("input", resetPreview);
-      previewBtn.addEventListener("click", () => {
-        const parsed = parseCutoffTurn(cutoffInput.value);
-        if (cutoffInput.validity?.badInput || !parsed.ok) {
-          say(msg, L("carry.cutoff_invalid"), "err");
-          return;
-        }
-        const mode = regressionRadio.checked ? "regression" : "continue";
-        void openPreview(previewBtn, {
-          source_conversation_id: sourceSelect.value,
-          mode,
-          entity_names: [],
-          cutoff_turn: parsed.value
-        });
-      });
-      card.replaceChildren(
-        ...carryHead(),
-        field(L("carry.source"), sourceSelect),
-        el("label", { text: L("carry.mode") }),
-        el("label", { class: "check" }, continueRadio, el("strong", { text: L("carry.mode_continue") })),
-        el("p", { class: "sub", text: L("carry.mode_continue_desc") }),
-        el("label", { class: "check" }, regressionRadio, el("strong", { text: L("carry.mode_regression") })),
-        el("p", { class: "sub", text: L("carry.mode_regression_desc") }),
-        field(L("carry.cutoff"), cutoffInput),
-        el("div", { class: "btns" }, previewBtn),
-        previewSpot,
-        msg
-      );
-      card.style.display = "";
-    }
-    async function showPins(conversation, card, said) {
-      const head = [el("h2", { text: L("pins.title") }), el("p", { class: "sub", text: L("pin.sub") })];
-      const msg = el("div", { class: "msg", role: "status" });
-      if (said) say(msg, L(said), "ok");
-      let rows;
-      try {
-        const list = await deps.api("GET", `/v1/conversations/${conversation}/entities`, void 0, 15e3);
-        if (!Array.isArray(list)) throw new Error("not a list");
-        rows = list;
-      } catch {
-        card.replaceChildren(...head, el("div", { class: "muted", text: L("pins.failed") }));
-        return;
-      }
-      const lines = rows.filter((e) => typeof e.pinned === "string" && e.pinned).map((e) => {
-        const unpin = el("button", { class: "mini", text: L("pins.unpin") });
-        unpin.addEventListener("click", async () => {
-          unpin.disabled = true;
-          say(msg, "");
-          try {
-            await deps.api("POST", `/v1/conversations/${conversation}/repairs/${e.pinned}/remove`, {}, 15e3);
-            await showPins(conversation, card, "pin.undone");
-          } catch (error) {
-            unpin.disabled = false;
-            say(msg, errorText(lang, error), "err");
-          }
-        });
-        return el("div", { class: "btns" }, el("span", { text: e.name }), unpin);
-      });
-      card.replaceChildren(...head, ...lines.length ? lines : [el("div", { class: "muted", text: L("pins.none") })], msg);
-    }
-    async function retryFrom(conversation) {
-      if (!conversation) return;
-      say(actionMsg, L("act.working"));
-      try {
-        const r = await deps.api(
-          "POST",
-          `/v1/conversations/${conversation}/retry-failed`,
-          {},
-          3e4
-        );
-        const n = Object.values(r.retried ?? {}).reduce((a, b) => a + (Number(b) || 0), 0);
-        say(actionMsg, n ? L("act.retry_done", { n }) : L("act.retry_none"), "ok");
-        if (n) deps.hud.background(conversation);
-        await showInspector();
-      } catch (error) {
-        say(actionMsg, actionError(error), "err");
-      }
+      void carryPins.showPins(cid, pinsCard);
+      void carryPins.showCarry(cid, carryCard);
+      void chatCards.showMode(cid, loads);
+      void chatCards.showStatusWindows(cid, loads);
     }
     async function hubPath(explicitConversation) {
       let chat = null;
@@ -10925,7 +11171,7 @@ html,body{margin:0;background:${PALETTE.bg}}
       if (!target) return false;
       if (target === "connection") {
         select("settings");
-        if (viewsOn) openGroup("connection");
+        if (viewsOn) settings.openGroup("connection");
         return true;
       }
       if (!viewsOn) {
@@ -10953,7 +11199,7 @@ html,body{margin:0;background:${PALETTE.bg}}
       if (applyTarget(target)) return;
       select(next);
     }
-    root.append(toastEl, topBtn);
+    root.append(repairs.toastEl, topBtn);
     document.body.append(root);
     try {
       const features = (await deps.status()).features;
@@ -10968,12 +11214,12 @@ html,body{margin:0;background:${PALETTE.bg}}
       inspectorPath = await hubPath();
       if (tab === "status") tab = "inspector";
       buildShell();
-      groupSettings();
+      settings.groupSettings();
     }
     dirtyReady = true;
     if (!applyTarget(initialTarget)) select(tab);
-    await loadAll();
-    syncDirtyDots();
+    await settings.loadAll();
+    settings.syncDirtyDots();
     return { root, select: selectWithTarget };
   }
 

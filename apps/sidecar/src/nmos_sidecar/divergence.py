@@ -18,7 +18,7 @@ from typing import Any
 
 from .canonfacts import conditional_spans, named
 from .entities import norm
-from .inspector import fact_line_text
+from .ui_common import fact_line_text
 from .llm import LLMError, metered
 from .noteblocks import strip_blocks
 from .summaries import content, held as summary_held, leaks

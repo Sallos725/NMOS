@@ -13,7 +13,7 @@ from typing import Any
 from .entities import norm
 from .extraction import name_parts
 from .facts import STANDING, excluded_ids
-from .inspector import pairs
+from .ui_common import pairs
 
 SOURCES = ("setting", "over", "story", "owner")
 # Q4: one edge per pair of characters carries these, both directions; `addresses` only in its detail.

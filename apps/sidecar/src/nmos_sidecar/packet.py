@@ -11,6 +11,50 @@ from typing import Any, Callable
 from xml.sax.saxutils import escape, quoteattr
 
 from . import spans
+from .policies import (
+    ABOUT_POLICIES,
+    ANCHOR_POLICIES,
+    BEFORE_POLICIES,
+    CARRY_POLICIES,
+    CAST_POLICIES,
+    CAUSE_POLICIES,
+    CHANGE_POLICIES,
+    COVERAGE_POLICIES,
+    DEFAULT_POLICY,
+    ENTITY_NOTE_POLICIES,
+    FILL_POLICIES,
+    FOLD_POLICIES,
+    GONE_POLICIES,
+    GROW_POLICIES,
+    HAPPENED_POLICIES,
+    KEYWORD_PARTICLE_POLICIES,
+    LABEL_POLICIES,
+    NAMED_POLICIES,
+    NON_ASCII,
+    PERSONA_QUESTION_POLICIES,
+    PIN_POLICIES,
+    POLICIES,
+    POLICY_SPECS,
+    PRIVATE_POLICIES,
+    QUOTE_POLICIES,
+    RELATED_FILL_POLICIES,
+    REST_POLICIES,
+    RETURN_GAP_POLICIES,
+    SEM_QUERY_POLICIES,
+    SETTLED_POLICIES,
+    SOURCE_CLOCK_POLICIES,
+    SPAN_POLICIES,
+    STATE_HISTORY_POLICIES,
+    STATUS_CHANGE_POLICIES,
+    STORY_POLICIES,
+    TOLD_POLICIES,
+    TURN_POLICIES,
+    UNEXTRACTED_POLICIES,
+    V21_POLICIES,
+    PolicySpec,
+    _V8,
+    policy_spec,
+)
 from .threads import similarity
 
 PACKET_OPEN = '<NarrativeMemory version="0" source="nmos">'
@@ -379,57 +423,11 @@ def grown_excerpt(content: str, query: str, words: list[str], max_chars: int = M
 # The owner made it the default on 2026-10-13 (ADR 0075).
 # packet-v20 (PHASE-60, ADR 0082): packet-v19 plus where memory stands; every addition is gated on a *_POLICIES set
 # that holds packet-v20 only.
-POLICIES = ("packet-v0", "packet-v1", "packet-v2", "packet-v3", "packet-v4", "packet-v5", "packet-v6", "packet-v7",
-            "packet-v8", "packet-v9", "packet-v10", "packet-v11", "packet-v12", "packet-v13", "packet-v14",
-            "packet-v15", "packet-v16", "packet-v17", "packet-v18", "packet-v19", "packet-v20", "packet-v21")
-DEFAULT_POLICY = "packet-v19"  # the owner, 2026-10-13; PHASE-46 (packet-v18 2026-10-09, PHASE-40/41)
-NON_ASCII = {"packet-v0": 1.5, "packet-v1": 1.5, "packet-v2": 1.2, "packet-v3": 1.2, "packet-v4": 1.2, "packet-v5": 1.2,
-             "packet-v6": 1.2, "packet-v7": 1.2, "packet-v8": 1.2, "packet-v9": 1.2, "packet-v10": 1.2,
-             "packet-v11": 1.2, "packet-v12": 1.2, "packet-v13": 1.2, "packet-v14": 1.2,
-             "packet-v15": 1.2, "packet-v16": 1.2, "packet-v17": 1.2, "packet-v18": 1.2,
-             "packet-v19": 1.2, "packet-v20": 1.2, "packet-v21": 1.2}  # estimated tokens per non-ASCII char
-_V8 = ("packet-v8", "packet-v9", "packet-v10", "packet-v11", "packet-v12", "packet-v13", "packet-v14", "packet-v15",
-       "packet-v16", "packet-v17", "packet-v18", "packet-v19", "packet-v20", "packet-v21")  # packet-v8 and what builds on it
-PRIVATE_POLICIES = frozenset({"packet-v3", "packet-v4", "packet-v5", "packet-v6", "packet-v7", *_V8})
-FOLD_POLICIES = frozenset({"packet-v4", "packet-v5", "packet-v6", "packet-v7", *_V8})
-ABOUT_POLICIES = frozenset({"packet-v4", "packet-v5", "packet-v6", "packet-v7", *_V8})  # promises the message is about first (ADR 0019 am. 1)
-BEFORE_POLICIES = frozenset({"packet-v5", "packet-v6", "packet-v7", *_V8})  # standing facts name what they replaced (ADR 0038)
-CAUSE_POLICIES = frozenset({"packet-v6", "packet-v7", *_V8})  # facts and claims carry the cause the story states (ADR 0040)
-TURN_POLICIES = frozenset({"packet-v7", *_V8})  # excerpts and state carry their message's turn index (ADR 0041)
-STORY_POLICIES = frozenset(_V8)  # summaries in a <Story> section (ADR 0043)
-CAST_POLICIES = frozenset(_V8)  # each scene character's state in a <Cast> section (ADR 0043)
-FILL_POLICIES = frozenset({"packet-v9", "packet-v10", "packet-v11", "packet-v12", "packet-v13", "packet-v14", "packet-v15", "packet-v16", "packet-v17", "packet-v18", "packet-v19", "packet-v20", "packet-v21"})  # recall grows with the budget (ADR 0049)
-GROW_POLICIES = frozenset({"packet-v10", "packet-v11", "packet-v12", "packet-v13", "packet-v14", "packet-v15", "packet-v16", "packet-v17", "packet-v18", "packet-v19", "packet-v20", "packet-v21"})  # an excerpt grows to its length from its best sentence (ADR 0053)
-SPAN_POLICIES = frozenset({"packet-v11", "packet-v12", "packet-v13", "packet-v14", "packet-v15", "packet-v16", "packet-v17", "packet-v18", "packet-v19", "packet-v20", "packet-v21"})  # a word hit with a qualifying vector excerpts within its chunk (ADR 0063)
-CHANGE_POLICIES = frozenset({"packet-v12", "packet-v13", "packet-v14", "packet-v15", "packet-v16", "packet-v17", "packet-v18", "packet-v19", "packet-v20", "packet-v21"})  # replaced values, ended roles, the one-character tie-break (PHASE-31)
-QUOTE_POLICIES = frozenset({"packet-v13", "packet-v14", "packet-v15", "packet-v16", "packet-v17", "packet-v18", "packet-v19", "packet-v20", "packet-v21"})  # the forensic path's <Quote> lines (PHASE-33, ADR 0067)
-UNEXTRACTED_POLICIES = frozenset({"packet-v13", "packet-v14", "packet-v15", "packet-v16", "packet-v17", "packet-v18", "packet-v19", "packet-v20", "packet-v21"})  # a turn extraction has not reached is raw evidence (PHASE-33 Q5)
-LABEL_POLICIES = frozenset({"packet-v14", "packet-v15", "packet-v16", "packet-v17", "packet-v18", "packet-v19", "packet-v20", "packet-v21"})  # PHASE-34 Q1's four labels
-REST_POLICIES = frozenset({"packet-v14", "packet-v15", "packet-v16", "packet-v17", "packet-v18", "packet-v19", "packet-v20", "packet-v21"})  # an overused supportive line rests; supportive excerpts meet a bar (Q2–Q4)
-ANCHOR_POLICIES = frozenset({"packet-v15", "packet-v16", "packet-v17", "packet-v18", "packet-v19", "packet-v20", "packet-v21"})  # an excerpt anchors on what the question asks, not when (PHASE-35)
-NAMED_POLICIES = frozenset({"packet-v16", "packet-v17", "packet-v18", "packet-v19", "packet-v20", "packet-v21"})  # a name alone makes only a now or standing fact required (PHASE-36)
-STATE_HISTORY_POLICIES = frozenset({"packet-v17", "packet-v18", "packet-v19", "packet-v20", "packet-v21"})  # a status key's last changes for a question about them (PHASE-39 Q3b)
-PERSONA_QUESTION_POLICIES = frozenset({"packet-v18", "packet-v19", "packet-v20", "packet-v21"})  # explicit persona questions (PHASE-40)
-STATUS_CHANGE_POLICIES = frozenset({"packet-v18", "packet-v19", "packet-v20", "packet-v21"})  # the status as core values and changes (PHASE-43 S4)
-SOURCE_CLOCK_POLICIES = frozenset({"packet-v18", "packet-v19", "packet-v20", "packet-v21"})  # a recalled excerpt's status-window clock (PHASE-42)
-KEYWORD_PARTICLE_POLICIES = frozenset({"packet-v18", "packet-v19", "packet-v20", "packet-v21"})  # exact Korean particle hits (PHASE-41)
-RELATED_FILL_POLICIES = frozenset({"packet-v19", "packet-v20", "packet-v21"})  # the budget fills facts and claims only for a related message (PHASE-46)
-COVERAGE_POLICIES = frozenset({"packet-v20", "packet-v21"})  # Note states how far extraction has recorded when a replied turn is newer (PHASE-60 S2.1, ADR 0082 item 6)
-GONE_POLICIES = frozenset({"packet-v20", "packet-v21"})  # a character who is gone: their status line pinned, marked (PHASE-60 S3, ADR 0082 items 2–3)
+# Policy capability table (`PolicySpec`, `POLICY_SPECS`, `policy_spec`) and all derived
+# `POLICIES` / `NON_ASCII` / `_V8` / `*_POLICIES` frozensets are defined in `nmos_sidecar.policies`
+# and re-exported at top level above (Phase 74 W2-5).
 GONE_SHARE = 0.1  # packet-v20: gone lines together may take at most this share of the budget inside the frame
-RETURN_GAP_POLICIES = frozenset({"packet-v20", "packet-v21"})  # a <Cast> character back after a long absence is marked (PHASE-60 S4, ADR 0082 item 4)
-SETTLED_POLICIES = frozenset({"packet-v20", "packet-v21"})  # threads closed lately, after the open ones (PHASE-60 S4, ADR 0082 item 5)
-PIN_POLICIES = frozenset({"packet-v20", "packet-v21"})  # a character the owner or an `@name` pins is present (PHASE-60 S8, ADR 0087)
-SEM_QUERY_POLICIES = frozenset({"packet-v20", "packet-v21"})  # a short message embeds with the previous reply's tail (PHASE-60 S5, ADR 0084)
-HAPPENED_POLICIES = frozenset({"packet-v20", "packet-v21"})  # when it happened, beside the turn that told it (PHASE-60 S7, ADR 0086)
-TOLD_POLICIES = frozenset({"packet-v20", "packet-v21"})  # at most two lines of who told whom (PHASE-60 S8, ADR 0086)
-CARRY_POLICIES = frozenset({"packet-v20", "packet-v21"})  # a request reads the chat's carry link and records it (PHASE-60 S6, ADR 0085)
-# packet-v21 (PHASE-65): packet-v20 plus what only it does; every addition is gated on this set, so packet-v20
-# and every earlier policy compile exactly as they did (ADR 0027). Not the default until a replay measures it.
-V21_POLICIES = frozenset({"packet-v21"})
-# PHASE-70 (ADR 0096): owner entity notes (`entity_note`), mention-triggered under packet-v20/v21 (frozen pre-v20 untouched, as PIN_POLICIES)
-ENTITY_NOTE_POLICIES = frozenset({"packet-v20", "packet-v21"})
-# The Note marks only packet-v20 adds, each with the policies that may add it: an older policy's Note never says them
+# The Note marks only packet-v20/v21 add, each with the policies that may add it: an older policy's Note never says them
 _V20_MARKS = {BELIEF_MARK: V21_POLICIES, FORGOT_MARK: V21_POLICIES, PUBLIC_EXCEPT_MARK: V21_POLICIES,
               GUISE_MARK: V21_POLICIES,
               GONE_MARK: GONE_POLICIES, BACK_AFTER_MARK: RETURN_GAP_POLICIES, SETTLED_MARK: SETTLED_POLICIES,
@@ -664,7 +662,7 @@ def restated(lines: list[Line]) -> dict[int, Line]:
 def fill(budget: int, policy: str) -> float:
     """How much recall grows at `budget` under `policy` (ADR 0049): 1 below FILL_BASE and for every other policy,
     FILL_MAX at FILL_BASE × FILL_MAX and above."""
-    return min(max(budget / FILL_BASE, 1.0), FILL_MAX) if policy in FILL_POLICIES else 1.0
+    return min(max(budget / FILL_BASE, 1.0), FILL_MAX) if policy_spec(policy).fill else 1.0
 
 
 def cut_lines(ledger: list[dict[str, Any]]) -> int:
@@ -864,14 +862,15 @@ def compile_lines(ranked: list[Excerpt], budget_tokens: int, state: list[StateIt
     each line's `marks["remembered_by"]` its rememberers) is placed after facts, claims and private lines, before the
     excerpts, and emitted after <Facts> and <Private> as one <Regression> group whose remembered_by is the placed lines'
     rememberers in `regression_names`' order (the link's); no group when none is placed. Every other policy ignores it."""
-    if policy in LABEL_POLICIES and risky:  # a risky line is offered after the other supportive ones (PHASE-34 Q1)
+    spec = policy_spec(policy)
+    if spec.label and risky:  # a risky line is offered after the other supportive ones (PHASE-34 Q1)
         def risky_line(line: Line) -> bool:
             ref = str(line.ref.get("assertion"))
             return ref in risky and ref not in named and not line.private and line.kind != "secret"
         # packet-v21: a slot bundle moves whole when one of its lines is risky, so it is never split (its dispute is
         # still shown on that line); every other policy demotes line by line
         shaky = ({line.marks[SLOT_BUNDLE] for line in (*(facts or []), *(lead or [])) if line.marks.get(SLOT_BUNDLE)
-                  and risky_line(line)} if policy in V21_POLICIES else set())
+                  and risky_line(line)} if spec.v21 else set())
 
         def demoted(line: Line) -> bool:
             return risky_line(line) or (bool(shaky) and line.marks.get(SLOT_BUNDLE) in shaky)
@@ -879,17 +878,17 @@ def compile_lines(ranked: list[Excerpt], budget_tokens: int, state: list[StateIt
         facts = ([f for f in (facts or []) if not demoted(f)] + [f for f in (lead or []) if demoted(f)]
                  + [f for f in (facts or []) if demoted(f)])
         lead = [f for f in (lead or []) if not demoted(f)]
-    if policy not in POLICIES:
+    if policy not in POLICY_SPECS:
         raise ValueError(f"unknown packet policy: {policy}")
-    est = partial(estimate_tokens, non_ascii=NON_ASCII[policy])
-    if policy not in V21_POLICIES and any(e.hidden_from or e.known_by for e in ranked):
+    est = partial(estimate_tokens, non_ascii=spec.non_ascii)
+    if not spec.v21 and any(e.hidden_from or e.known_by for e in ranked):
         ranked = [replace(e, known_by=(), hidden_from=()) for e in ranked]  # packet-v21's fence only
-    reserving = policy != "packet-v0"  # packet-v1 and later
+    reserving = spec.reserving  # packet-v1 and later
     state, threads, facts, lead, story, cast = state or [], threads or [], facts or [], lead or [], story or [], cast or []
-    gone = (gone or []) if policy in GONE_POLICIES else []
-    cast_marks = (cast_marks or {}) if policy in RETURN_GAP_POLICIES else {}
-    settled = (settled or []) if policy in SETTLED_POLICIES else []
-    regression = (regression or []) if policy in CARRY_POLICIES else []
+    gone = (gone or []) if spec.gone else []
+    cast_marks = (cast_marks or {}) if spec.return_gap else {}
+    settled = (settled or []) if spec.settled else []
+    regression = (regression or []) if spec.carry else []
     notes = tuple(n for n in NOTE_EXTRAS if n[0] not in _V20_MARKS or policy in _V20_MARKS[n[0]])
     note = escape(note)  # a narrator's name is not markup: it stays inside the Note
     cast_lines = [line for _, lines in cast for line in lines]
@@ -915,7 +914,7 @@ def compile_lines(ranked: list[Excerpt], budget_tokens: int, state: list[StateIt
     first = next((n for n in range(len(ranked))
                   if n not in repeats and not ranked[n].resting and not ranked[n].below_floor),
                  next((n for n in range(len(ranked)) if n not in repeats), None))
-    v21 = policy in V21_POLICIES
+    v21 = spec.v21
     if v21 and first is not None and ranked[first].quote and used < budget_tokens:
         # packet-v21: a <Quote> is never cut, so one longer than the reserved share kept no room at all and the best
         # excerpt went with it. The reserved, required place then goes to the first excerpt that fits the share.
@@ -924,7 +923,7 @@ def compile_lines(ranked: list[Excerpt], budget_tokens: int, state: list[StateIt
             first = next((n for n in range(len(ranked))
                           if n not in repeats and not ranked[n].quote and not ranked[n].resting
                           and not ranked[n].below_floor and _fit_excerpt(ranked[n], share, est) is not None), first)
-    if policy in LABEL_POLICIES:
+    if spec.label:
         _label(ledger, state, story, cast_lines, lead + threads + settled + facts + regression, ranked, first, named, risky,
                gone)
     if used >= budget_tokens:
@@ -933,8 +932,8 @@ def compile_lines(ranked: list[Excerpt], budget_tokens: int, state: list[StateIt
     # packet-v20: which gone lines GONE_SHARE admits, decided newest first across <Cast> and <Facts> before either is
     # placed (the cast is placed in cast order); what the budget then has room for is decided as for any line
     pinned = [("  " + line.xml, line) for line in cast_lines if line.marks.get("gone")] + [
-        ((line.private_xml or line.xml) if line.private and policy in PRIVATE_POLICIES else line.xml, line)
-        for line in gone] if policy in GONE_POLICIES else []
+        ((line.private_xml or line.xml) if line.private and spec.private else line.xml, line)
+        for line in gone] if spec.gone else []
     admitted: set[int] = set()
     if pinned:
         spent, gone_cap = 0, int(inner * GONE_SHARE)
@@ -968,8 +967,8 @@ def compile_lines(ranked: list[Excerpt], budget_tokens: int, state: list[StateIt
     def needed_notes(xml: str) -> list[str]:
         return [text for mark, text in notes if mark in xml and text not in extras]
 
-    privacy = policy in PRIVATE_POLICIES
-    folded = restated(gone + lead + threads + settled + facts) if policy in FOLD_POLICIES else {}
+    privacy = spec.private
+    folded = restated(gone + lead + threads + settled + facts) if spec.fold else {}
     # packet-v21: a supportive summary (a scene's, an earlier chat's) yields to how the cast stand (lead) and to what
     # only some of the scene know (Private, a strict Secret line): their cost is held back from it, so <Story> never
     # starves them. The story so far keeps its place (required continuity). Placement and output order are unchanged.
