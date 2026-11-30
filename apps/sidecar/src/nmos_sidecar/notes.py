@@ -34,7 +34,7 @@ from . import calls, divergence
 from .config import Settings
 from .entities import norm
 from .facts import symmetric
-from .inspector import _named, pairs, stale
+from .ui_common import _named, pairs, stale
 from .llm import ChatModel, LLMError, metered
 from .noteblocks import strip_blocks, wrap  # noqa: F401  (the API's names for them)
 from .predicates import HOLDER_PER_ITEM, REGISTRY, address_label

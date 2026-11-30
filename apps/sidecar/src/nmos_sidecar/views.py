@@ -19,12 +19,42 @@ from urllib.parse import quote
 
 from . import tokens
 from .facts import earlier, symmetric
-from .inspector import (_act, _close, _corrections, _epistemic_acts, _exclude_marks, _fix, _forgot_what,
-                        _guise_grouped, _knowledge, _repair_target, _repair_value, _secret_status, _step,
-                        _t as _it, _turn, _undo, _v, _with, cond_extra, cond_label, fact_line_text,
-                        feeling_detail, feeling_dot, happened_mark, happened_text, note_blocks, timestamp, turn_link)
+from .memorymap import EVENT_LINES, SOURCES, drawn, told_chains
 from .summaries import content
 from .threads import KINDS as THREAD_KINDS
+from .timeline import circles
+from .ui_common import (
+    FAVICON,
+    T as _INSPECTOR_T,
+    _act,
+    _close,
+    _corrections,
+    _epistemic_acts,
+    _exclude_marks,
+    _fix,
+    _forgot_what,
+    _guise_grouped,
+    _knowledge,
+    _repair_target,
+    _repair_value,
+    _secret_status,
+    _step,
+    _t as _it,
+    _turn,
+    _undo,
+    _v,
+    _with,
+    cond_extra,
+    cond_label,
+    fact_line_text,
+    feeling_detail,
+    feeling_dot,
+    happened_mark,
+    happened_text,
+    note_blocks,
+    timestamp,
+    turn_link,
+)
 
 # The hub's blocks are flex rows that always end flush: each block grows to fill what its row leaves (PHASE-52 D1, PHASE-59).
 STYLE = """
@@ -497,7 +527,6 @@ def _with_browser_params(body: str, lang: str, token: str | None) -> str:
 
 def full_page(title: str, body: str, lang: str = "ko", active: str = "hub", token: str | None = None) -> str:
     """A screen as a page of its own, for the browser: the panel's root class, favicon, and unified top chrome."""
-    from .inspector import FAVICON
     body = _with_browser_params(body, lang, token)
     all_cat = "전체" if lang == "ko" else "All"
     search_ph = ("사실, 인물, 약속, 비밀, 로어북 검색…" if lang == "ko"
@@ -1129,7 +1158,6 @@ def _timeline(d: dict[str, Any], lang: str) -> str:
     """The person's changes (PHASE-52 D4, amendment 2): an overview bar to look at, not to tap (the chat's span in 30
     parts, at most five rings where the most major changes are), then the changes as lines, a ring's first major
     change first, the rest under one fold, each list in turn order."""
-    from .timeline import circles
     first, last = d.get("first", 0) or 0, d.get("last", 0) or 0
     marks = sorted(d.get("marks") or [], key=lambda m: m[0])
     spans = circles(marks, first, last)
@@ -1343,7 +1371,6 @@ def _pct(n: int, total: int) -> int:
 
 def _stack(counts: dict[str, int]) -> str:
     """A quiet stacked bar of the four sources, placed like the timeline's marks (`data-l`, `data-w`)."""
-    from .memorymap import SOURCES
     total, left, segs = sum(counts.get(s, 0) for s in SOURCES), 0.0, []
     for s in SOURCES:
         if not counts.get(s) or not total:
@@ -1355,7 +1382,6 @@ def _stack(counts: dict[str, int]) -> str:
 
 
 def _src_counts(row: dict[str, int], lang: str) -> str:
-    from .memorymap import SOURCES
     return " · ".join(f'<span class="g-m {s}">{_v(t(lang, "src." + s))}</span> {row[s]}' for s in SOURCES if row.get(s))
 
 
@@ -1485,7 +1511,6 @@ def _svg(cid: str, d: dict[str, Any], lang: str, every_name: bool = False) -> st
 def _drawing(cid: str, g: dict[str, Any], lang: str, focus: str | None, everyone: bool) -> str:
     """The browser page's drawing above the lines: the whole map hidden on a phone (Q6), one person's map shown; what
     the caps leave out is counted, with a link that draws everyone (Q7, owner 2026-11-02)."""
-    from .memorymap import drawn
     d = drawn(g, focus, everyone)
     if not d["edges"]:
         return ""
@@ -1514,8 +1539,6 @@ def _events(cid: str, evs: list[dict[str, Any]], last: int, ents: dict[str, str]
     """Section 3 as PHASE-52 D4 amendment 2 draws a person's changes, for the whole chat: the overview bar, then the
     lines by span of turns, the latest span open, the earlier ones folded (Q7: at most EVENT_LINES, the earliest
     counted)."""
-    from .memorymap import EVENT_LINES
-    from .timeline import circles
     if not evs:
         return f'<p class="v-text">{_v(t(lang, "none_yet"))}</p>'
     spans = circles([(e["turn"], e.get("salience") == "major", e["text"]) for e in evs if isinstance(e["turn"], int)],
@@ -1558,7 +1581,6 @@ def _depth(dp: dict[str, Any], lang: str) -> str:
 def map_graph(d: dict[str, Any], lang: str, focus: str | None = None, everyone: bool = False) -> dict[str, Any]:
     """The drawing as data, for the panel to draw itself (PHASE-55 step 6): positions from the same rings (Q2), names
     as text the plugin never parses as markup, the marks from a fixed set, and the panel's words for its controls."""
-    from .memorymap import drawn
     g = d["map"]["graph"]
     if focus not in {n["id"] for n in g["nodes"]}:
         focus = None
@@ -1613,7 +1635,6 @@ def _told_section(cid: str, rows: list[dict[str, Any]] | None, ents: dict[str, s
     """Who told whom (PHASE-60 S8): chains oldest first, names linked to their sheet; empty without rows."""
     if not rows:
         return ""
-    from .memorymap import told_chains
     chains = told_chains(rows)
     if not chains:
         return ""
@@ -1872,8 +1893,7 @@ def _canon_card(r: dict[str, Any], history: dict[str, dict[str, Any]], held: dic
 
 
 def _inspector_keys() -> dict[str, Any]:
-    from . import inspector as _insp
-    return _insp.T
+    return _INSPECTOR_T
 
 
 def explore(d: dict[str, Any], lang: str, *, embed: bool = True) -> str:
@@ -2024,7 +2044,6 @@ def explore(d: dict[str, Any], lang: str, *, embed: bool = True) -> str:
     for dg in (d.get("disguises") or [])[:50]:
         ep_cards.append(_disguise_card(dg, cid, ents, lang))
     if told_rows := d.get("told") or []:
-        from .memorymap import told_chains
         for chain in told_chains(told_rows, include_id=True)[:60]:
             people = [chain[0]["teller"], *(link["hearer"] for link in chain)]
             who_html = " → ".join(nm(p) for p in people)
