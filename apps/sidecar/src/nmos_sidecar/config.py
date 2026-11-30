@@ -216,6 +216,9 @@ class Settings:
     extract_target_chars: int = field(
         default_factory=lambda: int(os.environ.get("NMOS_EXTRACT_TARGET_CHARS") or TARGET_CHARS[0]))
     worker_concurrency: int = field(default_factory=lambda: int(os.environ.get("NMOS_WORKER_CONCURRENCY") or "2"))
+    # Phase 75 W2-1: separate embed lane concurrency (default 1 keeps local Ollama query-responsive).
+    worker_embed_concurrency: int = field(
+        default_factory=lambda: int(os.environ.get("NMOS_WORKER_EMBED_CONCURRENCY") or "1"))
     facts_limit: int = field(default_factory=lambda: int(os.environ.get("NMOS_FACTS_LIMIT") or "8"))
     # `event` facts among them (PHASE-7 Q4): the newest events of a main character would take every slot.
     events_limit: int = field(default_factory=lambda: int(os.environ.get("NMOS_EVENTS_LIMIT") or "3"))

@@ -8,20 +8,31 @@ import signal
 import threading
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 import psycopg
 from psycopg.rows import dict_row
 
 from . import calls, canonfacts, generations, migrate, normtext, retention, reveals, summaries
 from .config import Settings
-from .extraction import claim, extractor, fail, finish, process_extract
+from .extraction import (
+    RETRY_AFTER_STATUSES,
+    claim,
+    extractor,
+    fail,
+    finish,
+    is_permanent_http_status,
+    process_extract,
+)
 from .llm import ChatModel, Embedder, LLMError, Observer
 from .runtime import effective, stored
 from .vectors import process_embed, projection
 
 # kind -> (generation key the handler implements, handler)
 Handlers = dict[str, tuple[str, Callable[[psycopg.Connection, dict[str, Any]], str]]]
+Lane = Literal["all", "llm", "embed"]
+EMBED_KINDS = frozenset({"embed"})
+LLM_KINDS = frozenset({"extract", "reveal", "summarize", "canon"})
 
 log = logging.getLogger("nmos.worker")
 
@@ -91,12 +102,23 @@ def handlers(settings: Settings, log_to: str | None = None) -> Handlers:
     return out
 
 
+def lane_handlers(jobs: Handlers, lane: Lane = "all") -> Handlers:
+    """Filter a unified `Handlers` dict down to one worker lane (`llm`, `embed`, or `all`)."""
+    if lane == "embed":
+        return {k: v for k, v in jobs.items() if k in EMBED_KINDS}
+    if lane == "llm":
+        return {k: v for k, v in jobs.items() if k not in EMBED_KINDS}
+    return jobs
+
+
 def run_once(conn: psycopg.Connection, jobs: Handlers) -> bool:
     """Process one job of a generation some handler implements. Returns False when none was ready.
 
     A job queued for another generation (e.g. right after the model was changed in the settings UI,
     before this worker reloaded) is never claimed by this handler; it waits for a matching one.
     """
+    if not jobs:
+        return False
     job = claim(conn, {kind: key for kind, (key, _) in jobs.items()})
     if job is None:
         return False
@@ -107,9 +129,28 @@ def run_once(conn: psycopg.Connection, jobs: Handlers) -> bool:
         if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
             conn.rollback()
         expected = isinstance(exc, (LLMError, psycopg.Error, ValueError, KeyError))
-        log.warning("job %s (%s) failed attempt %s: %s", job["id"], job["kind"], job["attempts"], exc,
-                    exc_info=not expected)
-        fail(conn, job, str(exc) if expected else f"{type(exc).__name__}: {exc}")
+        status_code = exc.status if isinstance(exc, LLMError) else None
+        permanent = is_permanent_http_status(status_code)
+        retry_after = (
+            exc.retry_after_s
+            if isinstance(exc, LLMError) and status_code in RETRY_AFTER_STATUSES
+            else None
+        )
+        if permanent:
+            log.warning("job %s (%s) permanent HTTP %s -> dead: %s", job["id"], job["kind"], status_code, exc)
+        elif retry_after is not None:
+            log.warning("job %s (%s) HTTP %s retry_after=%.1fs (attempt %s): %s",
+                        job["id"], job["kind"], status_code, retry_after, job["attempts"], exc)
+        else:
+            log.warning("job %s (%s) failed attempt %s: %s", job["id"], job["kind"], job["attempts"], exc,
+                        exc_info=not expected)
+        fail(
+            conn,
+            job,
+            str(exc) if expected else f"{type(exc).__name__}: {exc}",
+            permanent=permanent,
+            retry_after_s=retry_after,
+        )
     return True
 
 
@@ -182,12 +223,12 @@ def maintenance(settings: Settings, stop: threading.Event, holder: dict[str, Any
         stop.wait(30)
 
 
-def loop(settings: Settings, stop: threading.Event, holder: dict[str, Any]) -> None:
+def loop(settings: Settings, stop: threading.Event, holder: dict[str, Any], lane: Lane = "all") -> None:
     while not stop.is_set():
         try:
             with psycopg.connect(settings.database_url, row_factory=dict_row, autocommit=True) as conn:
                 while not stop.is_set():
-                    jobs = holder["jobs"]
+                    jobs = lane_handlers(holder["jobs"], lane)
                     if not jobs or not run_once(conn, jobs):
                         stop.wait(1.0)
         except psycopg.OperationalError as exc:
@@ -224,16 +265,21 @@ def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     wait_for_schema(settings.database_url, stop)
-    threads = [threading.Thread(target=maintenance, args=(settings, stop, holder), daemon=True)]
-    threads += [threading.Thread(target=loop, args=(settings, stop, holder), daemon=True)
-                for _ in range(max(1, settings.worker_concurrency))]
+    llm_n = max(1, settings.worker_concurrency)
+    embed_n = max(1, settings.worker_embed_concurrency)
+    threads = [threading.Thread(target=maintenance, args=(settings, stop, holder), name="nmos-worker-maint", daemon=True)]
+    threads += [threading.Thread(target=loop, args=(settings, stop, holder, "llm"),
+                                 name=f"nmos-worker-llm-{i}", daemon=True) for i in range(llm_n)]
+    threads += [threading.Thread(target=loop, args=(settings, stop, holder, "embed"),
+                                 name=f"nmos-worker-embed-{i}", daemon=True) for i in range(embed_n)]
     for t in threads:
         t.start()
-    log.info("worker started: concurrency=%d", len(threads) - 1)
+    log.info("worker started: llm_concurrency=%d embed_concurrency=%d", llm_n, embed_n)
     while not stop.is_set():
         time.sleep(0.5)
+    deadline = time.monotonic() + 10.0
     for t in threads:
-        t.join(timeout=10)
+        t.join(timeout=max(0.0, deadline - time.monotonic()))
 
 
 if __name__ == "__main__":

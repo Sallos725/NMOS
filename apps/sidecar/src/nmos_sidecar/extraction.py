@@ -795,14 +795,40 @@ def claim(conn: psycopg.Connection, handled: dict[str, str]) -> dict[str, Any] |
     A claim left `running` for 10 minutes (its worker died mid-call) is queued again, and given up on (`dead`, as
     `fail` ends a job) once it has been claimed MAX_ATTEMPTS times (review F8): requeued for ever, it would hold every
     later turn of its chat behind it."""
+    if not handled:
+        return None
+    kinds = list(handled.keys())
+    params = {
+        "handled": [f"{kind}|{key}" for kind, key in handled.items()],
+        "kinds": kinds,
+        "recent": RECENT_PRIORITY,
+        "first": FIRST_PRIORITY,
+        "live": LIVE_PRIORITY,
+    }
     with conn.transaction():
         conn.execute(
             "UPDATE job SET status = CASE WHEN attempts >= %(max)s THEN 'dead' ELSE 'queued' END, locked_at = NULL,"
             " last_error = CASE WHEN attempts >= %(max)s THEN left(%(lost)s || coalesce(': ' || last_error, ''), 1000)"
             " ELSE last_error END, updated_at = now()"
-            " WHERE status = 'running' AND locked_at < now() - interval '10 minutes'",
-            {"max": MAX_ATTEMPTS, "lost": LOST},
+            " WHERE status = 'running' AND kind = ANY(%(kinds)s) AND locked_at < now() - interval '10 minutes'",
+            {"max": MAX_ATTEMPTS, "lost": LOST, "kinds": kinds},
         )
+        if "extract" not in handled:
+            # Phase 75 W2-1: non-extract lanes (e.g. embed) skip the extract-only `ahead` window CTE completely.
+            return conn.execute(
+                """
+                UPDATE job SET status = 'running', locked_at = now(), attempts = attempts + 1, updated_at = now()
+                WHERE id = (SELECT j.id FROM job j
+                            WHERE j.status = 'queued' AND j.run_after <= now()
+                              AND j.kind = ANY(%(kinds)s)
+                              AND j.kind || '|' || coalesce(j.payload->>'generation', '') = ANY(%(handled)s)
+                            ORDER BY j.priority, CASE WHEN j.priority >= %(recent)s OR j.priority = %(first)s
+                                                      THEN j.id ELSE -j.id END
+                            FOR UPDATE OF j SKIP LOCKED LIMIT 1)
+                RETURNING *
+                """,
+                params,
+            ).fetchone()
         return conn.execute(
             """
             WITH ahead AS MATERIALIZED (  -- per active extract job: the most urgent lane of an earlier one of its chat
@@ -815,6 +841,7 @@ def claim(conn: psycopg.Connection, handled: dict[str, str]) -> dict[str, Any] |
             UPDATE job SET status = 'running', locked_at = now(), attempts = attempts + 1, updated_at = now()
             WHERE id = (SELECT j.id FROM job j LEFT JOIN ahead a ON a.id = j.id
                         WHERE j.status = 'queued' AND j.run_after <= now()
+                          AND j.kind = ANY(%(kinds)s)
                           AND j.kind || '|' || coalesce(j.payload->>'generation', '') = ANY(%(handled)s)
                           AND NOT coalesce(a.earlier <= j.priority, false)
                         ORDER BY j.priority, CASE WHEN j.priority >= %(recent)s OR j.priority = %(first)s
@@ -822,12 +849,25 @@ def claim(conn: psycopg.Connection, handled: dict[str, str]) -> dict[str, Any] |
                         FOR UPDATE OF j SKIP LOCKED LIMIT 1)
             RETURNING *
             """,
-            {"handled": [f"{kind}|{key}" for kind, key in handled.items()], "recent": RECENT_PRIORITY,
-             "first": FIRST_PRIORITY, "live": LIVE_PRIORITY},
+            params,
         ).fetchone()
 
 
 LOST = "worker lost the job (still running after 10 minutes), given up after the last attempt"
+TRANSIENT_4XX_STATUSES = frozenset({408, 425, 429})
+RETRY_AFTER_STATUSES = frozenset({429, 503})
+
+
+def is_permanent_http_status(status: int | None) -> bool:
+    """Permanent client/config HTTP 4xx errors (400/401/403/404/422 etc.) that should fail immediately to `dead`."""
+    return status is not None and 400 <= status < 500 and status not in TRANSIENT_4XX_STATUSES
+
+
+def backoff_seconds(attempts: int, *, retry_after_s: float | None = None, cap_s: float = 600.0) -> float:
+    """Retry delay in seconds: honors clamped `retry_after_s` when provided, else legacy exponential backoff."""
+    if retry_after_s is not None and retry_after_s >= 0:
+        return min(cap_s, max(1.0, float(retry_after_s)))
+    return float(min(int(cap_s), 15 * 2 ** attempts))
 
 
 def finish(conn: psycopg.Connection, job_id: int, status: str, locked_at: Any = None) -> None:
@@ -838,14 +878,22 @@ def finish(conn: psycopg.Connection, job_id: int, status: str, locked_at: Any = 
                      (status, job_id, locked_at, locked_at))
 
 
-def fail(conn: psycopg.Connection, job: dict[str, Any], error: str) -> None:
-    dead = job["attempts"] >= MAX_ATTEMPTS
+def fail(
+    conn: psycopg.Connection,
+    job: dict[str, Any],
+    error: str,
+    *,
+    permanent: bool = False,
+    retry_after_s: float | None = None,
+) -> None:
+    dead = permanent or job["attempts"] >= MAX_ATTEMPTS
+    delay_s = backoff_seconds(job["attempts"], retry_after_s=retry_after_s)
     with conn.transaction():
         conn.execute(
             "UPDATE job SET status = %s, locked_at = NULL, last_error = %s, updated_at = now(),"
             " run_after = now() + make_interval(secs => %s) WHERE id = %s AND status = 'running'"
             " AND locked_at = %s",
-            ("dead" if dead else "queued", error[:1000], min(600, 15 * 2 ** job["attempts"]), job["id"],
+            ("dead" if dead else "queued", error[:1000], delay_s, job["id"],
              job.get("locked_at")),
         )
 
@@ -2341,7 +2389,7 @@ DEAD_HOURS = 24  # given-up jobs counted back this far
 _SPACE = re.compile(r"[\s\x00-\x1f\x7f]+")
 
 
-def worker_status(conn: psycopg.Connection) -> dict[str, Any]:
+def worker_status(conn: psycopg.Connection, *, include_lanes: bool = False) -> dict[str, Any]:
     """What the worker is doing (PHASE-61 S5), for the panel's Status tab: jobs waiting by kind, running, tried again
     after a failure, given up on lately, finished lately, and the newest failure's error on one line, cut to 200
     characters. Counts only; reads `job` and the generation keys, nothing else (no chat text). An obsolete job counts
@@ -2371,8 +2419,22 @@ def worker_status(conn: psycopg.Connection) -> dict[str, Any]:
                       # whole seconds: a browser's date parser need not read microseconds
                       "at": row["updated_at"].astimezone(timezone.utc).isoformat(timespec="seconds"),
                       "text": _SPACE.sub(" ", row["error"]).strip()[:200]}
-    return {"queued": queued, "queued_total": sum(queued.values()), **total, "recent_minutes": RECENT_MINUTES,
-            "dead_hours": DEAD_HOURS, "last_error": last_error}
+    out: dict[str, Any] = {
+        "queued": queued, "queued_total": sum(queued.values()), **total, "recent_minutes": RECENT_MINUTES,
+        "dead_hours": DEAD_HOURS, "last_error": last_error,
+    }
+    if include_lanes:
+        by_kind = {r["kind"]: r for r in rows}
+        def _lane_sum(kinds: tuple[str, ...]) -> dict[str, int]:
+            return {
+                col: sum(by_kind[k][col] for k in kinds if k in by_kind)
+                for col in ("queued", "running", "retrying", "dead_recent", "done_recent")
+            }
+        out["lanes"] = {
+            "llm": _lane_sum(("extract", "reveal", "summarize", "canon")),
+            "embed": _lane_sum(("embed",)),
+        }
+    return out
 
 
 def _prompt_print(compiler: str) -> str:

@@ -77,3 +77,12 @@ export interface ReconcileRequest {
   hash_version: 1;
   messages: ManifestMessage[];
 }
+
+/** Suffix-delta reconcile payload (Phase 75, W2-1): omits `messages` so pre-Phase-75 sidecars reject with HTTP 422. */
+export interface DeltaReconcileRequest extends Omit<ReconcileRequest, 'messages'> {
+  base_manifest_hash: string;
+  base_commit_id: string;
+  base_length: number;
+  delta_start: number;
+  delta_messages: ManifestMessage[];
+}

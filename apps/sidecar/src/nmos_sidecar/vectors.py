@@ -144,27 +144,51 @@ def vector_candidates(conn: psycopg.Connection, head: UUID, query_vec: list[floa
     (PHASE-66 part 3)."""
     if not same_normalizer(conn, projection_key):
         return []
+    # Phase 75 W1-3: 2-stage late join — narrow 40-byte fixed-width rows through DISTINCT ON and LIMIT before
+    # joining source_object, revision_text (TOASTed clean_content), and source_revision metadata for <= limit winners.
     return conn.execute(
         """
-        WITH best AS (
-            SELECT DISTINCT ON (sr.id) sr.id, am.position, am.turn, so.host_logical_id, rt.clean_content AS clean,
-                   sr.metadata->>'role' AS role, sr.metadata->>'name' AS name,
-                   1 - (re.embedding <=> %(q)s::vector) AS sim, re.text_start, re.text_end
+        WITH elig AS (
+            SELECT am.source_revision_id AS id, am.position, am.turn
             FROM active_membership am
             JOIN source_revision sr ON sr.id = am.source_revision_id
-            JOIN source_object so ON so.id = sr.source_object_id
-            JOIN revision_text rt ON rt.source_revision_id = sr.id AND rt.normalizer = %(norm)s
-            JOIN revision_embedding re ON re.source_revision_id = sr.id AND re.projection = %(projection)s
-                                      AND re.dim = %(dim)s
-            WHERE am.commit_id = %(head)s AND sr.lifecycle = 'accepted' AND am.position > %(cut)s
+            WHERE am.commit_id = %(head)s
+              AND am.position > %(cut)s
               AND am.position <= %(upto)s
-              AND (%(known_at)s::timestamptz IS NULL OR re.created_at IS NULL OR re.created_at <= %(known_at)s)
+              AND sr.lifecycle = 'accepted'
               AND coalesce(sr.metadata->>'disabled', '') NOT IN ('true', 'allBefore')
               AND coalesce(sr.metadata->>'isComment', 'false') <> 'true'
               AND NOT (%(replies)s AND coalesce(sr.metadata->>'role', '') = 'user')  -- PHASE-48 D3
-            ORDER BY sr.id, re.embedding <=> %(q)s::vector
+              AND EXISTS (SELECT 1 FROM revision_text rt
+                          WHERE rt.source_revision_id = sr.id AND rt.normalizer = %(norm)s)
+        ),
+        best AS (
+            SELECT DISTINCT ON (e.id)
+                   e.id, e.position, e.turn,
+                   1 - (re.embedding <=> %(q)s::vector) AS sim,
+                   re.text_start, re.text_end
+            FROM elig e
+            JOIN revision_embedding re
+              ON re.source_revision_id = e.id
+             AND re.projection = %(projection)s
+             AND re.dim = %(dim)s
+            WHERE (%(known_at)s::timestamptz IS NULL OR re.created_at IS NULL OR re.created_at <= %(known_at)s)
+            ORDER BY e.id, re.embedding <=> %(q)s::vector, re.chunk
+        ),
+        top AS MATERIALIZED (
+            SELECT id, position, turn, sim, text_start, text_end
+            FROM best
+            ORDER BY sim DESC
+            LIMIT %(limit)s
         )
-        SELECT * FROM best ORDER BY sim DESC LIMIT %(limit)s
+        SELECT top.id, top.position, top.turn, so.host_logical_id, rt.clean_content AS clean,
+               sr.metadata->>'role' AS role, sr.metadata->>'name' AS name,
+               top.sim, top.text_start, top.text_end
+        FROM top
+        JOIN source_revision sr ON sr.id = top.id
+        JOIN source_object so ON so.id = sr.source_object_id
+        JOIN revision_text rt ON rt.source_revision_id = top.id AND rt.normalizer = %(norm)s
+        ORDER BY top.sim DESC
         """,
         {"q": vector_literal(query_vec), "projection": projection_key, "dim": len(query_vec), "head": head, "cut": cut,
          "limit": limit, "norm": normtext.active(), "upto": 2**31 - 1 if upto is None else upto,

@@ -240,6 +240,7 @@ class Resolution:
         self.persona, derived = persona_parts(persona)
         self._detached = _detached(links, splits, self.persona)
         self._memo: dict[tuple[str | None, str | None], Node] = {}
+        self._entity_cache: dict[tuple[str | None, str | None], dict[str, Any] | None] = {}
         persona_node: Node = ("character", PERSONA)
         n_ = self._n
         first: dict[Node, tuple[int, str]] = {}  # node → (order, spelling) of its first mention on the head

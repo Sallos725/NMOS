@@ -260,8 +260,8 @@ def test_api_routes_package_mounts_all_100_routes_in_safe_order():
 
     app = api.create_app()
     mounted = _mounted_routes(app)
-    assert len(mounted) == 100
-    assert len(set(mounted)) == 100, "duplicate (methods, path) route detected"
+    assert len(mounted) == 101
+    assert len(set(mounted)) == 101, "duplicate (methods, path) route detected"
 
     # Static routes must precede parameterized siblings
     paths = [p for _, p in mounted]

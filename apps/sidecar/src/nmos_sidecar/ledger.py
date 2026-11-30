@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import hashlib
 from typing import Any
 from uuid import UUID
 
@@ -13,6 +14,7 @@ from psycopg.types.json import Jsonb
 from .canonical import normalize_text, revision_hash, storable
 from .ids import uuid7
 from .reconcile import Entry, Lifecycle, Plan, RevKey, apply_ops, turn_layout
+from .state import CARD_SQL
 
 META_KEYS = ("chatId", "role", "saying", "name", "otherUser", "isComment", "disabled", "swipeId", "generationId")
 
@@ -519,4 +521,94 @@ def refresh_turns(conn: psycopg.Connection, turns: int) -> int:
                     cur.executemany("UPDATE active_membership SET turn = %s, turn_hash = %s"
                                     " WHERE commit_id = %s AND position = %s", changed)
             updated += len(changed)
+    if updated:
+        from .facts import clear_memory_view_cache
+        clear_memory_view_cache()
     return updated
+
+
+def head_keys(conn: psycopg.Connection, head_commit_id: UUID) -> list[tuple[str, str]]:
+    """Ordered `(host_logical_id, revision_hash)` pairs of `head_commit_id` (2-column lean read for delta sync)."""
+    rows = conn.execute(
+        "SELECT so.host_logical_id, sr.revision_hash"
+        " FROM active_membership am"
+        " JOIN source_revision sr ON sr.id = am.source_revision_id"
+        " JOIN source_object so ON so.id = sr.source_object_id"
+        " WHERE am.commit_id = %s ORDER BY am.position",
+        (head_commit_id,),
+    ).fetchall()
+    return [(r["host_logical_id"], r["revision_hash"]) for r in rows]
+
+
+_MEMORY_REV_SQL = f"""
+SELECT
+    c.head_commit_id,
+    c.head_manifest_hash,
+    c.memory_strict,
+    c.memory_narrator,
+    c.replies_only,
+    c.canon_manifest_id,
+    c.host_persona_name,
+    coalesce(c.branch_inherit->>'status', '') AS branch_status,
+    {CARD_SQL} AS card,
+    (SELECT count(*) || ':' || coalesce(sum(hashtextextended(r.xmin::text || ':' || r.id::text, 0)), 0)
+       FROM owner_repair r WHERE r.conversation_id = c.id AND r.removed_at IS NULL) AS repairs_sig,
+    (SELECT count(*) || ':' || coalesce(sum(hashtextextended(l.xmin::text || ':' || l.id::text, 0)), 0)
+       FROM entity_link l WHERE l.conversation_id = c.id AND l.removed_at IS NULL) AS links_sig,
+    (SELECT coalesce(cc.id::text, '')
+       FROM conversation_carry cc WHERE cc.target_conversation_id = c.id AND cc.removed_at IS NULL
+       ORDER BY cc.created_at DESC LIMIT 1) AS carry_sig,
+    (SELECT count(*) || ':' || coalesce(
+            (SELECT s2.id::text FROM summary s2 WHERE s2.conversation_id = c.id AND s2.discarded_at IS NULL
+             ORDER BY s2.id DESC LIMIT 1), '')
+       FROM summary s WHERE s.conversation_id = c.id AND s.discarded_at IS NULL) AS summary_sig,
+    (SELECT coalesce(string_agg(extract(epoch from x.updated_at)::text || ':' || x.id::text, ','), '')
+       FROM (
+           SELECT j.updated_at, j.id
+             FROM job j
+             LEFT JOIN source_revision sr
+                    ON j.kind IN ('extract', 'embed')
+                   AND j.payload ? 'revision_id'
+                   AND j.payload->>'revision_id' ~ '^[0-9a-fA-F-]{{36}}$'
+                   AND sr.id = (j.payload->>'revision_id')::uuid
+            WHERE j.conversation_id = c.id
+              AND j.status IN ('done', 'obsolete')
+              AND (sr.id IS NULL OR sr.lifecycle = 'accepted')
+            ORDER BY j.updated_at DESC, j.id DESC
+            LIMIT 8
+       ) x) AS jobs_sig
+FROM conversation c
+"""
+
+
+def _hash_memory_rev(row: dict[str, Any], config_rev: str) -> str:
+    parts = (
+        config_rev,
+        str(row["head_commit_id"] or ""),
+        str(row["head_manifest_hash"] or ""),
+        "1" if row["memory_strict"] else "0",
+        str(row["memory_narrator"] or ""),
+        "1" if row["replies_only"] else "0",
+        str(row["canon_manifest_id"] or ""),
+        str(row["host_persona_name"] or ""),
+        str(row["branch_status"] or ""),
+        str(row["card"] or ""),
+        str(row["repairs_sig"] or ""),
+        str(row["links_sig"] or ""),
+        str(row["carry_sig"] or ""),
+        str(row["summary_sig"] or ""),
+        str(row["jobs_sig"] or ""),
+    )
+    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:32]
+
+
+def memory_rev(conn: psycopg.Connection, conv_id: UUID, config_rev: str = "") -> str | None:
+    """Lightweight read-only memory revision fingerprint for K59 cache invalidation (zero row locks)."""
+    row = conn.execute(_MEMORY_REV_SQL + " WHERE c.id = %s", (conv_id,)).fetchone()
+    return _hash_memory_rev(row, config_rev) if row is not None else None
+
+
+def memory_rev_for_chat(conn: psycopg.Connection, host: str, chat_id: str, config_rev: str = "") -> str | None:
+    """Read-only memory revision fingerprint addressed by `(host, chat_id)`."""
+    row = conn.execute(_MEMORY_REV_SQL + " WHERE c.host = %s AND c.host_chat_ref = %s", (host, chat_id)).fetchone()
+    return _hash_memory_rev(row, config_rev) if row is not None else None

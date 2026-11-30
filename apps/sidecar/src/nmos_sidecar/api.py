@@ -6,6 +6,7 @@ import base64
 import binascii
 from collections import OrderedDict
 from collections.abc import Mapping
+import hashlib
 import hmac
 import logging
 import os
@@ -74,7 +75,7 @@ from .state import CARD_SQL, card_before_sync, card_of, history as state_history
 log = logging.getLogger("nmos.sidecar")
 
 
-def _entries(request: ReconcileRequest, start: int = 0) -> list[Entry]:
+def _entries_from(messages: list[Any], start: int = 0) -> list[Entry]:
     return [
         Entry(
             host_logical_id=m.host_logical_id,
@@ -87,15 +88,25 @@ def _entries(request: ReconcileRequest, start: int = 0) -> list[Entry]:
             generation_id=m.generation_id,
             special_comments=tuple(m.special_comments),
         )
-        for m in request.messages[start:]
+        for m in messages[start:]
     ]
 
 
-def _compact_observation(body: ReconcileRequest, result, base_hash: str | None, base_len: int) -> dict:
+def _entries(request: ReconcileRequest, start: int = 0) -> list[Entry]:
+    return _entries_from(request.messages or [], start)
+
+
+def _compact_observation(body: ReconcileRequest, result, base_hash: str | None, base_len: int,
+                         items: list[Any] | None = None) -> dict:
     """Host manifest as observed: every entry when a commit is created, only the appended tail otherwise."""
     appended = result.commit_reason is None
+    if items is not None:
+        source = items
+    else:
+        msgs = body.messages if body.messages is not None else (body.delta_messages or [])
+        source = msgs[base_len if (appended and body.messages is not None) else 0:]
     rows = [[m.host_logical_id, m.revision_hash, m.role, m.disabled, m.is_comment, m.swipe_id, m.swipe_count,
-             m.generation_id, m.special_comments or None] for m in body.messages[base_len if appended else 0:]]
+             m.generation_id, list(m.special_comments) or None] for m in source]
     columns = ["host_logical_id", "revision_hash", "role", "disabled", "is_comment", "swipe_id", "swipe_count",
                "generation_id", "special_comments"]
     # PHASE-67: an output sync says so; a request sync's observation stays as it was (compaction keeps the key)
@@ -190,6 +201,7 @@ class RuntimeSnapshot:
     active_extractor: str | None = None
     active_summarizer: str | None = None
     active_canon: str | None = None
+    config_rev: str = ""
 
     def __getitem__(self, key: str) -> Any:
         try:
@@ -232,19 +244,45 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         active_ex = data["active_extractor"] if "active_extractor" in data else (prev.active_extractor if prev else None)
         active_sm = data["active_summarizer"] if "active_summarizer" in data else (prev.active_summarizer if prev else None)
         active_cg = data["active_canon"] if "active_canon" in data else (prev.active_canon if prev else None)
+        recall = data["recall"]
+        rules = data["rules"]
+        proj = data["projection"]
+        rev_parts = (
+            str(active_ex or ""),
+            str(active_sm or ""),
+            str(active_cg or ""),
+            str(proj.key if proj else ""),
+            str(rules.version if rules else ""),
+            str(recall.policy),
+            str(recall.top_k),
+            str(recall.threshold),
+            str(recall.facts_limit),
+            str(recall.events_limit),
+            str(recall.threads_limit),
+            str(recall.rest_after),
+            str(recall.vector_min_sim),
+            "1" if recall.pin_at_mentions else "0",
+            repr(sorted((k, tuple(v)) for k, v in (
+                recall.pins_by_card.items() if isinstance(recall.pins_by_card, Mapping) else (recall.pins_by_card or ())
+            ))),
+            "1" if recall.reranker is not None else "0",
+            str(normtext.active()),
+        )
+        cfg_rev = hashlib.sha256("\x1f".join(rev_parts).encode("utf-8")).hexdigest()[:24]
         return RuntimeSnapshot(
             settings=data["settings"],
-            rules=data["rules"],
+            rules=rules,
             overrides=dict(data["overrides"]),
             extractor=data["extractor"],
-            projection=data["projection"],
+            projection=proj,
             summarizer=data["summarizer"],
             canon=data["canon"],
             reveal=data["reveal"],
-            recall=data["recall"],
+            recall=recall,
             active_extractor=active_ex,
             active_summarizer=active_sm,
             active_canon=active_cg,
+            config_rev=cfg_rev,
         )
 
     def _publish(data: Mapping[str, Any] | RuntimeSnapshot) -> RuntimeSnapshot:

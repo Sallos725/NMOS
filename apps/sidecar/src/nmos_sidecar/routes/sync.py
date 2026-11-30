@@ -10,7 +10,15 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 import psycopg
 
-from ..canonical import manifest_hash, manifest_hashes, normalize_text
+from ..canonical import (
+    extend_manifest_hash,
+    get_manifest_midstate,
+    manifest_hash,
+    manifest_hashes,
+    normalize_text,
+    open_manifest_midstate,
+    seed_manifest_midstate,
+)
 from ..extraction import enqueue_after_apply
 from ..ids import uuid7
 from ..models import (
@@ -113,8 +121,11 @@ def router(ctx: AppContext) -> APIRouter:
         if len(messages) == length:
             if manifest_hash(keys) != conv.head_manifest_hash:
                 return None
-            return ReconcileResponse(conversation_id=conv.id, status="noop", active_commit=conv.head_commit_id,
-                                     manifest_hash=conv.head_manifest_hash)
+            return ReconcileResponse(
+                conversation_id=conv.id, status="noop", active_commit=conv.head_commit_id,
+                manifest_hash=conv.head_manifest_hash, head_length=length,
+                memory_rev=ledger.memory_rev(conn, conv.id, s.config_rev),
+            )
         prefix_hash, full_hash = manifest_hashes(keys, length)
         if prefix_hash != conv.head_manifest_hash:
             return None
@@ -130,6 +141,7 @@ def router(ctx: AppContext) -> APIRouter:
             return ReconcileResponse(
                 conversation_id=conv.id, status="needs_bodies", active_commit=None, manifest_hash=full_hash,
                 needed_bodies=[RevisionRef(host_logical_id=k[0], revision_hash=k[1]) for k in needed],
+                head_length=length, memory_rev=ledger.memory_rev(conn, conv.id, s.config_rev),
             )
         tail = ledger.load_tail(conn, conv, length, settings.extract_turns)
         if tail is None:
@@ -149,8 +161,135 @@ def router(ctx: AppContext) -> APIRouter:
         enqueue(conn, conv.id, tail.entries[offset:], lifecycle, entries[offset:], {**lifecycle, **result.lifecycle},
                 revision_ids, body.trigger, conv.inherited, snap=s)
         summarize_after(conn, conv.id, head, since=length, snap=s)
-        return ReconcileResponse(conversation_id=conv.id, status="applied", active_commit=head,
-                                 manifest_hash=full_hash, changes_summary=result.summary, commit_reason=None)
+        return ReconcileResponse(
+            conversation_id=conv.id, status="applied", active_commit=head,
+            manifest_hash=full_hash, changes_summary=result.summary, commit_reason=None,
+            head_length=len(messages), memory_rev=ledger.memory_rev(conn, conv.id, s.config_rev),
+        )
+
+    def _apply_full_plan(conn, conv, body: ReconcileRequest, state, manifest, s: RuntimeSnapshot) -> ReconcileResponse:
+        head_len = len(state.head or [])
+        result = plan(state.head, conv.head_manifest_hash, manifest, state.known, state.lifecycle,
+                      settings.large_divergence_ratio)
+        if result.kind == "noop":
+            return ReconcileResponse(
+                conversation_id=conv.id, status="noop", active_commit=conv.head_commit_id,
+                manifest_hash=result.manifest_hash, head_length=head_len,
+                memory_rev=ledger.memory_rev(conn, conv.id, s.config_rev),
+            )
+        if result.kind == "needs_bodies":
+            return ReconcileResponse(
+                conversation_id=conv.id, status="needs_bodies", active_commit=None, manifest_hash=result.manifest_hash,
+                needed_bodies=[RevisionRef(host_logical_id=k[0], revision_hash=k[1]) for k in result.needed],
+                head_length=head_len, memory_rev=ledger.memory_rev(conn, conv.id, s.config_rev),
+            )
+        obs_items = manifest[head_len:] if result.commit_reason is None else manifest
+        observation = ledger.record_observation(
+            conn, conv.id, "manifest", result.manifest_hash,
+            _compact_observation(body, result, conv.head_manifest_hash, head_len, items=obs_items),
+            f"{conv.id}:{result.manifest_hash}:manifest",
+        )
+        head = ledger.apply_plan(conn, conv, state, result, observation, manifest, settings.extract_turns)
+        inherited = conv.inherited
+        if state.head is None and result.branch:  # PHASE-67 part 2: before the jobs, so none is queued for the prefix
+            inherited = (branch.on_first_sync(conn, conv.id) or {}).get("status") == "done"
+        enqueue(conn, conv.id, state.head, state.lifecycle, manifest, {**state.lifecycle, **result.lifecycle},
+                state.revision_ids, body.trigger, inherited, snap=s)
+        summarize_after(conn, conv.id, head, since=head_len if result.commit_reason is None else None, snap=s)
+        return ReconcileResponse(
+            conversation_id=conv.id, status="applied", active_commit=head,
+            manifest_hash=result.manifest_hash, changes_summary=result.summary,
+            commit_reason=result.commit_reason, head_length=len(manifest),
+            memory_rev=ledger.memory_rev(conn, conv.id, s.config_rev),
+        )
+
+    def delta_reconcile(conn, conv, body: ReconcileRequest, s: RuntimeSnapshot) -> ReconcileResponse:
+        """Suffix-Delta reconcile (Phase 75 W2-1): verifies base head, handles noop/append/divergence without full upload."""
+        head_len = ledger.head_length(conn, conv.head_commit_id) if conv.head_commit_id is not None else 0
+        if (conv.head_commit_id is None
+                or conv.head_manifest_hash != body.base_manifest_hash
+                or (body.base_commit_id is not None and conv.head_commit_id != body.base_commit_id)
+                or head_len != body.base_length):
+            return ReconcileResponse(
+                conversation_id=conv.id, status="need_full_manifest", active_commit=conv.head_commit_id,
+                manifest_hash=conv.head_manifest_hash or "", head_length=head_len,
+                memory_rev=ledger.memory_rev(conn, conv.id, s.config_rev),
+            )
+        delta_msgs = body.delta_messages or []
+        delta_start = body.delta_start if body.delta_start is not None else head_len
+        # Path A: Delta Noop
+        if delta_start == head_len and not delta_msgs:
+            return ReconcileResponse(
+                conversation_id=conv.id, status="noop", active_commit=conv.head_commit_id,
+                manifest_hash=conv.head_manifest_hash, head_length=head_len,
+                memory_rev=ledger.memory_rev(conn, conv.id, s.config_rev),
+            )
+        # Path B: Delta Pure Append using open-prefix SHA-256 midstate LRU + plan_append
+        if settings.append_fast_path and delta_start == head_len and delta_msgs and head_len > 0:
+            suffix = [(m.host_logical_id, m.revision_hash) for m in delta_msgs]
+            ids = [k[0] for k in suffix]
+            if len(set(ids)) == len(ids) and not any(m.disabled == "allBefore" for m in delta_msgs):
+                stored, in_head = ledger.revisions_of(conn, conv, ids)
+                if not in_head:
+                    open_h = get_manifest_midstate(conv.head_manifest_hash, head_len)
+                    if open_h is None:
+                        hk = ledger.head_keys(conn, conv.head_commit_id)
+                        if len(hk) == head_len:
+                            h_hex, open_h = open_manifest_midstate(hk)
+                            if h_hex == conv.head_manifest_hash:
+                                seed_manifest_midstate(h_hex, head_len, open_h)
+                            else:
+                                open_h = None
+                    if open_h is not None:
+                        full_hash, next_open = extend_manifest_hash(open_h, head_len, suffix)
+                        needed = list(dict.fromkeys(k for k in suffix if k not in stored))
+                        if needed:
+                            return ReconcileResponse(
+                                conversation_id=conv.id, status="needs_bodies", active_commit=None,
+                                manifest_hash=full_hash,
+                                needed_bodies=[RevisionRef(host_logical_id=k[0], revision_hash=k[1]) for k in needed],
+                                head_length=head_len, memory_rev=ledger.memory_rev(conn, conv.id, s.config_rev),
+                            )
+                        tail = ledger.load_tail(conn, conv, head_len, settings.extract_turns)
+                        if tail is not None:
+                            entries = tail.entries + api._entries_from(delta_msgs)
+                            lifecycle = {**tail.lifecycle, **{k: stored[k][0] for k in suffix}}
+                            revision_ids = {**tail.revision_ids, **{k: stored[k][1] for k in suffix}}
+                            result = plan_append(tail.start, tail.entries, entries, full_hash, lifecycle)
+                            observation = ledger.record_observation(
+                                conn, conv.id, "manifest", full_hash,
+                                _compact_observation(body, result, conv.head_manifest_hash, head_len, items=delta_msgs),
+                                f"{conv.id}:{full_hash}:manifest",
+                            )
+                            head = ledger.apply_append(conn, conv, tail, result, observation, entries, revision_ids,
+                                                       settings.extract_turns)
+                            offset = tail.turn_start - tail.start
+                            enqueue(conn, conv.id, tail.entries[offset:], lifecycle, entries[offset:],
+                                    {**lifecycle, **result.lifecycle}, revision_ids, body.trigger, conv.inherited, snap=s)
+                            summarize_after(conn, conv.id, head, since=head_len, snap=s)
+                            new_len = head_len + len(delta_msgs)
+                            seed_manifest_midstate(full_hash, new_len, next_open)
+                            return ReconcileResponse(
+                                conversation_id=conv.id, status="applied", active_commit=head,
+                                manifest_hash=full_hash, changes_summary=result.summary, commit_reason=None,
+                                head_length=new_len, memory_rev=ledger.memory_rev(conn, conv.id, s.config_rev),
+                            )
+        # Path C: Delta Divergence (reroll, H14 tail truncation, swipe, tail edit, allBefore)
+        if delta_msgs:
+            suffix = [(m.host_logical_id, m.revision_hash) for m in delta_msgs]
+            stored, _ = ledger.revisions_of(conn, conv, list(dict.fromkeys(k[0] for k in suffix)))
+            needed = list(dict.fromkeys(k for k in suffix if k not in stored))
+            if needed:
+                hk = ledger.head_keys(conn, conv.head_commit_id)
+                full_hash = manifest_hash(hk[:delta_start] + suffix)
+                return ReconcileResponse(
+                    conversation_id=conv.id, status="needs_bodies", active_commit=None, manifest_hash=full_hash,
+                    needed_bodies=[RevisionRef(host_logical_id=k[0], revision_hash=k[1]) for k in needed],
+                    head_length=head_len, memory_rev=ledger.memory_rev(conn, conv.id, s.config_rev),
+                )
+        state = ledger.load_state(conn, conv)
+        manifest = (state.head or [])[:delta_start] + api._entries_from(delta_msgs)
+        return _apply_full_plan(conn, conv, body, state, manifest, s)
 
     def do_reconcile(conn, body: ReconcileRequest, snap: RuntimeSnapshot | None = None) -> ReconcileResponse:
         s = _snap() if snap is None else snap
@@ -160,37 +299,15 @@ def router(ctx: AppContext) -> APIRouter:
                                         body.chat_name, body.persona_name)
         if needs_card(s.rules) and api.card_of(conn, conv.id) != card:  # G7.2: its card changed, not just its name
             api.reparse_conversation(conn, s.rules, conv.id)
+        if body.delta_messages is not None:
+            return delta_reconcile(conn, conv, body, s)
         if settings.append_fast_path and conv.head_commit_id is not None:
             fast = append_reconcile(conn, conv, body, snap=s)
             if fast is not None:
                 return fast
         state = ledger.load_state(conn, conv)
         manifest = _entries(body)
-        result = plan(state.head, conv.head_manifest_hash, manifest, state.known, state.lifecycle,
-                      settings.large_divergence_ratio)
-        if result.kind == "noop":
-            return ReconcileResponse(conversation_id=conv.id, status="noop", active_commit=conv.head_commit_id,
-                                     manifest_hash=result.manifest_hash)
-        if result.kind == "needs_bodies":
-            return ReconcileResponse(
-                conversation_id=conv.id, status="needs_bodies", active_commit=None, manifest_hash=result.manifest_hash,
-                needed_bodies=[RevisionRef(host_logical_id=k[0], revision_hash=k[1]) for k in result.needed],
-            )
-        observation = ledger.record_observation(
-            conn, conv.id, "manifest", result.manifest_hash,
-            _compact_observation(body, result, conv.head_manifest_hash, len(state.head or [])),
-            f"{conv.id}:{result.manifest_hash}:manifest",
-        )
-        head = ledger.apply_plan(conn, conv, state, result, observation, manifest, settings.extract_turns)
-        inherited = conv.inherited
-        if state.head is None and result.branch:  # PHASE-67 part 2: before the jobs, so none is queued for the prefix
-            inherited = (branch.on_first_sync(conn, conv.id) or {}).get("status") == "done"
-        enqueue(conn, conv.id, state.head, state.lifecycle, manifest, {**state.lifecycle, **result.lifecycle},
-                state.revision_ids, body.trigger, inherited, snap=s)
-        summarize_after(conn, conv.id, head, since=len(state.head or []) if result.commit_reason is None else None, snap=s)
-        return ReconcileResponse(conversation_id=conv.id, status="applied", active_commit=head,
-                                 manifest_hash=result.manifest_hash, changes_summary=result.summary,
-                                 commit_reason=result.commit_reason)
+        return _apply_full_plan(conn, conv, body, state, manifest, s)
 
     def _stored_content(conn: psycopg.Connection, host: str, chat_id: str,
                         host_logical_id: str, revision_hash: str) -> str | None:
@@ -204,21 +321,46 @@ def router(ctx: AppContext) -> APIRouter:
             ).fetchone()
         return row["content"] if row is not None else None
 
+    def _latest_char_before(conn: psycopg.Connection, host: str, chat_id: str, before_pos: int) -> str | None:
+        """Latest active `char` content before `before_pos` on the head (fallback for delta prefetch)."""
+        with conn.transaction():
+            rows = conn.execute(
+                "SELECT sr.content, sr.metadata FROM conversation c"
+                " JOIN active_membership am ON am.commit_id = c.head_commit_id"
+                " JOIN source_revision sr ON sr.id = am.source_revision_id"
+                " WHERE c.host = %s AND c.host_chat_ref = %s AND am.position < %s"
+                " ORDER BY am.position DESC LIMIT 16",
+                (host, chat_id, before_pos),
+            ).fetchall()
+        for r in rows:
+            meta = r["metadata"] or {}
+            if meta.get("disabled") == "allBefore":
+                return None
+            if meta.get("role") == "char" and not meta.get("disabled") and not meta.get("isComment"):
+                return r["content"]
+        return None
+
     def _prefetch_previous_reply(conn: psycopg.Connection, host: str, chat_id: str,
-                                 messages: list[Any], bodies: list[Any] = ()) -> str:
+                                 messages: list[Any], bodies: list[Any] = (),
+                                 before_pos: int | None = None) -> str:
         """Normalized text of the active `char` message before the synced user message (PHASE-60 S5, ADR 0084).
 
         Reads from `bodies` first, else one indexed lookup of that stored revision. Fails open to "" on any
         error so the prefetch falls back to the message alone; a mismatch with `/v1/retrieve` only misses
         `prefetched.take` and costs the usual bounded wait (`embed_timeout_ms` after recall's reads, D70)."""
         prev = None
+        hit_cut = False
         for m in reversed(messages[:-1]):
             if m.disabled == "allBefore":
+                hit_cut = True
                 break
             if m.role == "char" and not m.disabled and not m.is_comment:
                 prev = m
                 break
         if prev is None:
+            if before_pos is not None and not hit_cut:
+                raw = _latest_char_before(conn, host, chat_id, before_pos)
+                return normtext.clean(normalize_text(raw)) if raw else ""
             return ""
         raw = next((b.content for b in bodies if b.host_logical_id == prev.host_logical_id
                     and b.revision_hash == prev.revision_hash), None)
@@ -227,14 +369,16 @@ def router(ctx: AppContext) -> APIRouter:
         return normtext.clean(normalize_text(raw)) if raw else ""  # as the retrieve's query is (PHASE-66 part 5)
 
     def _start_prefetch(conn: psycopg.Connection, host: str, chat_id: str, messages: list[Any],
-                        content: str, recall: RecallOptions, bodies: list[Any] = ()) -> None:
+                        content: str, recall: RecallOptions, bodies: list[Any] = (),
+                        before_pos: int | None = None) -> None:
         text = normtext.clean(normalize_text(content))  # the active normalizer, as the retrieve cleans its query
         if not text.strip():
             return
         embed_text = text
         if recall.policy in SEM_QUERY_POLICIES and len(text.strip()) < SEM_QUERY_MAX_CHARS:
             try:
-                sem = sem_query(text, _prefetch_previous_reply(conn, host, chat_id, messages, bodies))
+                sem = sem_query(text, _prefetch_previous_reply(conn, host, chat_id, messages, bodies,
+                                                               before_pos=before_pos))
                 if sem is not None:
                     embed_text = sem
             except Exception:  # noqa: BLE001 — fail open to today's text; a mismatch costs only the bounded wait
@@ -244,16 +388,37 @@ def router(ctx: AppContext) -> APIRouter:
 
     def prefetch_reconcile(body: ReconcileRequest, conn: psycopg.Connection, recall: RecallOptions) -> None:
         """Start the newest user message's embedding on reconcile-only request syncs (reroll/noop/edit)."""
-        if recall.embedder is None or body.trigger != "request" or not body.messages:
+        if recall.embedder is None or body.trigger != "request":
             return
-        last = body.messages[-1]
-        if last.role != "user" or last.disabled or last.is_comment:
-            return
+        msgs = body.messages if body.messages is not None else (body.delta_messages or [])
+        before_pos = body.delta_start if body.messages is None else None
         try:
-            content = _stored_content(conn, body.host, body.chat_id, last.host_logical_id, last.revision_hash)
-            if content is None:
-                return
-            _start_prefetch(conn, body.host, body.chat_id, body.messages, content, recall)
+            if msgs:
+                last = msgs[-1]
+                if last.role != "user" or last.disabled or last.is_comment:
+                    return
+                content = _stored_content(conn, body.host, body.chat_id, last.host_logical_id, last.revision_hash)
+                if content is None:
+                    return
+                _start_prefetch(conn, body.host, body.chat_id, msgs, content, recall, before_pos=before_pos)
+            elif body.delta_messages is not None:
+                # Delta noop / tail truncation: fetch the current head's tail revision directly.
+                with conn.transaction():
+                    row = conn.execute(
+                        "SELECT am.position, sr.content, sr.metadata FROM conversation c"
+                        " JOIN active_membership am ON am.commit_id = c.head_commit_id"
+                        " JOIN source_revision sr ON sr.id = am.source_revision_id"
+                        " WHERE c.host = %s AND c.host_chat_ref = %s"
+                        " ORDER BY am.position DESC LIMIT 1",
+                        (body.host, body.chat_id),
+                    ).fetchone()
+                if row is None:
+                    return
+                meta = row["metadata"] or {}
+                if meta.get("role") != "user" or meta.get("disabled") or meta.get("isComment"):
+                    return
+                _start_prefetch(conn, body.host, body.chat_id, [], row["content"], recall,
+                                before_pos=row["position"])
         except Exception:  # noqa: BLE001 — fail open; retrieve embeds on demand if prefetch misses
             pass
 
@@ -263,7 +428,7 @@ def router(ctx: AppContext) -> APIRouter:
         s = _snap()
         with request.app.state.pool.connection() as conn:
             res = do_reconcile(conn, body, snap=s)
-            if res.status != "needs_bodies":
+            if res.status not in ("needs_bodies", "need_full_manifest"):
                 prefetch_reconcile(body, conn, s.recall)
             return res
 
@@ -275,16 +440,21 @@ def router(ctx: AppContext) -> APIRouter:
         with `/v1/retrieve` costs only the usual bounded wait (D70). Nothing is stored; a text no retrieve asks for
         is dropped after a minute."""
         recall = _snap().recall if recall is None else recall
-        if recall.embedder is None or body.then_reconcile is None or not body.then_reconcile.messages:
+        if recall.embedder is None or body.then_reconcile is None:
             return
-        last = body.then_reconcile.messages[-1]
+        tr = body.then_reconcile
+        msgs = tr.messages if tr.messages is not None else (tr.delta_messages or [])
+        if not msgs:
+            return
+        last = msgs[-1]
         if last.role != "user" or last.disabled or last.is_comment:
             return
         content = next((b.content for b in body.bodies if b.host_logical_id == last.host_logical_id
                         and b.revision_hash == last.revision_hash), None)
         if content is None:
             return
-        _start_prefetch(conn, body.host, body.chat_id, body.then_reconcile.messages, content, recall, body.bodies)
+        before_pos = tr.delta_start if tr.messages is None else None
+        _start_prefetch(conn, body.host, body.chat_id, msgs, content, recall, body.bodies, before_pos=before_pos)
 
     @r.post("/v1/sync/bodies", response_model=BodiesResponse, dependencies=[Depends(auth)])
     def bodies(body: BodiesRequest, request: Request):
@@ -340,6 +510,8 @@ def router(ctx: AppContext) -> APIRouter:
         delay()
         s = _snap()
         with request.app.state.pool.connection() as conn:
+            # Phase 75 K59: capture memory_rev BEFORE retrieve so any worker commit during retrieve invalidates next hit.
+            rev = ledger.memory_rev_for_chat(conn, body.host, body.chat_id, s.config_rev)
             out = api.retrieve(conn, body, s.recall)
         lore = frozenset(k for k in body.canon_held if k.startswith("lore:"))
         conv_id = out.get("conversation_id")
@@ -360,15 +532,18 @@ def router(ctx: AppContext) -> APIRouter:
             vectors=out.get("vectors"),
             coverage=out.get("coverage"),
             trim=out.get("trim"),
+            memory_rev=rev if out["freshness"] == "fresh" else None,
         )
 
     @r.post("/v1/output", status_code=202, dependencies=[Depends(auth)])
     def output(body: OutputRequest, request: Request):
         # Provisional hint only (H7): the next request snapshot is authoritative.
+        s = _snap()
         with request.app.state.pool.connection() as conn:
             conv = ledger.lock_conversation(conn, body.host, body.chat_id, None)
             key = f"{conv.id}:{body.host_logical_id}:{body.generation_id}:{body.revision_hash}:output"
             ledger.record_observation(conn, conv.id, "output", None, body.model_dump(mode="json"), key)
-        return JSONResponse(status_code=202, content={"accepted": True})
+            rev = ledger.memory_rev(conn, conv.id, s.config_rev)
+        return JSONResponse(status_code=202, content={"accepted": True, "memory_rev": rev})
 
     return r

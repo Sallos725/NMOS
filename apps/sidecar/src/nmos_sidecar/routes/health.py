@@ -32,20 +32,23 @@ def router(ctx: AppContext) -> APIRouter:
                              "vectors": s.recall.embedder is not None,
                              "views": True,  # PHASE-52: the panel's new screens
                              "map": True,  # PHASE-55: the memory map
-                             "map_graph": True},  # and its drawing as data, for the panel (step 6)
+                             "map_graph": True,  # and its drawing as data, for the panel (step 6)
+                             "delta_sync": True},  # PHASE-75: backward-compatible Suffix-Delta sync & memory_rev
                 "generations": {"extract": s.active_extractor,
                                 "embed": s.projection.key if s.projection else None},
+                "worker": {"llm_concurrency": max(1, s.settings.worker_concurrency),
+                           "embed_concurrency": max(1, s.settings.worker_embed_concurrency)},
                 "rerank": {"configured": s.recall.reranker is not None},  # PHASE-60 S5: never its URL or key
                 "plugin": {"expected": plugin.expected(), "seen": plugins.recent()},
                 "install": settings.install or None}
 
     @r.get("/v1/worker/status", dependencies=[Depends(auth)])
-    def worker_status_route(request: Request):
+    def worker_status_route(request: Request, lanes: bool = False):
         """What the worker is doing (PHASE-61 S5): counts of the job table for the Status tab. Read-only, and never
         on the request path: `/v1/retrieve` does not call it. With the summary of the last hour's model calls (S6),
         added here rather than in `extraction.worker_status` so that `extraction` does not import `calls`."""
         with request.app.state.pool.connection() as conn:
-            status = worker_status(conn)
+            status = worker_status(conn, include_lanes=lanes)
             try:
                 with conn.transaction():  # a savepoint: a failed statement does not poison the connection
                     status["calls"] = model_calls.summary(conn, minutes=60)

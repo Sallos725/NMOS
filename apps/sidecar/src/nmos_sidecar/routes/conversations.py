@@ -214,14 +214,27 @@ def router(ctx: AppContext) -> APIRouter:
             return [{k: f.get(k) for k in ("id", "turn", "predicate", "subject", "object", "value", "text", "evidence")}
                     for f in dropped.find(conn, head, rt["active_extractor"], view_of(conn, head))]
 
+    @r.get("/v1/conversations/{conv_id}/memory-rev", dependencies=[Depends(auth)])
+    def conversation_memory_rev(conv_id: UUID, request: Request):
+        """Lightweight read-only memory revision probe for K59 plugin cache revalidation (Phase 75)."""
+        s = _snap()
+        with request.app.state.pool.connection() as conn:
+            rev = ledger.memory_rev(conn, conv_id, s.config_rev)
+            if rev is None:
+                raise HTTPException(status_code=404, detail="conversation not found")
+            return {"conversation_id": str(conv_id), "memory_rev": rev}
+
     @r.get("/v1/conversations/{conv_id}/coverage", dependencies=[Depends(auth)])
     def conversation_coverage(conv_id: UUID, request: Request, usage: bool = False):
         """How completely the active generations cover this chat's head (#8, #13); with `usage`, what its model
         calls used (ADR 0051), which the HUD's frequent polls leave out."""
+        s = _snap()
         with request.app.state.pool.connection() as conn:
             if readmodel.conversation(conn, conv_id) is None:
                 raise HTTPException(status_code=404, detail="conversation not found")
-            return coverage_view(conn, conv_id, usage)
+            out = coverage_view(conn, conv_id, usage, snap=s)
+            out["memory_rev"] = ledger.memory_rev(conn, conv_id, s.config_rev)
+            return out
 
     @r.get("/v1/conversations/{conv_id}/cut-turns", dependencies=[Depends(auth)])
     def cut_turns_preview(conv_id: UUID, request: Request):
