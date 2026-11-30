@@ -171,8 +171,8 @@ def _query_terms_v21(query: str) -> dict[str, float]:
     return out
 
 
-def query_words(query: str) -> list[str]:
-    return list(query_terms(query))
+def query_words(query: str, *, v21: bool = False) -> list[str]:
+    return list(query_terms(query, v21=v21))
 
 
 def named(query: str, names: dict[str, str]) -> tuple[set[str], set[str]]:

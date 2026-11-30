@@ -14,15 +14,14 @@ from nmos_sidecar.migrate import apply_migrations
 
 
 @pytest.fixture(scope="module")
-def results() -> Iterator[dict[str, list[Result]]]:
+def results(_migrated_template: str) -> Iterator[dict[str, list[Result]]]:
     names = [f"nmos_eval_{uuid.uuid4().hex[:10]}" for _ in MODES]
     with connect_admin() as admin:
         for name in names:
-            admin.execute(f'CREATE DATABASE "{name}"')
+            admin.execute(f'CREATE DATABASE "{name}" TEMPLATE "{_migrated_template}"')
     try:
         out = {}
         for mode, name in zip(MODES, names):
-            apply_migrations(_db_url(name))
             out[mode] = run_mode(mode, make_client, _db_url(name))
         yield out
     finally:

@@ -153,9 +153,9 @@ class Settings:
     cors_origins: tuple[str, ...] = field(
         default_factory=lambda: tuple(o.strip() for o in os.environ.get("NMOS_CORS_ORIGINS", "").split(",") if o.strip())
     )
-    recall_top_k: int = field(default_factory=lambda: int(os.environ.get("NMOS_RECALL_TOP_K", "5")))
-    recall_threshold: float = field(default_factory=lambda: float(os.environ.get("NMOS_RECALL_THRESHOLD", "0.4")))
-    large_divergence_ratio: float = field(default_factory=lambda: float(os.environ.get("NMOS_LARGE_DIVERGENCE_RATIO", "0.5")))
+    recall_top_k: int = field(default_factory=lambda: int(os.environ.get("NMOS_RECALL_TOP_K") or "5"))
+    recall_threshold: float = field(default_factory=lambda: float(os.environ.get("NMOS_RECALL_THRESHOLD") or "0.4"))
+    large_divergence_ratio: float = field(default_factory=lambda: float(os.environ.get("NMOS_LARGE_DIVERGENCE_RATIO") or "0.5"))
     # Verified append fast path (Track A, A1). "0" forces the full reconciliation path for every sync.
     append_fast_path: bool = field(default_factory=lambda: os.environ.get("NMOS_APPEND_FAST_PATH", "1") != "0")
     # Phase 2: LLM extraction (off unless NMOS_LLM_URL is set). OpenAI-compatible base URL, e.g.
@@ -164,7 +164,7 @@ class Settings:
     llm_model: str = field(default_factory=lambda: os.environ.get("NMOS_LLM_MODEL", ""))
     llm_api_key: str = field(default_factory=lambda: os.environ.get("NMOS_LLM_API_KEY", ""))
     llm_json_mode: bool = field(default_factory=lambda: os.environ.get("NMOS_LLM_JSON_MODE", "1") != "0")
-    llm_timeout_s: float = field(default_factory=lambda: float(os.environ.get("NMOS_LLM_TIMEOUT_S", "120")))
+    llm_timeout_s: float = field(default_factory=lambda: float(os.environ.get("NMOS_LLM_TIMEOUT_S") or "120"))
     # PHASE-61 S1 (ADR 0088): a JSON object merged at the top level into every request to the extraction model (a
     # reasoning effort, a provider preference); `{}` sends nothing more. Part of those generations only when not empty.
     llm_extra_body: dict[str, Any] = field(default_factory=_env_extra_body, hash=False)
@@ -215,12 +215,12 @@ class Settings:
     # unset variable as empty).
     extract_target_chars: int = field(
         default_factory=lambda: int(os.environ.get("NMOS_EXTRACT_TARGET_CHARS") or TARGET_CHARS[0]))
-    worker_concurrency: int = field(default_factory=lambda: int(os.environ.get("NMOS_WORKER_CONCURRENCY", "2")))
-    facts_limit: int = field(default_factory=lambda: int(os.environ.get("NMOS_FACTS_LIMIT", "8")))
+    worker_concurrency: int = field(default_factory=lambda: int(os.environ.get("NMOS_WORKER_CONCURRENCY") or "2"))
+    facts_limit: int = field(default_factory=lambda: int(os.environ.get("NMOS_FACTS_LIMIT") or "8"))
     # `event` facts among them (PHASE-7 Q4): the newest events of a main character would take every slot.
-    events_limit: int = field(default_factory=lambda: int(os.environ.get("NMOS_EVENTS_LIMIT", "3")))
+    events_limit: int = field(default_factory=lambda: int(os.environ.get("NMOS_EVENTS_LIMIT") or "3"))
     # Open promises in the packet (PHASE-7 Q5); 0 turns the section off.
-    threads_limit: int = field(default_factory=lambda: int(os.environ.get("NMOS_THREADS_LIMIT", "3")))
+    threads_limit: int = field(default_factory=lambda: int(os.environ.get("NMOS_THREADS_LIMIT") or "3"))
     # Phase 3: embeddings (off unless NMOS_EMBED_URL is set).
     embed_url: str = field(default_factory=lambda: os.environ.get("NMOS_EMBED_URL", ""))
     embed_model: str = field(default_factory=lambda: os.environ.get("NMOS_EMBED_MODEL", ""))

@@ -360,8 +360,9 @@ export function drawGraph(box: HTMLElement, g: Graph, open: (entity: string) => 
     left.textContent = g.words.left;
     buttons.append(left);
   }
-  // Gestures: one pointer pans, two pinch, a wheel zooms; a pointer that barely moved is a tap.
-  const pointers = new Map<number, { x: number; y: number }>();
+  // Gestures: mouse/pen single-pointer pans, touch single-finger scrolls the page (tap selects, two fingers pinch/pan),
+  // and wheel zooms; a pointer that barely moved is a tap (Phase 73 W0-4).
+  const pointers = new Map<number, { x: number; y: number; touch: boolean }>();
   let moved = 0;
   let downOn: Element | null = null; // what the finger went down on: a captured pointer's `up` targets the drawing
   const unit = (clientX: number, clientY: number) => {
@@ -371,9 +372,13 @@ export function drawGraph(box: HTMLElement, g: Graph, open: (entity: string) => 
   };
   const limits = () => [scaleOf(fit) * 0.8, Math.max(scaleOf(fit) * 8, 3)] as const;
   svg.addEventListener('pointerdown', (ev) => {
-    pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    const touch = ev.pointerType === 'touch';
+    pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY, touch });
     if (pointers.size === 1) { moved = 0; downOn = ev.target instanceof Element ? ev.target : null; }
-    svg.setPointerCapture?.(ev.pointerId);
+    // Never capture a lone touch pointer so native vertical page scroll (touch-action: pan-y) is not trapped.
+    if (!touch || pointers.size >= 2) {
+      svg.setPointerCapture?.(ev.pointerId);
+    }
   });
   svg.addEventListener('pointermove', (ev) => {
     const last = pointers.get(ev.pointerId);
@@ -381,6 +386,10 @@ export function drawGraph(box: HTMLElement, g: Graph, open: (entity: string) => 
     const s = scaleOf(view);
     if (pointers.size === 1) {
       moved += Math.abs(ev.clientX - last.x) + Math.abs(ev.clientY - last.y);
+      if (last.touch) {
+        pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY, touch: true });
+        return;
+      }
       view = { ...view, x: view.x - (ev.clientX - last.x) / s, y: view.y - (ev.clientY - last.y) / s };
     } else if (pointers.size === 2) {
       const [p, q] = [...pointers.entries()].map(([id, at]) => (id === ev.pointerId ? { x: ev.clientX, y: ev.clientY } : at));
@@ -388,9 +397,13 @@ export function drawGraph(box: HTMLElement, g: Graph, open: (entity: string) => 
       const before = Math.hypot(p0!.x - q0!.x, p0!.y - q0!.y), after = Math.hypot(p!.x - q!.x, p!.y - q!.y);
       const mid = unit((p!.x + q!.x) / 2, (p!.y + q!.y) / 2);
       if (before > 0) view = zoomAt(view, after / before, mid.x, mid.y, size().w, ...limits());
+      const dx = ((p!.x + q!.x) - (p0!.x + q0!.x)) / 2;
+      const dy = ((p!.y + q!.y) - (p0!.y + q0!.y)) / 2;
+      const s2 = scaleOf(view);
+      view = { ...view, x: view.x - dx / s2, y: view.y - dy / s2 };
       moved += 99;
     }
-    pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY, touch: last.touch });
     apply();
   });
   const up = (ev: PointerEvent) => {

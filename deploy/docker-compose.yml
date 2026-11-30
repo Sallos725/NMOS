@@ -9,17 +9,26 @@ x-nmos-env: &nmos-env
   NMOS_ALLOWED_HOSTS: ${NMOS_ALLOWED_HOSTS:-}
   NMOS_CORS_ORIGINS: ${NMOS_CORS_ORIGINS:-http://localhost:6001,http://127.0.0.1:6001}
   NMOS_PARSERS_FILE: ${NMOS_PARSERS_FILE:-}
+  NMOS_RECALL_TOP_K: ${NMOS_RECALL_TOP_K:-5}
   NMOS_RECALL_THRESHOLD: ${NMOS_RECALL_THRESHOLD:-0.4}
+  NMOS_LARGE_DIVERGENCE_RATIO: ${NMOS_LARGE_DIVERGENCE_RATIO:-0.5}
+  NMOS_APPEND_FAST_PATH: ${NMOS_APPEND_FAST_PATH:-1}
+  NMOS_FACTS_LIMIT: ${NMOS_FACTS_LIMIT:-8}
+  NMOS_EVENTS_LIMIT: ${NMOS_EVENTS_LIMIT:-3}
+  NMOS_THREADS_LIMIT: ${NMOS_THREADS_LIMIT:-3}
   NMOS_LLM_URL: ${NMOS_LLM_URL:-}
   NMOS_LLM_MODEL: ${NMOS_LLM_MODEL:-}
   NMOS_LLM_API_KEY: ${NMOS_LLM_API_KEY:-}
   NMOS_LLM_JSON_MODE: ${NMOS_LLM_JSON_MODE:-1}
+  NMOS_LLM_TIMEOUT_S: ${NMOS_LLM_TIMEOUT_S:-120}
   NMOS_LLM_EXTRA_BODY: ${NMOS_LLM_EXTRA_BODY:-}  # empty: {} (PHASE-61 S1), a JSON object as text
   NMOS_LLM_NO_TEMPERATURE: ${NMOS_LLM_NO_TEMPERATURE:-}  # empty or 0: temperature 0 is sent (PHASE-61 S1b)
   NMOS_EXTRACT_TURNS: ${NMOS_EXTRACT_TURNS:-3}
   NMOS_EXTRACT_HINTS: ${NMOS_EXTRACT_HINTS:-40}
   NMOS_EXTRACT_BACKFILL: ${NMOS_EXTRACT_BACKFILL:-100}
-  NMOS_EXTRACT_COMPILER: ${NMOS_EXTRACT_COMPILER:-}  # empty: extract-v16 (extract-v15/-v17/-v18/-v19/-v20 selectable; switching among v16/v18/v19/v20 queues nothing)
+  NMOS_EXTRACT_COMPILER: ${NMOS_EXTRACT_COMPILER:-}  # empty: extract-v16 (extract-v15/-v17/-v18/-v19/-v20/-v21 selectable; switching among v16/v18/v19/v20/v21 queues nothing)
+  NMOS_NORMALIZER: ${NMOS_NORMALIZER:-}  # empty: clean-v3 (clean-v4 selectable; startup only)
+  NMOS_EXTRACT_ON_OUTPUT: ${NMOS_EXTRACT_ON_OUTPUT:-}  # empty: on (PHASE-67); 0 turns off
   NMOS_EXTRACT_TARGET_CHARS: ${NMOS_EXTRACT_TARGET_CHARS:-}  # empty: 6000, the cap as before (PHASE-62; 6000 to 36000; a change queues nothing)
   NMOS_SUMMARIES: ${NMOS_SUMMARIES:-}  # empty: on (the image's default); 0 turns summaries off
   NMOS_CANON_FACTS: ${NMOS_CANON_FACTS:-}  # empty: on (the image's default); 0 turns canon facts off

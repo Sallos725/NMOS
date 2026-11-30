@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[3]
 COMPOSE_ONLY = {"NMOS_DB_PASSWORD", "NMOS_DB_PORT", "NMOS_SIDECAR_BIND", "NMOS_SIDECAR_PORT", "NMOS_VERSION"}
 # the portable launcher's data folder (Phase 37; Docker keeps its data in a volume) and the install kind it reports
 BUNDLE_ONLY = {"NMOS_DATA_DIR", "NMOS_INSTALL"}
+# dev-only hook ("Never set in production"): passed in docker-compose.yml, intentionally absent from deploy/docker-compose.yml
+DEV_ONLY = {"NMOS_DEBUG_DELAY_MS"}
 
 
 def service_env(text: str) -> dict[str, str]:
@@ -45,6 +47,21 @@ def test_sidecar_and_worker_share_one_environment(path):
     assert env["sidecar"] == env["worker"] == "*nmos-env"
     missing = documented() - anchor_vars(text)
     assert not missing, f"{path} does not pass {sorted(missing)}"
+
+
+@pytest.mark.parametrize("path", ["docker-compose.yml", "deploy/docker-compose.yml"])
+def test_compose_passes_every_settings_env_var(path):
+    """Phase 73 W0-5: every Settings field in config.py (except bundle/dev-only hooks) must be passed through
+    x-nmos-env in both compose files so `.env` overrides take effect identically on sidecar and worker."""
+    import dataclasses
+
+    from nmos_sidecar.config import Settings
+
+    expected = {f"NMOS_{f.name.upper()}" for f in dataclasses.fields(Settings)} - BUNDLE_ONLY
+    if path.startswith("deploy/"):
+        expected -= DEV_ONLY
+    missing = expected - anchor_vars((ROOT / path).read_text())
+    assert not missing, f"{path} is missing Settings env vars: {sorted(missing)}"
 
 
 @pytest.mark.parametrize("path", ["docker-compose.yml", "deploy/docker-compose.yml"])

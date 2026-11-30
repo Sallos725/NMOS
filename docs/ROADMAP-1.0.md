@@ -287,26 +287,26 @@ Done when:
 - Phase 23 is complete: a release carries a bundle for each PocketRisu portable target;
 - no evaluation category is worse than in `0.1.x`;
 - an upgrade from a `v0.1.0-beta.21` database and from each `0.x.0` works (`tests/test_upgrade.py`);
-- two weeks on the owner's production with no heavy change, on `0.6.0`'s build, from the day production runs it (R8,
-  amended 2026-11-07; the counts on the candidate `6d3f2f7` from 2026-10-13 and on `0.5.0` are kept as records);
+- two weeks on the owner's production with no heavy change, on `0.7.0`'s build (and `0.8.0` once shipped per the owner's `v0.8.0` campaign decision 1), from the day production runs it (R8,
+  amended 2026-11-07 and 2026-11-29; earlier counts on `6d3f2f7`, `0.5.0`, `0.6.0`, and Phases 57–70 are kept as records);
 - every open known issue is a host limit or an accepted trade-off.
 
-**Standing on 2026-10-11** (Linear AGE-13 tracks the evidence):
-- stages 4–7: met; Stage 7 released in `v0.4.0`.
-- Phase 23: met; `v0.3.0` and `v0.4.0` each carry the four portable bundles.
+**Standing on 2026-11-29** (Linear AGE-13 tracks the evidence):
+- stages 4–7: met; Stage 7 released in `v0.4.0`; `v0.7.0` tagged 2026-11-27 (`migrations/0001`–`0045`).
+- Phase 23: met; `v0.3.0`–`v0.7.0` carry the four portable bundles.
 - evaluation against `0.1.x`: run on 2026-10-13 on the candidate `bdae2eb`, zero calls, 338 probes ×3
   (`docs/perf/phase46-related-fill.md`): `packet-v1` 273, `packet-v18` 315, every category equal or better except
   `irrelevant` (20 → 16, the budget fill). `packet-v19` (Phase 46) gives 319 with no category worse, and the owner made
   it the default on 2026-10-13: met.
 - upgrades: met; fixtures from `v0.1.0-beta.7`, `.16`, `.21`, `v0.2.0`, `v0.3.0`, `v0.4.0`, `v0.5.0` and `v0.6.0` pass to the
-  latest migration (0039 since Phase 61, 0038 since Phase 60; the `v0.4.0` fixture applies 0030–0039, the `v0.5.0` and `v0.6.0` fixtures
-  0033–0039).
-- two quiet weeks: **started 2026-11-24 10:35 KST** on production's Phase 61 build with its amendments
-  (`exp-phase61-9d2a80d`, migration `0039`; the count begun at 02:41 KST on `exp-phase61-dd36134` ended there; Phase 60's
-  `extract-v19` and `packet-v20` still selected), earliest end 2026-12-08 (owner, 2026-11-23: Phase 61 built and
-  deployed during the Phase 60 trial; whether any of it is in `1.0.0` is decided after the trial). A heavy change (a
+  latest migration (`migrations/0001`–`0045`, `0045` since Phase 70).
+- two quiet weeks: **started 2026-11-26 11:16 KST** on production's Phase 70 build (`exp-p70-fe70443`, migration `0045`;
+  followed by non-migration deploys `exp-p71-64db910` and `v0.7.0`), earliest end `2026-12-10` (superseding the Phase 65–67
+  `0041`–`0044` and Phase 64 `0040` counts of 2026-11-25, and the Phase 61 `0039` count of 2026-11-24). A heavy change (a
   packet policy, an extraction generation, a migration) restarts the count. The earlier counts, kept as records,
   follow.
+- the Phase 61 count: started 2026-11-24 10:35 KST on production's Phase 61 build with its amendments
+  (`exp-phase61-9d2a80d`, migration `0039`); ended 2026-11-25 by Phase 64 (`0040`) and Phase 65–67 (`0041`–`0044`).
 - the Phase 60 count: started 2026-11-23 22:34 KST on production's Phase 60 build (`exp-phase60-4a8cac1`); ended on
   2026-11-24 by the owner's choice to deploy Phase 61 (four hours).
 - the Phase 58 count: started 2026-11-18 15:36 KST on production's Phase 58 build (`trial-phase58-c357c4c`, branch of
@@ -329,7 +329,7 @@ Done when:
 ## After 1.0
 
 Moved here by R7 (2026-10-01), in no order: Stage 8 (PocketRisu bridge); Stage 6's transition rules and conflict
-queue; C10 of the idea survey (memory of chats deleted in the host); NMOS without Docker on Termux (Android), after
+queue; ~~C10 of the idea survey (memory of chats deleted in the host)~~ *(shipped in Phase 68 / `v0.7.0`)*; NMOS without Docker on Termux (Android), after
 Phase 23's four portable targets (owner, 2026-10-01); `extract-v16`'s role-ending and alias rules measured on
 stories not used in development and in other languages, and adjusted (they were built on Korean, mostly one story;
 ADR 0064; owner, 2026-10-03, NMO-34).

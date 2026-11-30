@@ -17,7 +17,7 @@ export function stripNoteBlocks(text: string): { text: string; blocks: NoteBlock
   return { text: text.replace(BLOCK, '\n\n').replace(/\n{3,}/g, '\n\n').trim(), blocks };
 }
 
-/** Copy a box's text; where the frame refuses the clipboard (iPhone Safari), select it for the reader to copy. */
+/** Copy a box's text; falls back to `execCommand('copy')` in H15 sandboxed iframes, else selects for manual copy. */
 export async function copyText(box: HTMLTextAreaElement, clipboard: Pick<Clipboard, 'writeText'> | undefined):
   Promise<boolean> {
   try {
@@ -28,6 +28,11 @@ export async function copyText(box: HTMLTextAreaElement, clipboard: Pick<Clipboa
     box.focus();
     box.select();
     box.setSelectionRange(0, box.value.length);
+    try {
+      if (typeof document !== 'undefined' && typeof document.execCommand === 'function' && document.execCommand('copy')) {
+        return true;
+      }
+    } catch { /* execCommand unsupported or refused */ }
     return false;
   }
 }

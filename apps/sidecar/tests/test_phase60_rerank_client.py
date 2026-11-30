@@ -214,6 +214,7 @@ def test_transport_timeout_and_connection_error_fail_open_to_none():
 
 def test_real_server_sleeping_and_trickling_past_timeout_fail_open():
     body = json.dumps({"results": [{"index": 0, "relevance_score": 0.9}]}).encode()
+    stop = threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -222,7 +223,7 @@ def test_real_server_sleeping_and_trickling_past_timeout_fail_open():
         def do_POST(self):
             self.rfile.read(int(self.headers.get("Content-Length", "0")))
             if self.path.startswith("/sleep"):
-                time.sleep(0.35)
+                stop.wait(0.35)
                 try:
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(body)))
@@ -239,7 +240,8 @@ def test_real_server_sleeping_and_trickling_past_timeout_fail_open():
                     for b in body:
                         self.wfile.write(bytes([b]))
                         self.wfile.flush()
-                        time.sleep(0.02)
+                        if stop.wait(0.02):
+                            break
                 else:
                     self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError):
@@ -263,6 +265,7 @@ def test_real_server_sleeping_and_trickling_past_timeout_fail_open():
         assert score(trickle, "질문", ["세라"], timeout_s=0.06) is None
         assert time.monotonic() - t0 < 0.25
     finally:
+        stop.set()
         server.shutdown()
         server.server_close()
         thread.join(2)
@@ -314,7 +317,7 @@ def test_a_stuck_name_lookup_is_bounded_by_the_timeout_and_never_queues(monkeypa
         gate.set()
         deadline = time.monotonic() + 5
         while rerank._in_flight() and time.monotonic() < deadline:
-            time.sleep(0.02)
+            time.sleep(0.005)
 
     # an IP literal skips resolution: the host name makes the client resolve it
     r = Reranker(url=f"http://localhost:{server.server_port}/v1", model="rerank-v1", timeout_ms=200)

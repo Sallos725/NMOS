@@ -59,11 +59,13 @@ def drift(root: Path = ROOT) -> list[str]:
         return (root / path).read_text()
 
     status, readme, agents = read("docs/STATUS.md"), read("README.md"), read("AGENTS.md")
+    roadmap = read("docs/ROADMAP-1.0.md")
     highest = {"H": _highest(r"^\| H(\d+) \|", read("ARCHITECTURE.md")),
                "D": _highest(r"^\*\*D(\d+) —", read("ARCHITECTURE.md")),
                "K": _highest(r"^\| K(\d+) \|", read("docs/KNOWN-ISSUES.md"))}
     adr = max(p.name[:4] for p in (root / "docs/adr").glob("[0-9][0-9][0-9][0-9]-*.md"))
     phase = max(int(m[1]) for p in (root / "docs/phases").iterdir() if (m := re.fullmatch(r"PHASE-(\d+)\.md", p.name)))
+    latest_mig = max(p.name[:4] for p in (root / "migrations").glob("[0-9][0-9][0-9][0-9]_*.sql"))
     errors = []
     for doc, text, letters in (("docs/STATUS.md", status, "HDK"), ("README.md", readme, "H")):
         for letter in letters:
@@ -72,6 +74,9 @@ def drift(root: Path = ROOT) -> list[str]:
                 errors.append(f"{doc} names no {letter}1–{letter}{highest[letter]} range")
             for n in sorted(ranges - {highest[letter]}):
                 errors.append(f"{doc} says {letter}1–{letter}{n}; the last is {letter}{highest[letter]}")
+    for doc, body in (("docs/STATUS.md", status), ("docs/ROADMAP-1.0.md", roadmap)):
+        if not re.search(rf"migrations/0001`?–`?{latest_mig}", body):
+            errors.append(f"{doc} does not name migrations/0001–{latest_mig}")
     wanted = [("docs/STATUS.md", status, f"adr/0001`–`{adr}"),
               ("docs/STATUS.md", status, f"PHASE-0.md`–`PHASE-{phase}.md"),
               ("AGENTS.md", agents, f"`PHASE-{phase}.md` is the latest")]

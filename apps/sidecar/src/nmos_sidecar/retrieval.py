@@ -1084,7 +1084,9 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
            served_turns: frozenset[int] | None = None,
            pins: list[dict[str, Any]] | None = None,
            recorded_sem_query: Any = LIVE,
-           rerank_scores: Mapping[str, float] | None = None, carried: Carried | None = None) -> Gathered:
+           rerank_scores: Mapping[str, float] | None = None, carried: Carried | None = None,
+           precomputed_view: dict[str, Any] | None = None,
+           deadline_at: float | None = None) -> Gathered:
     """Candidates for one request, already normalized (`clean_text`). `upto` and `known_at` gather them as
     of an earlier request: the head up to that position, and what NMOS had derived by that time. The canon keys the
     prompt held count as in context: the host sent their text, so their facts are not sent again (D3, ADR 0047).
@@ -1175,15 +1177,16 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
             if options.state_changes and options.policy in STATUS_CHANGE_POLICIES:  # a key's history line says its value too
                 drawn = {k for k in asked if lines.get(k)}
                 g.state = [i for i in g.state if i.history or i.key not in drawn]
-    view = None
+    view = precomputed_view
     names_of: dict[int, Any] = {}  # one mapping of name variants per view, whichever path asks first (ADR 0058)
     changes = options.policy in CHANGE_POLICIES and not HISTORY_CUE.search(query)  # packet-v12, PHASE-31 Q1/Q2
     selected: list[dict[str, Any]] = []  # the facts offered (facts, <Cast>), for packet-v12's replaced values
     if options.facts_limit > 0 or options.threads_limit > 0:
-        view = memory_view(conn, head, options.extractor_key, upto, known_at, canon_manifest, canon_exact,
-                           options.canon_key, canon_facts,
-                           told=options.policy in TOLD_POLICIES and options.facts_limit > 0,  # PHASE-60 S8
-                           carried=carried)
+        if view is None:
+            view = memory_view(conn, head, options.extractor_key, upto, known_at, canon_manifest, canon_exact,
+                               options.canon_key, canon_facts,
+                               told=options.policy in TOLD_POLICIES and options.facts_limit > 0,  # PHASE-60 S8
+                               carried=carried)
         g.canon_names, g.canon_facts = view.get("canon_names"), view.get("canon_facts_manifest")
         r = view["resolution"]
         persona = r.persona_names if r else frozenset()
@@ -1313,7 +1316,7 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
                 g.named |= named_cousins(facts, query, r, aliases)
                 # what a character believes and what they no longer remember, after the facts and claims (PHASE-66)
                 g.facts += belief_lines(g, view, r, query, previous_ai, in_context, options, aliases, rest)
-                forgot = forgot_lines(g, view, r, options, in_context, rest)
+                forgot = forgot_lines(g, view, r, options, in_context, rest, aliases)
                 g.lead += [line for line in forgot if line.marks.get("class") == "lead"]
                 g.facts += [line for line in forgot if line.marks.get("class") != "lead"]
             # packet-v20 (PHASE-60 S8): who told whom, after the ordinary facts and claims; chosen after them, so it
@@ -1341,7 +1344,7 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
         if options.policy in GONE_POLICIES and options.facts_limit > 0 and r is not None:
             # packet-v20 (PHASE-60 S3): a gone character's status, whether or not the message names them; like <Cast>,
             # whether or not its message is in the prompt (the mark is what the prompt lacks)
-            pin_gone(g, view, r, now, options)
+            pin_gone(g, view, r, now, options, aliases)
         if options.policy in RETURN_GAP_POLICIES and g.cast_lines and r is not None and now is not None:
             # packet-v20 (PHASE-60 S4): a <Cast> character back after a long absence; which turns an extraction serves
             # is read only when some character's appearances leave room for a gap
@@ -1408,19 +1411,29 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
     if known_at is None and options.reranker is not None:
         t0 = time.perf_counter()
         if query.strip() and eligible:
-            top = eligible[:rerank.MAX_CANDIDATES]
-            docs = [rerank_doc(c) if v21 else c["clean"][:rerank.MAX_DOC_CHARS] for c in top]
-            # RetrieveRequest carries no remaining client deadline, so the call is bounded by the reranker's own
-            # timeout (`options.reranker.timeout_ms`); any timeout, error or malformed answer leaves the fused order.
-            # packet-v21: the text the query was embedded with (a short message with the reply's tail, ADR 0084)
-            scores = rerank.score(options.reranker, (g.sem_query or query) if v21 else query, docs)
-            if scores is not None:
-                for c, s in zip(top, scores):
-                    c["rerank"] = float(s)
-                eligible = rerank.reorder(top, scores) + eligible[rerank.MAX_CANDIDATES:]
-                it = iter(eligible)
-                g.candidates = [c if c["host_logical_id"] in in_context else next(it) for c in g.candidates]
-                g.rerank_used = True
+            # Phase 73 W0-2: clamp rerank timeout to remaining client budget (with 150 ms reserve for packet compile
+            # + trace write) so a slow reranker fails open to fused order instead of tripping the plugin deadline.
+            rerank_timeout_s: float | None = None
+            skip_rerank = False
+            if deadline_at is not None:
+                rem_ms = (deadline_at - t0) * 1000.0 - 150.0
+                if rem_ms < 50.0:
+                    skip_rerank = True
+                else:
+                    rerank_timeout_s = min(options.reranker.timeout_ms, rem_ms) / 1000.0
+            if not skip_rerank:
+                top = eligible[:rerank.MAX_CANDIDATES]
+                docs = [rerank_doc(c) if v21 else c["clean"][:rerank.MAX_DOC_CHARS] for c in top]
+                # packet-v21: the text the query was embedded with (a short message with the reply's tail, ADR 0084)
+                scores = rerank.score(options.reranker, (g.sem_query or query) if v21 else query, docs,
+                                      timeout_s=rerank_timeout_s)
+                if scores is not None:
+                    for c, s in zip(top, scores):
+                        c["rerank"] = float(s)
+                    eligible = rerank.reorder(top, scores) + eligible[rerank.MAX_CANDIDATES:]
+                    it = iter(eligible)
+                    g.candidates = [c if c["host_logical_id"] in in_context else next(it) for c in g.candidates]
+                    g.rerank_used = True
         g.timings["rerank"] = round((time.perf_counter() - t0) * 1000, 2)
     elif rerank_scores:
         # Replay (ADR 0084 item 5): never calls a reranker; reapplies recorded scores to the same candidates.
@@ -1531,7 +1544,7 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
             extra = _turn_messages(conn, head, 0, quotes.TURN_SPAN, upto, cut, options.replies_only)
             if met is not None:
                 extra += _turn_messages(conn, head, met, met + quotes.TURN_SPAN, upto, cut, options.replies_only)
-        searched, rarity, g.quote_note = _quote_messages(conn, head, quotes.query_words(query), upto, cut,
+        searched, rarity, g.quote_note = _quote_messages(conn, head, quotes.query_words(query, v21=v21), upto, cut,
                                                          options.replies_only)
         seen = {str(c["id"]) for c in found}
         g.quote_only = {str(c["id"]) for c in extra + searched} - {str(c["id"]) for c in g.candidates}
@@ -2066,14 +2079,15 @@ def belief_lines(g: Gathered, view: dict[str, Any], r: Any, query: str, previous
 
 
 def forgot_lines(g: Gathered, view: dict[str, Any], r: Any, options: RecallOptions,
-                 in_context: Collection[str] = (), rest: frozenset[tuple[str, str]] = frozenset()) -> list[Line]:
+                 in_context: Collection[str] = (), rest: frozenset[tuple[str, str]] = frozenset(),
+                 aliases: dict[str, frozenset[str]] | None = None) -> list[Line]:
     """packet-v21: what a character in the scene no longer remembers (`view["forgotten"]`, each entry's `withdrew`),
     at most FORGOT_MAX lines, the newest first, as <Forgot> lines. Each takes the budget class of the fact it withdrew
     (`marks["class"]`: lead for how two stand, facts otherwise). A withdrawn text that repeats a secret kept from
     someone present is left out (`secret_gate`). Private and moded as the forgetting row itself is."""
     if r is None or not view.get("forgotten"):
         return []
-    present = scene.names(g.cast, r)
+    present = scene.names(g.cast, r, aliases)
     out: list[Line] = []
     rows: list[dict[str, Any]] = []
     stored = {x["id"]: x for x in (view.get("assertions") or view["facts"])}
@@ -2193,7 +2207,7 @@ def claim_v21(c: dict[str, Any], private: bool, cause: bool, shown: Shown | None
         return claim_entry(c, private, cause)
     if not private and cause and c.get("because") and present_leaks(c["because"], shown.secrets, shown.present):
         cause = False
-    return _scoped(claim_entry(c, private, cause), c, True)
+    return _scoped(claim_entry(c, private, cause, strip_valueless=True), c, True)
 
 
 @dataclass(frozen=True)
@@ -2219,17 +2233,18 @@ def entry_v21(f: dict[str, Any], private: bool, before: bool, cause: bool, marks
         drop: dict[str, Any] = {}
         if cause and f.get("because") and present_leaks(f["because"], shown.secrets, shown.present):
             drop["because"] = None
-        if (against := f.get("disputed_by")) and present_leaks(fact_text(against), shown.secrets, shown.present):
+        if (against := f.get("disputed_by")) and present_leaks(fact_text(against, strip_valueless=True), shown.secrets, shown.present):
             drop["disputed_by"] = None
         if drop:
             row = {**f, **drop}
-        if before and any(present_leaks(fact_text(h), shown.secrets, shown.present)
+        if before and any(present_leaks(fact_text(h, strip_valueless=True), shown.secrets, shown.present)
                           for h in (earlier(f, marks), first_version(f, marks)) if h):
             before = False  # its `before` and `first` clauses would say the secret: the line names neither
-    line = fact_entry(row, private, before, cause, marks, gone=gone, happened=happened)
+    line = fact_entry(row, private, before, cause, marks, gone=gone, happened=happened, strip_valueless=True)
     if inline := feeling_inline(f):
         line = dataclasses.replace(line, xml=fact_line(row, before, cause, marks, gone, happened,
-                                                       body=fact_text(row) + inline))
+                                                       body=fact_text(row, strip_valueless=True) + inline,
+                                                       strip_valueless=True))
     return guise_marked(_scoped(line, f, True), f)
 
 
@@ -2555,7 +2570,7 @@ def gone_rows(view: dict[str, Any], r: Any, now: int | None, *, v21: bool = Fals
 
 
 def gone_lines(view: dict[str, Any], r: Any, cast: dict[str, str], now: int | None,
-               options: RecallOptions) -> list[Line]:
+               options: RecallOptions, aliases: dict[str, frozenset[str]] | None = None) -> list[Line]:
     """packet-v20 (PHASE-60 S3): each gone character's status line, marked gone="true", newest first, private as any
     fact line is in this scene (ADR 0034). Every other policy: none."""
     if options.policy not in GONE_POLICIES:
@@ -2563,14 +2578,15 @@ def gone_lines(view: dict[str, Any], r: Any, cast: dict[str, str], now: int | No
     before, cause = options.policy in BEFORE_POLICIES, options.policy in CAUSE_POLICIES
     v21 = options.policy in V21_POLICIES
     if v21:  # packet-v21: a public gone line drops a clause that would say a secret (`entry_v21`)
-        shown = Shown(view.get("secrets") or [], scene.names(cast, r))
+        shown = Shown(view.get("secrets") or [], scene.names(cast, r, aliases))
         return [entry_v21(f, _private(f, cast, r, True), before, cause, options.history_marks, shown, gone=True,
                           happened=options.policy in HAPPENED_POLICIES) for f in gone_rows(view, r, now, v21=True)]
     return [fact_entry(f, scene.private(f, cast, r), before, cause, options.history_marks, gone=True,
                        happened=options.policy in HAPPENED_POLICIES) for f in gone_rows(view, r, now)]
 
 
-def pin_gone(g: Gathered, view: dict[str, Any], r: Any, now: int | None, options: RecallOptions) -> list[dict[str, Any]]:
+def pin_gone(g: Gathered, view: dict[str, Any], r: Any, now: int | None, options: RecallOptions,
+             aliases: dict[str, frozenset[str]] | None = None) -> list[dict[str, Any]]:
     """Put each gone character's status line where it goes (PHASE-60 S3, ADR 0082 item 3), once: first in the
     character's <Cast> group when `cast_groups` gave it the line (it judged privacy, the narrator and D3 there),
     else in `g.gone` (first in <Facts>, or <Private>) through this chat's memory mode (`_moded`). The same assertion
@@ -2579,7 +2595,7 @@ def pin_gone(g: Gathered, view: dict[str, Any], r: Any, now: int | None, options
     if options.policy not in GONE_POLICIES:
         return []
     withheld = {line.ref.get("assertion") for line in g.withheld_lines}
-    lines = {line.ref.get("assertion"): line for line in gone_lines(view, r, g.cast, now, options)
+    lines = {line.ref.get("assertion"): line for line in gone_lines(view, r, g.cast, now, options, aliases)
              if line.ref.get("assertion") not in withheld}
     if not lines:
         return []
@@ -3372,6 +3388,19 @@ def retrieve(conn: psycopg.Connection, request: Any, options: RecallOptions) -> 
         finally:
             cov_ms += (time.perf_counter() - t0) * 1000
 
+    carried, carry_record = read_carry(conn, conv.id, options.policy) if fresh else (None, None)
+    pre_view: dict[str, Any] | None = None
+    # Phase 73 W0-2: compute sidecar-side remaining client budget when supplied (explicit budget_ms or
+    # client_timings_ms deadline_ms - before_retrieve) so the reranker fails open before the plugin's deadline.
+    budget_ms: float | None = getattr(request, "budget_ms", None)
+    if budget_ms is None:
+        ct = getattr(request, "client_timings_ms", None) or {}
+        if isinstance(ct, Mapping) and isinstance(ct.get("deadline_ms"), (int, float)):
+            before_r = ct.get("before_retrieve")
+            spent = float(before_r) if isinstance(before_r, (int, float)) else 0.0
+            if float(ct["deadline_ms"]) > 0:
+                budget_ms = max(0.0, float(ct["deadline_ms"]) - spent)
+    deadline_at = started + (float(budget_ms) / 1000.0) if budget_ms is not None else None
     if trim_req is not None:
         now_turn = _head_turn(conn, head, upto)
         if not fresh:
@@ -3379,12 +3408,21 @@ def retrieve(conn: psycopg.Connection, request: Any, options: RecallOptions) -> 
             trim_trace = {"keep_recent_turns": trim_req.keep_recent_turns, "step": trim_req.step,
                           "now": now_turn, "cut": None, "keep_from_id": None, "reason": "stale"}
         else:
-            def decide() -> tuple[coverage.Coverage, str | None, int | None, str | None, set[str]]:
-                # the trim decision tells held summaries apart, so it reads the memory view (secrets) it needs
-                # with the carry link the packet reads: a summary its carried secret holds covers nothing
+            def decide() -> tuple[coverage.Coverage, str | None, int | None, str | None, set[str], dict[str, Any] | None]:
+                # Phase 73 W0-1: compute `memory_view` once (when summaries & extractor are active) with the exact
+                # gather inputs and share it with `coverage.read()` and `gather()` instead of reading 2-3x.
+                shared_view: dict[str, Any] | None = None
+                if options.summarize_key and options.extractor_key:
+                    shared_view = memory_view(
+                        conn, head, options.extractor_key, upto, None,
+                        getattr(request, "canon_manifest_id", None), False, options.canon_key, LIVE,
+                        told=options.policy in TOLD_POLICIES and options.facts_limit > 0,
+                        carried=carried,
+                    )
                 c = coverage.read(conn, conv.id, head, options.summarize_key,
-                                  extractor_key=options.extractor_key, upto=upto,
-                                  carried=read_carry(conn, conv.id, options.policy)[0])
+                                  extractor_key=options.extractor_key,
+                                  secrets=shared_view["secrets"] if shared_view is not None else None,
+                                  upto=upto, read_view=shared_view is None, carried=carried)
                 last_id = _head_last(conn, head, upto)
                 window_ids = original_in_context | ({last_id} if last_id is not None else set())
                 w_turns = coverage.window_turns(conn, head, window_ids, upto)
@@ -3404,11 +3442,11 @@ def retrieve(conn: psycopg.Connection, request: Any, options: RecallOptions) -> 
                         kturn = decision.cut
                     else:
                         why, before = "short", set()
-                return c, kid, kturn, why, before
+                return c, kid, kturn, why, before, shared_view
 
             decided = guarded(decide)
             if decided is not None:
-                cov, keep_from_id, keep_from_turn, reason, before_ids = decided
+                cov, keep_from_id, keep_from_turn, reason, before_ids, pre_view = decided
                 in_context = original_in_context - before_ids
                 if options.policy in COVERAGE_POLICIES:
                     cov_for_gather = cov.recorded_dict()
@@ -3431,11 +3469,11 @@ def retrieve(conn: psycopg.Connection, request: Any, options: RecallOptions) -> 
                                exclude_position=upto) if v21
                 else overuse.recent(conn, conv.id, head, n=options.rest_after + 1))
                if options.policy in REST_POLICIES and fresh else None)
-    carried, carry_record = read_carry(conn, conv.id, options.policy) if fresh else (None, None)
     g = (gather(conn, head, query, previous_ai, in_context, filled(options, request.budget_tokens), upto,
                 canon_manifest=getattr(request, "canon_manifest_id", None),
                 canon_held=getattr(request, "canon_held", None) or (), recent=history,
-                coverage_info=cov_for_gather, served_turns=served_now, carried=carried) if fresh else Gathered())
+                coverage_info=cov_for_gather, served_turns=served_now, carried=carried,
+                precomputed_view=pre_view, deadline_at=deadline_at) if fresh else Gathered())
     def compile_at(budget: int) -> Compiled:
         return compile_gathered(g, budget, options.policy)
 
@@ -3450,7 +3488,8 @@ def retrieve(conn: psycopg.Connection, request: Any, options: RecallOptions) -> 
                    dataclasses.replace(filled(options, request.budget_tokens), reranker=None), upto,
                    canon_manifest=getattr(request, "canon_manifest_id", None),
                    canon_held=getattr(request, "canon_held", None) or (), recent=history,
-                   coverage_info=cov_for_gather, served_turns=served_now, carried=carried)
+                   coverage_info=cov_for_gather, served_turns=served_now, carried=carried,
+                   precomputed_view=pre_view)
         compiled = compile_at(request.budget_tokens)
     kept = kept_counts(compiled.ledger)
     # Memory the budget left out, and the budget that would hold it all: the panel suggests it (ADR 0036).

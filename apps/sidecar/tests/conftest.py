@@ -55,6 +55,24 @@ def _test_keyword_slice_budget(request: pytest.FixtureRequest, monkeypatch: pyte
             monkeypatch.setenv("NMOS_LEXICAL_TIMEOUT_MS", "2000")
 
 
+@pytest.fixture(scope="session")
+def _migrated_template() -> Iterator[str]:
+    """One migrated template database per test session/worker (Phase 73 W1-4).
+
+    Cloned via PG16 default WAL_LOG template copy (~56 ms vs ~790 ms for 45 SQL migrations).
+    A unique name per session keeps parallel workers isolated without template-lock contention.
+    """
+    name = f"nmos_test_tpl_{uuid.uuid4().hex[:12]}"
+    with connect_admin() as admin:
+        admin.execute(f'CREATE DATABASE "{name}"')
+    try:
+        apply_migrations(_db_url(name))
+        yield name
+    finally:
+        with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
 @pytest.fixture
 def database_url() -> Iterator[str]:
     name = f"nmos_test_{uuid.uuid4().hex[:12]}"
@@ -69,28 +87,35 @@ def database_url() -> Iterator[str]:
 
 
 @pytest.fixture
-def database_url_factory() -> Iterator:
+def database_url_factory(_migrated_template: str) -> Iterator:
     """Create any number of migrated throwaway databases; all dropped afterwards."""
     names: list[str] = []
 
     def make() -> str:
         name = f"nmos_test_{uuid.uuid4().hex[:12]}"
-        with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
-            admin.execute(f'CREATE DATABASE "{name}"')
+        with connect_admin() as admin:
+            admin.execute(f'CREATE DATABASE "{name}" TEMPLATE "{_migrated_template}"')
         names.append(name)
-        apply_migrations(_db_url(name))
         return _db_url(name)
 
     yield make
-    with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
-        for name in names:
-            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+    if names:
+        with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+            for name in names:
+                admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
 
 
 @pytest.fixture
-def migrated(database_url: str) -> str:
-    apply_migrations(database_url)
-    return database_url
+def migrated(_migrated_template: str) -> Iterator[str]:
+    name = f"nmos_test_{uuid.uuid4().hex[:12]}"
+    with connect_admin() as admin:
+        admin.execute(f'CREATE DATABASE "{name}" TEMPLATE "{_migrated_template}"')
+    url = _db_url(name)
+    try:
+        yield url
+    finally:
+        with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
 
 
 @contextmanager

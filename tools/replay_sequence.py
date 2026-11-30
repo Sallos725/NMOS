@@ -31,6 +31,7 @@ from eval_rp import options as recall_options, warm  # noqa: E402
 from overuse_report import line_key, pct  # noqa: E402
 
 from nmos_sidecar import audit, overuse as rest  # noqa: E402
+from nmos_sidecar.packet import V21_POLICIES  # noqa: E402
 
 
 def overuse(packets: list[dict[tuple[str, str], int]]) -> dict[str, Any]:
@@ -76,11 +77,32 @@ def sequence(conn: psycopg.Connection, conv: UUID, policy: str, opts: Any, rest_
     stale_tokens: Counter = Counter()  # tokens on lines placed in each of the three requests before, by label
     label_of: list[dict[tuple[str, str], str]] = []
     skipped = 0
+    dedupe = policy in V21_POLICIES
     for t in traces:
         extra = {"rest_after": rest_after} if rest_after else {}
         # what this request reads: the requests before it, each with its reply as it stood then (a review)
-        recent = [rest.of_ledger(lines, rest.reply_text(conn, t["head_commit_id"], upto, t["created_at"]), request)
-                  for lines, upto, request in history[:8]] if rest_on else []
+        if rest_on:
+            if dedupe:
+                # Match live overuse.recent(dedupe_positions=True, exclude_position=upto) under packet-v21:
+                # collapse consecutive traces at the same upto_position to the newest and exclude current position.
+                selected_hist = []
+                last_pos: object = object()
+                for item in history:
+                    pos = item[1]
+                    if pos == last_pos:
+                        continue
+                    last_pos = pos
+                    if t["upto_position"] is not None and pos == t["upto_position"]:
+                        continue
+                    selected_hist.append(item)
+                    if len(selected_hist) >= 8:
+                        break
+            else:
+                selected_hist = history[:8]
+            recent = [rest.of_ledger(lines, rest.reply_text(conn, t["head_commit_id"], upto, t["created_at"]), request)
+                      for lines, upto, request in selected_hist]
+        else:
+            recent = []
         out = audit.replay(conn, t["id"], opts, policy, recent=recent, **extra)
         if out is None or out.get("status") != "ok":
             skipped += 1

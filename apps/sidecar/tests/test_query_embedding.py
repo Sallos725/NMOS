@@ -83,7 +83,7 @@ def test_the_wait_after_the_reads_is_at_most_the_timeout():
 
 def test_a_failed_call_is_reported_at_once():
     pending = QueryEmbedding(Slow(0.0, fail=True), "q", timeout_ms=1000)
-    time.sleep(0.02)
+    pending._thread.join(2)
     t0 = time.perf_counter()
     with pytest.raises(LLMError, match="embedding service down"):
         pending.result()

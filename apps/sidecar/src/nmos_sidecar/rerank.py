@@ -8,7 +8,7 @@ reordering live alongside the transport so they can be tested without HTTP.
 
 from __future__ import annotations
 
-import asyncio
+import atexit
 import logging
 import math
 import threading
@@ -162,6 +162,37 @@ def parse_scores(body: Any, expected: int) -> list[float] | None:
     return [s for s in scores if s is not None]
 
 
+_HTTP_LIMITS = httpx.Limits(max_connections=10, max_keepalive_connections=6, keepalive_expiry=60.0)
+_CLIENT_LOCK = threading.Lock()
+_HTTP_CLIENT: httpx.Client | None = None
+
+
+def _http_client() -> httpx.Client:
+    global _HTTP_CLIENT
+    c = _HTTP_CLIENT
+    if c is not None and not c.is_closed:
+        return c
+    with _CLIENT_LOCK:
+        if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+            _HTTP_CLIENT = httpx.Client(limits=_HTTP_LIMITS)
+        return _HTTP_CLIENT
+
+
+def close_http_pool() -> None:
+    """Close the persistent reranker HTTP Keep-Alive pool."""
+    global _HTTP_CLIENT
+    with _CLIENT_LOCK:
+        c, _HTTP_CLIENT = _HTTP_CLIENT, None
+    if c is not None and not c.is_closed:
+        try:
+            c.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+atexit.register(close_http_pool)
+
+
 def _post(
     url: str,
     payload: dict[str, Any],
@@ -172,12 +203,25 @@ def _post(
     if client is not None:
         return client.post(url, json=payload, headers=headers, timeout=timeout_s)
 
-    async def request() -> httpx.Response:
-        async with asyncio.timeout(timeout_s):
-            async with httpx.AsyncClient(timeout=timeout_s) as async_client:
-                return await async_client.post(url, json=payload, headers=headers)
-
-    return asyncio.run(request())
+    # Persistent Keep-Alive client + streamed total-deadline guard (Phase 73 W0-2, K34):
+    # reuses TCP/TLS connections across requests, enforces total deadline even against trickling
+    # bodies, and keeps stuck DNS lookups accounted on the caller's `_POOL` thread slot.
+    deadline = time.monotonic() + timeout_s
+    pooled = _http_client()
+    with pooled.stream("POST", url, json=payload, headers=headers, timeout=timeout_s) as res:
+        chunks: list[bytes] = []
+        for chunk in res.iter_bytes():
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"rerank request exceeded {timeout_s:g} s total deadline")
+            chunks.append(chunk)
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"rerank request exceeded {timeout_s:g} s total deadline")
+        return httpx.Response(
+            status_code=res.status_code,
+            headers=res.headers,
+            content=b"".join(chunks),
+            request=res.request,
+        )
 
 
 def score(

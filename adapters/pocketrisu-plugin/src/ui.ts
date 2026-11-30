@@ -469,8 +469,10 @@ html,body{margin:0;background:${PALETTE.bg}}
   .nmos .nmos-bottomnav button{flex-direction:column;gap:3px;padding:6px 4px;border:0;background:transparent;color:var(--c-text-muted);font-size:11px;font-weight:550;border-radius:8px;position:relative}
   .nmos .nmos-bottomnav button.on{color:var(--c-accent-hover);background:${alpha('accent', 0.12)}}
   .nmos .nmos-bottomnav .nav-badge{position:absolute;top:2px;right:calc(50% - 22px);min-width:16px;height:16px;font-size:10px}
-  .nmos.shell-on .bar{bottom:58px;padding:10px 12px}
+  .nmos.shell-on .bar{bottom:calc(68px + env(safe-area-inset-bottom));padding:10px 12px}
   .nmos .nmos-top-btn{right:14px;bottom:calc(70px + env(safe-area-inset-bottom));padding:7px 11px}
+  .nmos.shell-on.has-bar .nmos-top-btn{bottom:calc(126px + env(safe-area-inset-bottom))}
+  .nmos.shell-on .nmos-toast{bottom:calc(74px + env(safe-area-inset-bottom))}
 }
 `;
 
@@ -820,7 +822,7 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
   }
 
   /** "This chat": whether NMOS is on for the chat open now, and the switch. */
-  async function chatCard(enabled: boolean, connected: boolean): Promise<HTMLElement> {
+  async function chatCard(enabled: boolean, connected: boolean, onChanged?: () => void): Promise<HTMLElement> {
     const card = el('div', { class: 'card' }, el('h2', { text: L('chat.title') }));
     let state;
     try {
@@ -842,6 +844,7 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
       try {
         await deps.chat.set(id, !off);
         await refreshStatus();
+        onChanged?.();
       } catch (error) { flip.disabled = false; say(msg, errorText(lang, error), 'err'); }
     });
     card.append(el('div', { class: off ? 'line warn' : 'line' }, el('span', { class: off ? 'dot warn' : 'dot ok' }),
@@ -2906,9 +2909,23 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
           const sb = el('button', { type: 'button', class: 'mini', title: L('notes.copy_section') },
             icon('copy', 13), sec.title);
           sb.addEventListener('click', async () => {
-            const temp = el('textarea', { readonly: true });
+            const temp = el('textarea', { readonly: true, 'aria-hidden': 'true',
+              style: 'position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none' });
             temp.value = sec.body;
-            const copied = await copyText(temp, navigator.clipboard);
+            document.body.append(temp);
+            let copied = false;
+            try {
+              copied = await copyText(temp, navigator.clipboard);
+            } finally {
+              temp.remove();
+            }
+            if (!copied) {
+              const at = box.value.indexOf(sec.body);
+              if (at >= 0) {
+                box.focus();
+                box.setSelectionRange(at, at + sec.body.length);
+              }
+            }
             say(msg, copied ? L('notes.section_copied', { title: sec.title }) : L('notes.copy_hint'), copied ? 'ok' : 'warn');
           });
           secButtons.push(sb);
@@ -4546,8 +4563,12 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
       if (e.key !== 'Escape') return;
       if (activeModalCancel) { activeModalCancel(); return; }
       if (chatPopOpen) { closeChatPop(); return; }
-      const rpCancel = inspectorBody.querySelector<HTMLButtonElement>('.rp-form button:not(.primary)');
+      const rpCancel = inspectorBody.querySelector<HTMLButtonElement>('.rpform button:not(.primary), .rp-note-form button:not(.primary)');
       if (rpCancel) { rpCancel.click(); return; }
+      if (factAddCard.style.display !== 'none') {
+        factAddCard.style.display = 'none';
+        return;
+      }
       if (closing) { bar.querySelector<HTMLButtonElement>('button')?.click(); return; }
       close.click();
     };
@@ -4569,6 +4590,7 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
       button.className = name === next ? 'on' : '';
     }
     bar.style.display = next === 'settings' ? '' : 'none';
+    root.classList.toggle('has-bar', next === 'settings');
     root.classList.toggle('wide', viewsOn || next === 'inspector');
     updateTopBtn();
     if (next === 'status') void refreshStatus();
@@ -4618,9 +4640,9 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
   const legacyActionBtns = actions.firstElementChild as HTMLElement;
 
   function restoreLegacyActions(): void {
-    if (historyButton.parentElement !== legacyActionBtns) {
+    if (historyButton.parentElement !== legacyActionBtns || factAddButton.parentElement !== legacyActionBtns) {
       legacyActionBtns.replaceChildren(retryButton, historyButton, cutButton, cutSummariesLabel, rebuildButton, exportButton,
-        notesButton, deleteButton);
+        notesButton, factAddButton, deleteButton);
     }
   }
 
@@ -4680,10 +4702,15 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
     }
     actionConversation = cid;
     disarm();
+    const other = otherChatBanner();
     const switchSlot = el('div');
-    void deps.status().then((s) => chatCard(s.enabled, s.connected)).then((card) => {
-      if (switchSlot.isConnected) switchSlot.replaceChildren(card);
-    }).catch(() => {});
+    if (!other) {
+      void deps.status().then((s) => chatCard(s.enabled, s.connected, () => {
+        if (shown === 'settings' && currentGroup === 'chat' && actionConversation === cid) showChatPage();
+      })).then((card) => {
+        if (switchSlot.isConnected && actionConversation === cid) switchSlot.replaceChildren(card);
+      }).catch(() => {});
+    }
 
     const maintRow = (titleText: string, desc: StringKey, badgeKey: StringKey, badgeCls: string, btn: HTMLButtonElement, danger = false) =>
       el('div', { class: `maint-row${danger ? ' danger-row' : ''}` },
@@ -4722,8 +4749,7 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
       actionMsg);
     const pinsCard = el('div', { class: 'card' }, el('h2', { text: L('pins.title') }), el('p', { class: 'sub', text: L('pin.sub') }));
     const carryCard = el('div', { class: 'card', style: 'display:none' });
-    const other = otherChatBanner();
-    chatPage.replaceChildren(...(other ? [other] : []), switchSlot, modeCard, statusCard, pinsCard, carryCard, maintCard);
+    chatPage.replaceChildren(...(other ? [other] : [switchSlot]), modeCard, statusCard, pinsCard, carryCard, maintCard);
     void showPins(cid, pinsCard);
     void showCarry(cid, carryCard);
     void showMode(cid, loads);
