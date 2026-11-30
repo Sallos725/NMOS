@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 from typing import Any
 from uuid import UUID
 
@@ -339,13 +340,40 @@ def router(ctx: AppContext) -> APIRouter:
                 " GROUP BY conversation_id", (keys,)).fetchall()} if keys else {}
         return views.chats([{**r, "failed": failed.get(r["id"], 0)} for r in rows], inspector.lang_of(lang), current)
 
+    def _page_response(
+        html_body: str,
+        lang: str,
+        *,
+        active: str = "hub",
+        token: str | None = None,
+        conv_id: UUID | str | None = None,
+    ) -> HTMLResponse:
+        """Render a standalone `/views/*` page with a per-request CSP nonce, `connect-src 'self'`, and `no-store` (PHASE-77)."""
+        nonce = secrets.token_urlsafe(18)
+        html = views.full_page(
+            "NMOS",
+            html_body,
+            lang,
+            active=active,
+            token=token,
+            nonce=nonce,
+            conv_id=str(conv_id) if conv_id else None,
+            auth_required=bool(ctx.settings.auth_token),
+        )
+        csp = (
+            "default-src 'none'; img-src data:; "
+            f"style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; "
+            "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        )
+        return HTMLResponse(html, headers={"Content-Security-Policy": csp, "Cache-Control": "no-store"})
+
     @r.get("/v1/views/chats", dependencies=[Depends(auth)])
     def views_chats(request: Request, lang: str | None = None, current: str | None = None):
         return {"html": chats_html(request, lang, current)}
 
     @r.get("/views/chats", response_class=HTMLResponse, dependencies=[Depends(auth)])
     def views_chats_page(request: Request, lang: str | None = None, token: str | None = None):
-        return views.full_page("NMOS", chats_html(request, lang), inspector.lang_of(lang), active="chats", token=token)
+        return _page_response(chats_html(request, lang), inspector.lang_of(lang), active="chats", token=token)
 
     @r.get("/v1/views/c/{conv_id}/working", dependencies=[Depends(auth)])
     def views_working(conv_id: UUID, request: Request, lang: str | None = None):
@@ -353,9 +381,12 @@ def router(ctx: AppContext) -> APIRouter:
 
     @r.get("/views/c/{conv_id}/working", response_class=HTMLResponse, dependencies=[Depends(auth)])
     def views_working_page(conv_id: UUID, request: Request, lang: str | None = None, token: str | None = None):
-        return views.full_page("NMOS", view_page(
-            request, conv_id, lambda conn, conv, lg: views.working(working_data(conn, conv), lg), lang),
-            inspector.lang_of(lang), token=token)
+        return _page_response(
+            view_page(request, conv_id, lambda conn, conv, lg: views.working(working_data(conn, conv), lg), lang),
+            inspector.lang_of(lang),
+            token=token,
+            conv_id=conv_id,
+        )
 
     @r.get("/v1/views/c/{conv_id}/person/{entity_id}", dependencies=[Depends(auth)])
     def views_person(conv_id: UUID, entity_id: UUID, request: Request, lang: str | None = None, rich: bool = False):
@@ -369,8 +400,10 @@ def router(ctx: AppContext) -> APIRouter:
                           token: str | None = None):
         def _build(conn, conv, lg):
             with inspector.turn_links(conv_id, token, lg):
-                return views.person(person_data(conn, conv, entity_id, rich=True), lg, rich=True, embed=False)
-        return views.full_page("NMOS", view_page(request, conv_id, _build, lang), inspector.lang_of(lang), token=token)
+                return views.person(person_data(conn, conv, entity_id, rich=True), lg, rich=True, embed=False,
+                                    interactive=True)
+        return _page_response(view_page(request, conv_id, _build, lang), inspector.lang_of(lang), token=token,
+                              conv_id=conv_id)
 
     def view_page(request: Request, conv_id: UUID, build: Any, lang: str | None) -> str:
         with request.app.state.pool.connection() as conn:
@@ -388,9 +421,12 @@ def router(ctx: AppContext) -> APIRouter:
 
     @r.get("/views/c/{conv_id}/memory", response_class=HTMLResponse, dependencies=[Depends(auth)])
     def views_memory_page(conv_id: UUID, request: Request, lang: str | None = None, token: str | None = None):
-        return views.full_page("NMOS", view_page(
-            request, conv_id, lambda conn, conv, lg: views.memory(memory_data(conn, conv), lg, True, rich=True), lang),
-            inspector.lang_of(lang), token=token)
+        return _page_response(
+            view_page(request, conv_id, lambda conn, conv, lg: views.memory(memory_data(conn, conv), lg, True, rich=True), lang),
+            inspector.lang_of(lang),
+            token=token,
+            conv_id=conv_id,
+        )
 
     @r.get("/v1/views/c/{conv_id}/explore", dependencies=[Depends(auth)])
     def views_explore(conv_id: UUID, request: Request, lang: str | None = None):
@@ -402,11 +438,12 @@ def router(ctx: AppContext) -> APIRouter:
 
     @r.get("/views/c/{conv_id}/explore", response_class=HTMLResponse, dependencies=[Depends(auth)])
     def views_explore_page(conv_id: UUID, request: Request, lang: str | None = None, token: str | None = None):
-        """PHASE-69 S1: card-based Memory Explorer standalone browser page."""
+        """PHASE-69 S1 / PHASE-77 D6: card-based Memory Explorer standalone browser console."""
         def _build(conn, conv, lg):
             with inspector.turn_links(conv_id, token, lg):
-                return views.explore(explore_data(conn, conv), lg, embed=False)
-        return views.full_page("NMOS", view_page(request, conv_id, _build, lang), inspector.lang_of(lang), token=token)
+                return views.explore(explore_data(conn, conv), lg, embed=False, interactive=True)
+        return _page_response(view_page(request, conv_id, _build, lang), inspector.lang_of(lang), token=token,
+                              conv_id=conv_id)
 
     @r.get("/v1/views/c/{conv_id}/attention", dependencies=[Depends(auth)])
     def views_attention(conv_id: UUID, request: Request, lang: str | None = None):
@@ -418,11 +455,12 @@ def router(ctx: AppContext) -> APIRouter:
 
     @r.get("/views/c/{conv_id}/attention", response_class=HTMLResponse, dependencies=[Depends(auth)])
     def views_attention_page(conv_id: UUID, request: Request, lang: str | None = None, token: str | None = None):
-        """PHASE-69 S2: dedicated Attention & Repairs standalone browser page."""
+        """PHASE-69 S2 / PHASE-77 D6: dedicated Attention & Repairs standalone browser console."""
         def _build(conn, conv, lg):
             with inspector.turn_links(conv_id, token, lg):
-                return views.attention(attention_data(conn, conv, lg), lg, embed=False)
-        return views.full_page("NMOS", view_page(request, conv_id, _build, lang), inspector.lang_of(lang), token=token)
+                return views.attention(attention_data(conn, conv, lg), lg, embed=False, interactive=True)
+        return _page_response(view_page(request, conv_id, _build, lang), inspector.lang_of(lang), token=token,
+                              conv_id=conv_id)
 
     @r.get("/v1/views/c/{conv_id}/map", dependencies=[Depends(auth)])
     def views_map(conv_id: UUID, request: Request, lang: str | None = None, focus: UUID | None = None):
@@ -444,9 +482,13 @@ def router(ctx: AppContext) -> APIRouter:
     def views_map_page(conv_id: UUID, request: Request, lang: str | None = None, focus: UUID | None = None,
                        all: bool = False, token: str | None = None):  # noqa: A002
         """The memory map in a browser, with its drawing (Q2); `all` draws past the caps (Q7)."""
-        return views.full_page("NMOS", view_page(request, conv_id, lambda conn, conv, lg: views.memory_map(
-            map_data(conn, conv), lg, str(focus) if focus else None, all, page=True), lang),
-            inspector.lang_of(lang), token=token)
+        return _page_response(
+            view_page(request, conv_id, lambda conn, conv, lg: views.memory_map(
+                map_data(conn, conv), lg, str(focus) if focus else None, all, page=True), lang),
+            inspector.lang_of(lang),
+            token=token,
+            conv_id=conv_id,
+        )
 
     @r.get("/v1/views/style", dependencies=[Depends(auth)])
     def views_style():
@@ -463,7 +505,7 @@ def router(ctx: AppContext) -> APIRouter:
     @r.get("/views/hub", response_class=HTMLResponse, dependencies=[Depends(auth)])
     def views_hub_page(request: Request, chat: str | None = None, conversation: UUID | None = None,
                        lang: str | None = None, token: str | None = None):
-        return views.full_page("NMOS", hub_html(request, chat, conversation, lang, False, False, True)[0],
-                               inspector.lang_of(lang), token=token)
+        body, cid, _ = hub_html(request, chat, conversation, lang, False, False, True)
+        return _page_response(body, inspector.lang_of(lang), active="hub", token=token, conv_id=cid)
 
     return r

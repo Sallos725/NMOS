@@ -280,7 +280,7 @@ class RepairRequest(BaseModel):
     kind: Literal["thread_close", "thread_reopen", "secret_found_out", "secret_keep", "fact_retract", "fact_correct",
                   "name_split", "fact_lock", "fact_restore", "state_dismiss", "entity_exclude", "entity_pin",
                   "fact_add", "told_retract", "fact_hidden", "attention_dismiss", "entity_note"]
-    item: Text = Field(min_length=1, max_length=120)
+    item: Text = Field(default="", max_length=120)
     outcome: Text | None = Field(default=None, max_length=32)
     character: Text | None = Field(default=None, max_length=120)
     turn: int | None = Field(default=None, ge=0)
@@ -295,12 +295,18 @@ class RepairRequest(BaseModel):
     # a correction of a canon statement a story conflict lists (PHASE-57 B2): the corrected canon is kept, locked
     lock: bool = False
     # PHASE-67 part 4: a correction's stated cause (none is kept from the corrected row unless given here); `fact_add`'s
-    # statement (`item` is the host message id it is anchored to); `fact_hidden`'s side (kept from `character`, or not);
-    # what `attention_dismiss` dismisses (`item` is the held row's id)
+    # statement (`item` is the host message id it is anchored to, or omitted with `turn` since PHASE-77); `fact_hidden`'s
+    # side (kept from `character`, or not); what `attention_dismiss` dismisses (`item` is the held row's id)
     new_because: Text | None = Field(default=None, max_length=300)
     fact: FactStatement | None = None
     hidden: bool | None = None
     attention: Literal["role_held", "alias_held"] | None = None
+
+    @model_validator(mode="after")
+    def _require_item(self) -> RepairRequest:
+        if not self.item and not (self.kind == "fact_add" and self.turn is not None):
+            raise ValueError("item must be non-empty unless kind is 'fact_add' with turn")
+        return self
 
 
 class BatchRepairRequest(BaseModel):

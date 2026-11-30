@@ -170,6 +170,7 @@ describe("carry another chat's memory card in Settings -> This chat (PHASE-60 S6
       const card = carryCardOf(lang)!;
       expect(card).not.toBeNull();
       expect(card.closest('[data-group="chat"]')).not.toBeNull();
+      expect(card.textContent).toContain('packet-v22');
       expect(card.textContent).toContain('packet-v20');
       expect(card.textContent).toContain(lang === 'ko' ? '정책과 상관없이 연결이 보입니다' : 'show the link either way');
 
@@ -602,7 +603,7 @@ describe("carry another chat's memory card in Settings -> This chat (PHASE-60 S6
         }),
       });
       const card = carryCardOf(lang)!;
-      expect(card.textContent).toContain('packet-v20');
+      expect(card.textContent).toContain('packet-v22');
       expect(card.textContent).toContain('세라 · 항구');
       expect(card.textContent).toContain(lang === 'ko' ? '회귀' : 'Regression');
       expect(card.textContent).toContain(
@@ -654,7 +655,7 @@ describe("carry another chat's memory card in Settings -> This chat (PHASE-60 S6
         carry: { in_force: makeLink({ mode: 'continue', cutoff_turn: null }), removed: [] },
       });
       const card = carryCardOf(lang)!;
-      expect(card.textContent).toContain('packet-v20');
+      expect(card.textContent).toContain('packet-v22');
       expect(card.textContent).toContain(
         lang === 'ko' ? '세라 · 항구에서 이어받은 기억 (이 채팅의 턴이 아님)' : "Carried from 세라 · 항구 (not this chat's own turns)",
       );

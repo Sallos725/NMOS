@@ -60,36 +60,65 @@ def router(ctx: AppContext) -> APIRouter:
             return readmodel.traces(conn, conv_id, min(limit, 200))
 
     @r.get("/v1/conversations/{conv_id}/messages", dependencies=[Depends(auth)])
-    def conversation_messages(conv_id: UUID, request: Request, limit: int = Query(50, ge=1, le=100)):
-        """Recent head messages of a conversation (newest first, short preview) for the panel's `fact_add` picker."""
+    def conversation_messages(
+        conv_id: UUID,
+        request: Request,
+        limit: int = Query(50, ge=1, le=100),
+        turn: int | None = Query(default=None, ge=0),
+    ):
+        """Recent head messages of a conversation (newest first, short preview), or all eligible messages of one `turn`."""
         with request.app.state.pool.connection() as conn:
             conv = readmodel.conversation(conn, conv_id)
             if conv is None:
                 raise HTTPException(status_code=404, detail="conversation not found")
             if conv["head_commit_id"] is None:
                 return []
-            rows = conn.execute(
-                """
-                SELECT so.host_logical_id, am.turn, am.position,
-                       sr.metadata->>'role' AS role, sr.metadata->>'name' AS name,
-                       left(sr.content, 120) AS preview
-                FROM active_membership am
-                JOIN source_revision sr ON sr.id = am.source_revision_id
-                JOIN source_object so ON so.id = sr.source_object_id
-                WHERE am.commit_id = %s AND am.turn IS NOT NULL AND am.turn >= 0
-                  AND am.position > (
-                      SELECT coalesce(max(am2.position), -1)
-                      FROM active_membership am2
-                      JOIN source_revision sr2 ON sr2.id = am2.source_revision_id
-                      WHERE am2.commit_id = %s AND sr2.metadata->>'disabled' = 'allBefore'
-                  )
-                  AND coalesce(sr.metadata->>'disabled', '') NOT IN ('true', 'allBefore')
-                  AND coalesce(sr.metadata->>'isComment', '') <> 'true'
-                ORDER BY am.position DESC
-                LIMIT %s
-                """,
-                (conv["head_commit_id"], conv["head_commit_id"], limit),
-            ).fetchall()
+            if turn is not None:
+                rows = conn.execute(
+                    """
+                    SELECT so.host_logical_id, am.turn, am.position,
+                           sr.metadata->>'role' AS role, sr.metadata->>'name' AS name,
+                           left(sr.content, 120) AS preview
+                    FROM active_membership am
+                    JOIN source_revision sr ON sr.id = am.source_revision_id
+                    JOIN source_object so ON so.id = sr.source_object_id
+                    WHERE am.commit_id = %s AND am.turn = %s
+                      AND am.position > (
+                          SELECT coalesce(max(am2.position), -1)
+                          FROM active_membership am2
+                          JOIN source_revision sr2 ON sr2.id = am2.source_revision_id
+                          WHERE am2.commit_id = %s AND sr2.metadata->>'disabled' = 'allBefore'
+                      )
+                      AND coalesce(sr.metadata->>'disabled', '') NOT IN ('true', 'allBefore')
+                      AND coalesce(sr.metadata->>'isComment', '') <> 'true'
+                    ORDER BY am.position DESC
+                    LIMIT %s
+                    """,
+                    (conv["head_commit_id"], turn, conv["head_commit_id"], limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT so.host_logical_id, am.turn, am.position,
+                           sr.metadata->>'role' AS role, sr.metadata->>'name' AS name,
+                           left(sr.content, 120) AS preview
+                    FROM active_membership am
+                    JOIN source_revision sr ON sr.id = am.source_revision_id
+                    JOIN source_object so ON so.id = sr.source_object_id
+                    WHERE am.commit_id = %s AND am.turn IS NOT NULL AND am.turn >= 0
+                      AND am.position > (
+                          SELECT coalesce(max(am2.position), -1)
+                          FROM active_membership am2
+                          JOIN source_revision sr2 ON sr2.id = am2.source_revision_id
+                          WHERE am2.commit_id = %s AND sr2.metadata->>'disabled' = 'allBefore'
+                      )
+                      AND coalesce(sr.metadata->>'disabled', '') NOT IN ('true', 'allBefore')
+                      AND coalesce(sr.metadata->>'isComment', '') <> 'true'
+                    ORDER BY am.position DESC
+                    LIMIT %s
+                    """,
+                    (conv["head_commit_id"], conv["head_commit_id"], limit),
+                ).fetchall()
         return [
             {
                 "host_logical_id": row["host_logical_id"],

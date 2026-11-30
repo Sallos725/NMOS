@@ -317,10 +317,17 @@ def router(ctx: AppContext) -> APIRouter:
     def key_for(body: dict[str, Any], kind: str, snap: RuntimeSnapshot | None = None) -> tuple[str, str]:
         """The key a test or model list sends, and a note when the saved one was kept from another host."""
         cur = (_snap() if snap is None else snap).settings
-        saved_url, saved_key = (cur.embed_url, cur.embed_api_key) if kind == "embeddings" else (cur.llm_url, cur.llm_api_key)
-        if body.get("api_key"):
-            return body["api_key"], ""
-        key = runtime.saved_key_for(body.get("url") or "", saved_url, saved_key)
+        if kind == "embeddings":
+            saved_url, saved_key = cur.embed_url, cur.embed_api_key
+        elif kind == "rerank":
+            saved_url, saved_key = cur.rerank_url, cur.rerank_api_key
+        else:
+            saved_url, saved_key = cur.llm_url, cur.llm_api_key
+        given_key = body.get("api_key") or (body.get("rerank_api_key") if kind == "rerank" else "")
+        if given_key:
+            return given_key, ""
+        target_url = body.get("url") or (body.get("rerank_url") if kind == "rerank" else "") or ""
+        key = runtime.saved_key_for(target_url, saved_url, saved_key)
         return key, runtime.withheld_note(saved_url) if saved_key and not key else ""
 
     def noted(result: dict[str, Any], note: str) -> dict[str, Any]:
@@ -354,7 +361,27 @@ def router(ctx: AppContext) -> APIRouter:
             key, note = key_for(body, kind, snap=s)
             return noted(runtime.test_embeddings(body.get("url") or cur.embed_url, body.get("model") or cur.embed_model,
                                                  key, observer=model_calls.observer(cur.database_url, "test")), note)
-        raise HTTPException(status_code=422, detail="kind must be 'llm' or 'embeddings'")
+        if kind == "rerank":
+            key, note = key_for(body, kind, snap=s)
+            if "timeout_ms" in body:
+                raw_timeout = body.get("timeout_ms")
+            elif "rerank_timeout_ms" in body:
+                raw_timeout = body.get("rerank_timeout_ms")
+            else:
+                raw_timeout = cur.rerank_timeout_ms
+            if isinstance(raw_timeout, float) and raw_timeout.is_integer():
+                raw_timeout = int(raw_timeout)
+            if body.get("format") is not None:
+                fmt = body.get("format")
+            elif body.get("rerank_format") is not None:
+                fmt = body.get("rerank_format")
+            else:
+                fmt = cur.rerank_format
+            url = body.get("url") or body.get("rerank_url") or cur.rerank_url
+            model = body.get("model") or body.get("rerank_model") or cur.rerank_model
+            return noted(runtime.test_rerank(url, model, key, timeout_ms=raw_timeout, format=fmt,
+                                             observer=model_calls.observer(cur.database_url, "test")), note)
+        raise HTTPException(status_code=422, detail="kind must be 'llm', 'embeddings', or 'rerank'")
 
     @r.post("/v1/config/models", dependencies=[Depends(auth)])
     def config_models(body: dict[str, Any]):

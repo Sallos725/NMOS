@@ -202,6 +202,16 @@ export function embedWaitTooLong(wait: string, deadline: string): boolean {
   return wait.trim() !== '' && Number.isFinite(w) && w > d - EMBED_WAIT_MARGIN_MS;
 }
 
+/** Whether embedding wait plus optional reranker wait leaves too little of the request deadline (PHASE-77). */
+export function combinedTimeoutTooLong(embedWait: number, rerankTimeout: number, rerankOn: boolean, deadline: number): boolean {
+  const e = Number.isFinite(embedWait) && embedWait > 0 ? embedWait : 0;
+  const r = rerankOn && Number.isFinite(rerankTimeout) && rerankTimeout > 0 ? rerankTimeout : 0;
+  const total = e + r;
+  if (total <= 0) return false;
+  const d = Number.isFinite(deadline) && deadline > 0 ? deadline : DEFAULT_DEADLINE_MS;
+  return total > d - EMBED_WAIT_MARGIN_MS;
+}
+
 /** Plugin args for the connection section (stored in PocketRisu, not the sidecar). */
 export function connArgs(v: FormValues['conn']): Record<string, string | number> {
   return {

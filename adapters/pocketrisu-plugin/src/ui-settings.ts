@@ -3,12 +3,12 @@
 
 import { bodyOf, EFFORTS, effortOf, isOpenRouter, showBody, withEffort } from './extrabody';
 import {
-  configBody, connArgs, DEFAULT_DEADLINE_MS, DEFAULT_EMBED_MAX_CHUNKS, DEFAULT_KEEP_RECENT_TURNS,
-  DEFAULT_RESERVED_TOKENS, dirtySections, EMBED_CHUNK_CHARS, embedChunkChars, embedWaitTooLong,
-  endpointForKey, fillProject, isVertexEndpoint, MAX_DEADLINE_MS, MAX_EMBED_MAX_CHUNKS,
-  MAX_KEEP_RECENT_TURNS, MAX_RERANK_TIMEOUT_MS, MIN_EMBED_MAX_CHUNKS, MIN_KEEP_RECENT_TURNS,
-  MIN_RERANK_TIMEOUT_MS, modelChange, PANEL_MAX_RESERVED_TOKENS, presetUrl, serviceAccountProject,
-  trimArgs, VERTEX_URL, type FormValues, type Section,
+  combinedTimeoutTooLong, configBody, connArgs, DEFAULT_DEADLINE_MS, DEFAULT_EMBED_MAX_CHUNKS,
+  DEFAULT_KEEP_RECENT_TURNS, DEFAULT_RERANK_TIMEOUT_MS, DEFAULT_RESERVED_TOKENS, dirtySections,
+  EMBED_CHUNK_CHARS, EMBED_WAIT_MARGIN_MS, embedChunkChars, embedWaitTooLong, endpointForKey, fillProject,
+  isVertexEndpoint, MAX_DEADLINE_MS, MAX_EMBED_MAX_CHUNKS, MAX_KEEP_RECENT_TURNS, MAX_RERANK_TIMEOUT_MS,
+  MIN_EMBED_MAX_CHUNKS, MIN_KEEP_RECENT_TURNS, MIN_RERANK_TIMEOUT_MS, modelChange, PANEL_MAX_RESERVED_TOKENS,
+  presetUrl, serviceAccountProject, trimArgs, VERTEX_URL, type FormValues, type Section,
 } from './form';
 import type { Lang, StringKey } from './i18n';
 import { icon, type IconName } from './icons';
@@ -208,10 +208,14 @@ export function createSettingsController(ctx: SettingsContext): SettingsControll
     ...EFFORTS.map((e) => el('option', { value: e, text: e })));
   const effortRow = el('div', {}, field(L('extra.effort'), effort), el('p', { class: 'sub', text: L('extra.effort_sub') }));
   const noTemp = el('input', { type: 'checkbox' });
-  const extraBox = el('div', { style: 'display:none' }, field(L('extra.body'), extraText), extraErr,
-    el('p', { class: 'sub', text: L('extra.body_sub') }), effortRow,
-    el('div', { class: 'check' }, noTemp, el('span', { text: L('extra.no_temp') })),
-    el('p', { class: 'sub', text: L('extra.no_temp_sub') }));
+  const extraFold = el('details', { class: 'adv-fold' },
+    el('summary', { text: L('set.adv_llm') }),
+    el('div', { class: 'adv-fold-body' },
+      field(L('extra.body'), extraText), extraErr,
+      el('p', { class: 'sub', text: L('extra.body_sub') }), effortRow,
+      el('div', { class: 'check' }, noTemp, el('span', { text: L('extra.no_temp') })),
+      el('p', { class: 'sub', text: L('extra.no_temp_sub') })));
+  const extraBox = el('div', { style: 'display:none' }, extraFold);
   // On `input` too: a browser fires it before `change`, and the settings view's own `input` listener runs `update`,
   // whose `syncExtra` would set the dropdown back from the text before `change` ever saw the choice.
   const writeEffort = (): void => {
@@ -228,6 +232,7 @@ export function createSettingsController(ctx: SettingsContext): SettingsControll
     effort.value = s.state === 'value' ? s.effort : s.state === 'custom' ? 'custom' : '';
     effort.disabled = s.state === 'invalid';
     extraErr.style.display = s.state === 'invalid' ? '' : 'none';
+    if (s.state === 'invalid') extraFold.open = true;
   }
   const extraValues = () => (extraKnown ? { extra: extraText.value, noTemp: noTemp.checked } : {});
   const llm = modelSection('llm', 'llm.title', 'llm.sub', LLM_PRESETS, undefined, { nodes: [extraBox], test: () => {
@@ -239,9 +244,9 @@ export function createSettingsController(ctx: SettingsContext): SettingsControll
   const emb = modelSection('embeddings', 'emb.title', 'emb.sub', EMBED_PRESETS,
     (p) => { if (p.minSim !== undefined) minSim.value = String(p.minSim); });
 
-  // Optional reranker (PHASE-60 S5, ADR 0084): hidden when the sidecar does not report `rerank`; no test action,
-  // and `rerank_format` (only `standard`) is neither shown nor sent.
+  // Optional reranker (PHASE-60 S5, ADR 0084; PHASE-77: connection Test button + combined timeout guard).
   let rerankKnown = false;
+  let rerankFormat = 'standard';
   const rerankUrl = el('input', { placeholder: 'https://…/v1', spellcheck: 'false' });
   const rerankModel = el('input', { placeholder: L('rerank.model_placeholder'), spellcheck: 'false' });
   const rerankKey = el('input', { type: 'password', placeholder: L('model.key_placeholder'), autocomplete: 'off' });
@@ -249,6 +254,39 @@ export function createSettingsController(ctx: SettingsContext): SettingsControll
   const rerankDot = el('span', { class: 'dot' });
   const rerankStateText = el('span', { text: L('rerank.off') });
   const rerankState = el('div', { class: 'line muted' }, rerankDot, rerankStateText);
+  const rerankTimeoutWarn = el('div', { class: 'msg warn rerank-timeout-warn', style: 'display:none' });
+  const rerankTest = el('button', { type: 'button', class: 'rerank-test', text: L('rerank.test') });
+  const rerankMsg = el('div', { class: 'msg' });
+  rerankTest.addEventListener('click', async () => {
+    const rUrl = rerankUrl.value.trim();
+    const rModel = rerankModel.value.trim();
+    if (!rUrl || !rModel) return say(rerankMsg, L('rerank.need_url_model'), 'warn');
+    rerankTest.disabled = true;
+    say(rerankMsg, L('rerank.testing'));
+    try {
+      const parsedTimeout = Number(rerankTimeout.value.trim());
+      const r = await deps.api<{ ok: boolean; ms: number; scores?: number[]; error?: string }>('POST', '/v1/config/test', {
+        kind: 'rerank',
+        rerank_url: rUrl,
+        rerank_model: rModel,
+        rerank_api_key: rerankKey.value.trim() || undefined,
+        rerank_timeout_ms: Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : DEFAULT_RERANK_TIMEOUT_MS,
+        rerank_format: rerankFormat,
+      });
+      if (r.ok) {
+        const scoresText = Array.isArray(r.scores) && r.scores.length
+          ? L('rerank.test_scores', { s: r.scores.map((x) => Number(x).toFixed(2)).join(', ') })
+          : '';
+        say(rerankMsg, L('rerank.test_ok', { ms: r.ms }) + scoresText, 'ok');
+      } else {
+        say(rerankMsg, L('rerank.test_failed', { e: r.error ?? '' }), 'err');
+      }
+    } catch (error) {
+      say(rerankMsg, errorText(lang, error), 'err');
+    } finally {
+      rerankTest.disabled = false;
+    }
+  });
   const rerankCard = el('div', { class: 'card', style: 'display:none' },
     el('h2', { text: L('rerank.title') }),
     rerankState,
@@ -256,12 +294,16 @@ export function createSettingsController(ctx: SettingsContext): SettingsControll
     field(L('rerank.url'), rerankUrl),
     field(L('model.model'), rerankModel),
     field(L('model.key'), rerankKey),
-    field(L('rerank.timeout'), rerankTimeout));
+    field(L('rerank.timeout'), rerankTimeout),
+    rerankTimeoutWarn,
+    el('div', { class: 'btns' }, rerankTest),
+    rerankMsg);
   settingsView.append(rerankCard);
   const rerank = {
     values: () => ({ url: rerankUrl.value, model: rerankModel.value, key: rerankKey.value, timeout: rerankTimeout.value }),
     fill(cfg: ServerConfig['rerank']): void {
       rerankKnown = Boolean(cfg);
+      rerankFormat = cfg?.format || 'standard';
       if (cfg) {
         rerankUrl.value = cfg.url;
         rerankModel.value = cfg.model;
@@ -312,21 +354,27 @@ export function createSettingsController(ctx: SettingsContext): SettingsControll
   };
   embedChunks.addEventListener('input', showEmbedChunks);
   showEmbedChunks();
+  const tuneTimeoutWarn = el('div', { class: 'msg warn tune-timeout-warn', style: 'display:none' });
+  const recallAdvFold = el('details', { class: 'adv-fold' },
+    el('summary', { text: L('set.adv_recall') }),
+    el('div', { class: 'adv-fold-body' },
+      el('div', { class: 'row' }, field(L('tune.threshold'), threshold), field(L('tune.min_sim'), minSim)),
+      el('div', { class: 'row' }, field(L('tune.embed_chunks'), embedChunks)), embedChunksHint,
+      el('div', { class: 'row' }, field(L('tune.top_k'), topK), field(L('tune.facts'), factsLimit), field(L('tune.backfill'), backfill)),
+      el('div', { class: 'check' }, pinAt, el('span', { text: L('tune.pin_at') })),
+      el('p', { class: 'sub', text: L('tune.pin_at_hint') })));
   settingsView.append(el('div', { class: 'card' },
     el('h2', { text: L('tune.title') }), el('p', { class: 'sub', text: L('tune.sub') }),
-    el('div', { class: 'row' }, field(L('tune.threshold'), threshold), field(L('tune.min_sim'), minSim),
-      field(L('tune.embed_wait'), embedWait)),
+    el('div', { class: 'row' }, field(L('tune.embed_wait'), embedWait)),
     el('p', { class: 'sub', text: L('tune.embed_wait_hint') }),
-    el('div', { class: 'row' }, field(L('tune.embed_chunks'), embedChunks)), embedChunksHint,
-    el('div', { class: 'row' }, field(L('tune.top_k'), topK), field(L('tune.facts'), factsLimit), field(L('tune.backfill'), backfill)),
+    tuneTimeoutWarn,
     el('div', { class: 'check' }, summaries, el('span', { text: L('tune.summaries') })),
     el('p', { class: 'sub', text: L('tune.summaries_hint') }),
     el('div', { class: 'check' }, canonFacts, el('span', { text: L('tune.canon_facts') })),
     el('p', { class: 'sub', text: L('tune.canon_facts_hint') }),
     el('div', { class: 'check' }, extractOnOutput, el('span', { text: L('tune.extract_on_output') })),
     el('p', { class: 'sub', text: L('tune.extract_on_output_hint') }),
-    el('div', { class: 'check' }, pinAt, el('span', { text: L('tune.pin_at') })),
-    el('p', { class: 'sub', text: L('tune.pin_at_hint') })));
+    recallAdvFold));
 
   // Leaving out old dialogue (PHASE-60 S1, ADR 0083): two plugin args, saved on their own, never in the sidecar update.
   const trimOn = el('input', { type: 'checkbox' });
@@ -503,10 +551,42 @@ export function createSettingsController(ctx: SettingsContext): SettingsControll
       parserPreview, el('div', { class: 'btns' }, parserApply, parserClear)), parserMessage));
   updateParser();
 
+  function timeoutWarning(v: FormValues): { text: string; combined: boolean } {
+    const ew = Number(v.tune.embedWait.trim());
+    const ewNum = v.tune.embedWait.trim() !== '' && Number.isFinite(ew) && ew > 0 ? ew : 0;
+    const rrOn = rerankKnown && Boolean(v.rerank.url.trim() && v.rerank.model.trim());
+    const rw = Number(v.rerank.timeout.trim());
+    const rwNum = v.rerank.timeout.trim() !== '' && Number.isFinite(rw) && rw > 0 ? rw : 0;
+    const dlRaw = Number(v.conn.deadline.trim());
+    const dl = Number.isFinite(dlRaw) && dlRaw > 0 ? dlRaw : DEFAULT_DEADLINE_MS;
+    if (rrOn && combinedTimeoutTooLong(ewNum, rwNum, true, dl)) {
+      return {
+        text: L('tune.combined_tight', { e: ewNum, r: rwNum, sum: ewNum + rwNum, d: dl, max: Math.max(0, dl - EMBED_WAIT_MARGIN_MS) }),
+        combined: true,
+      };
+    }
+    if (embedWaitTooLong(v.tune.embedWait, v.conn.deadline)) {
+      return {
+        text: L('tune.embed_wait_tight', { w: v.tune.embedWait.trim(), d: v.conn.deadline.trim() || String(DEFAULT_DEADLINE_MS) }),
+        combined: false,
+      };
+    }
+    return { text: '', combined: false };
+  }
+
+  function syncTimeoutWarn(): void {
+    const warn = timeoutWarning(values());
+    tuneTimeoutWarn.textContent = warn.text;
+    tuneTimeoutWarn.style.display = warn.text ? '' : 'none';
+    rerankTimeoutWarn.textContent = warn.combined ? warn.text : '';
+    rerankTimeoutWarn.style.display = warn.combined ? '' : 'none';
+  }
+
   function update(message?: { text: string; kind: 'ok' | 'err' | 'warn' | 'muted' }): void {
     const d = dirty();
     syncTrimWarn();  // here, since loading and saving set the boxes without an event
     syncExtra();
+    syncTimeoutWarn();
     syncDirtyDots();
     save.disabled = d.length === 0;
     revert.disabled = d.length === 0;
@@ -654,9 +734,9 @@ export function createSettingsController(ctx: SettingsContext): SettingsControll
       }
       const body = configBody(d, v, { pinAt: pinAtKnown, rerank: rerankKnown, embedChunks: embedChunksKnown,
         extractOnOutput: extractOnOutputKnown }, baseline);
-      // Said with any save that touches either value; the save itself goes ahead (audit F20).
-      const tight = (d.includes('tune') || d.includes('conn')) && embedWaitTooLong(v.tune.embedWait, v.conn.deadline)
-        ? ` ${L('tune.embed_wait_tight', { w: v.tune.embedWait.trim(), d: v.conn.deadline.trim() || String(DEFAULT_DEADLINE_MS) })}` : '';
+      // Said with any save that touches embed wait, rerank timeout, or deadline; the save itself goes ahead (audit F20, PHASE-77).
+      const tightMsg = (d.includes('tune') || d.includes('rerank') || d.includes('conn')) ? timeoutWarning(v).text : '';
+      const tight = tightMsg ? ` ${tightMsg}` : '';
       if (!Object.keys(body).length) {
         // First connection: load its active bindings and capabilities without reopening or applying the draft.
         fillServer(await deps.api<ServerConfig>('GET', '/v1/config', undefined, 5000));
