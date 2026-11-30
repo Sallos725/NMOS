@@ -3,8 +3,8 @@
 import type { Method } from './restore';
 import type { MemoryFit } from './budget';
 import { PLUGIN_BUILD } from './build';
-import { canonHash, canonManifestId, canonTexts, heldKeys, type CanonEntry, type CanonText, type HostCard, type HostLoreEntry,
-  type HostPersona } from './canon';
+import { canonHash, canonManifestId, canonTexts, heldKeysPrepared, prepareHeldCanon, type CanonEntry, type CanonText,
+  type HostCard, type HostLoreEntry, type HostPersona, type PreparedCanonEntry } from './canon';
 import { canonicalJson } from './canonical';
 import { sha256Hex } from './hash';
 import { deadlineAdvice, formatMs } from './deadline';
@@ -16,7 +16,8 @@ import { findMarker, holdsText, MEMORY_MARKER, resolvePlaceholders, stripMarkers
 import { GUARD_RESERVE_TOKENS, hasPacket, historyMarkerIndices, inContextIds, injectPacket, landsAfterUserTurn,
   matchPromptToHost, queryTexts, userTurnIndex, withGuard, type InjectPosition } from './prompt';
 import { canTrimPrompt, createTrimScan, trimPrompt } from './trim';
-import type { HostChat, HostMessage, HostPersonas, PromptMessage, ReconcileRequest } from './types';
+import type { DeltaReconcileRequest, HostChat, HostMessage, HostPersonas, ManifestMessage, PromptMessage,
+  ReconcileRequest } from './types';
 import { failureKind, INSECURE_ERROR, secureContext } from './failure';
 
 export interface Settings {
@@ -78,12 +79,46 @@ export interface HostPort {
 
 class DeadlineError extends Error {}
 
+class HttpStatusError extends Error {
+  constructor(public readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 interface ReconcileResult {
   conversation_id?: string;
-  status: 'noop' | 'applied' | 'needs_bodies';
+  status: 'noop' | 'applied' | 'needs_bodies' | 'need_full_manifest';
   active_commit: string | null;
   manifest_hash: string;
   needed_bodies?: { host_logical_id: string; revision_hash: string }[];
+  head_length?: number | null;
+  memory_rev?: string | null;
+}
+
+interface RetrieveResult {
+  freshness: string;
+  packet: { text: string };
+  memory?: MemoryFit | null;
+  vectors?: Vectors | null;
+  trim?: unknown;
+  coverage?: unknown;
+  memory_rev?: string | null;
+}
+
+interface OutputResult {
+  accepted?: boolean;
+  memory_rev?: string | null;
+}
+
+interface CoverageResult {
+  memory_rev?: string | null;
+}
+
+interface SyncedHead {
+  activeCommit: string;
+  manifestHash: string;
+  entries: ManifestMessage[];
+  deltaSupported: boolean;
 }
 
 interface CacheEntry {
@@ -99,6 +134,14 @@ interface CacheEntry {
   coverage?: RecallCoverage | null;
   /** The host chat it was built for (an empty packet of it is dropped after a reply, `onOutput`). */
   chatId?: string;
+  /** Sidecar conversation id used for lightweight active `memory_rev` revalidation (K59, Phase 75). */
+  conversationId?: string | null;
+  /** Sidecar `memory_rev` watermark when this packet was built (null/undefined on older sidecars). */
+  memoryRev?: string | null;
+  /** Last timestamp (host.now()) when this packet's `memoryRev` was confirmed current. */
+  checkedAt?: number;
+  /** Set true by `onOutput` so the next cache hit revalidates `memory_rev` before serving. */
+  afterOutput?: boolean;
 }
 
 /** The sidecar's answer on old dialogue (PHASE-60 S1): the host id of the first message to keep, or why none. */
@@ -173,6 +216,11 @@ const CACHE_LIMIT = 64;
 const RETRY_MEMO_TTL_MS = 120_000;
 const RETRY_MEMO_LIMIT = 4;
 const BODY_CHUNK = 250;
+const CANON_CACHE_LIMIT = 2;
+const SYNCED_HEADS_LIMIT = 4;
+/** Minimum age before an idle cached packet actively revalidates `memory_rev` (K59, Phase 75).
+ *  H2 retries ~7 ms apart before `onOutput` make 0 extra HTTP calls. */
+export const REVALIDATE_AFTER_MS = 10_000;
 
 export interface LastRequest {
   at: number;
@@ -232,6 +280,112 @@ interface CanonObservation {
   held: string[];
   snapshot: CanonSnapshot | null;
 }
+
+interface LoreStamp {
+  present: boolean;
+  id: string | undefined;
+  key: string | undefined;
+  secondkey: string | undefined;
+  comment: string | undefined;
+  content: string | undefined;
+  mode: string | undefined;
+  alwaysActive: boolean | undefined;
+}
+
+interface PersonaStamp {
+  id: string | undefined;
+  name: string | undefined;
+  personaPrompt: string | undefined;
+}
+
+interface CanonCacheEntry {
+  card: HostCard | null;
+  fmIndex: number | undefined;
+  note: string | undefined;
+  persona: PersonaStamp | null;
+  localLore: LoreStamp[];
+  lore: LoreStamp[];
+  prepared: PreparedCanonEntry[];
+  canonCount: number;
+  snapshot: Omit<CanonSnapshot, 'observedAt'> | null;
+  byKey: Map<string, { text: string; hash: string }> | null;
+}
+
+function stampLore(list: HostLoreEntry[] | undefined): LoreStamp[] {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  const out = new Array<LoreStamp>(list.length);
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i];
+    out[i] = e ? {
+      present: true,
+      id: e.id,
+      key: e.key,
+      secondkey: e.secondkey,
+      comment: e.comment,
+      content: e.content,
+      mode: e.mode,
+      alwaysActive: e.alwaysActive,
+    } : {
+      present: false,
+      id: undefined,
+      key: undefined,
+      secondkey: undefined,
+      comment: undefined,
+      content: undefined,
+      mode: undefined,
+      alwaysActive: undefined,
+    };
+  }
+  return out;
+}
+
+function sameLoreList(prev: LoreStamp[], list: HostLoreEntry[] | undefined): boolean {
+  const arr = Array.isArray(list) ? list : [];
+  if (prev.length !== arr.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    const a = prev[i]!;
+    const b = arr[i];
+    if (!a.present) {
+      if (b) return false;
+      continue;
+    }
+    if (!b) return false;
+    if (a.id !== b.id || a.key !== b.key || a.secondkey !== b.secondkey
+      || a.comment !== b.comment || a.content !== b.content
+      || a.mode !== b.mode || a.alwaysActive !== b.alwaysActive) return false;
+  }
+  return true;
+}
+
+function stampPersona(p: HostPersona | null): PersonaStamp | null {
+  return p ? { id: p.id, name: p.name, personaPrompt: p.personaPrompt } : null;
+}
+
+function samePersona(a: PersonaStamp | null, b: HostPersona | null): boolean {
+  if (a === null) return b === null;
+  if (b === null) return false;
+  return a.id === b.id && a.name === b.name && a.personaPrompt === b.personaPrompt;
+}
+
+function sameManifestEntry(a: ManifestMessage, b: ManifestMessage): boolean {
+  if (a === b) return true;
+  if (a.host_logical_id !== b.host_logical_id || a.revision_hash !== b.revision_hash
+    || a.swipe_count !== b.swipe_count || a.special_comments.length !== b.special_comments.length) {
+    return false;
+  }
+  for (let i = 0; i < a.special_comments.length; i++) {
+    if (a.special_comments[i] !== b.special_comments[i]) return false;
+  }
+  return true;
+}
+
+function hasReplyIdFromEnd(messages: HostMessage[], replyId: string): boolean {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.chatId === replyId) return true;
+  }
+  return false;
+}
+
 const PERSONA_TTL_MS = 5_000; // a persona switch reaches the sidecar within this (it is re-read in the background)
 
 /** The persona the host uses for `{{user}}` in this chat: the chat-bound one, else the selected one. */
@@ -304,10 +458,15 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
   const names = new Map<string, { name: string | null; card: HostCard | null; at: number }>();
   const canonSent = new Map<string, string>(); // sidecar + conversation → the manifest id the sidecar has in force
   const canonQueue = new Map<string, { running: boolean; next: CanonSnapshot | null }>(); // one upload per chat at a time
+  const canonCache = new Map<string, CanonCacheEntry>(); // per-chat exact canon snapshot cache (LRU max 2, Phase 75 K36)
   const textHashes = new Map<string, string>(); // canon text → its hash (texts rarely change: hashed once)
   let textHashChars = 0;
   const heldCard = new Map<string, string[]>(); // host chat id → the card fields its last prompt held
   const refusedTrim = new Map<string, { id: string; at: number }>(); // host chat id → a boundary its prompt refused
+  const syncedHeads = new Map<string, SyncedHead>(); // sidecar+route+chatId → last confirmed head for Suffix-Delta sync (LRU max 4)
+  const deltaUnsupported = new Set<string>(); // sidecar+route keys whose sidecar rejected delta with HTTP 422
+  const knownMemoryRev = new Map<string, string>(); // sidecar+route+chatId → latest observed memory_rev (K59, LRU max CACHE_LIMIT)
+  const memoryRevUnsupported = new Set<string>(); // sidecar+route keys without /v1/conversations/{id}/memory-rev
   let canonUnsupported = false; // an older sidecar has no /v1/sync/canon
   let personas: { value: HostPersonas | null; at: number } | null = null;
   const buildManifest = createManifestBuilder();
@@ -353,6 +512,7 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
   function invalidate(): void {
     epoch++;
     cache.clear();
+    syncedHeads.clear();
   }
 
   function emit(event: ActivityEvent): void {
@@ -401,39 +561,93 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
     return bound ?? list[personas?.value?.selected ?? 0] ?? null;
   }
 
+  function setCanonCache(chatId: string, entry: CanonCacheEntry): void {
+    if (disposed) return;
+    canonCache.delete(chatId);
+    canonCache.set(chatId, entry);
+    while (canonCache.size > CANON_CACHE_LIMIT) canonCache.delete(canonCache.keys().next().value as string);
+  }
+
   /** The chat's canon as this request sees it: its texts, and once the card is known its manifest (ADR 0045). A failed
    *  lorebook read gives none, never an empty lorebook (which would end every entry). */
-  async function observeCanon(chat: HostChat, prompt: PromptMessage[], deadline: number): Promise<CanonObservation | null> {
+  async function observeCanon(
+    chat: HostChat,
+    prompt: PromptMessage[],
+    deadline: number,
+    lorePromise?: Promise<HostLoreEntry[]>,
+  ): Promise<CanonObservation | null> {
     if (!host.lorebook) return null;
     let lore: HostLoreEntry[];
     try {
-      lore = await within(host.lorebook(), deadline, 'the lorebook');
+      lore = await within(lorePromise ?? host.lorebook(), deadline, 'the lorebook');
     } catch (error) {
       if (error instanceof DeadlineError) throw error;
       return null;
     }
     if (!Array.isArray(lore)) return null;
-    const character = names.get(chat.id!);
-    const texts = canonTexts(character?.card ?? null, chat, lore, personaRecord(chat));
-    const held = heldKeys(texts, prompt);
+    const chatId = chat.id!;
+    const character = names.get(chatId);
+    const card = character?.card ?? null;
+    const persona = personaRecord(chat);
+    const prev = canonCache.get(chatId);
+    const exactHit = !!prev
+      && prev.card === card
+      && prev.fmIndex === chat.fmIndex
+      && prev.note === chat.note
+      && samePersona(prev.persona, persona)
+      && sameLoreList(prev.localLore, chat.localLore)
+      && sameLoreList(prev.lore, lore);
+
+    let held: string[];
+    let texts: CanonText[] | null = null;
+    let prepared: PreparedCanonEntry[];
+    let canonCount: number;
+    if (exactHit) {
+      canonCache.delete(chatId);
+      canonCache.set(chatId, prev);
+      prepared = prev.prepared;
+      canonCount = prev.canonCount;
+      held = heldKeysPrepared(prepared, prompt, canonCount);
+    } else {
+      texts = canonTexts(card, chat, lore, persona);
+      prepared = prepareHeldCanon(texts);
+      canonCount = texts.length;
+      held = heldKeysPrepared(prepared, prompt, canonCount);
+    }
     // The card's description is in every prompt (H19): missing, the card was edited since it was read. Its
     // personality and scenario are only where the preset puts them: one the last prompt held and this one does not
     // was edited too (a preset that never sends them never refreshes the card for them).
     const fields = CARD_FIELDS.filter((f) => held.includes(f));
-    const before = heldCard.get(chat.id!);
-    heldCard.delete(chat.id!);
-    heldCard.set(chat.id!, fields);
+    const before = heldCard.get(chatId);
+    heldCard.delete(chatId);
+    heldCard.set(chatId, fields);
     while (heldCard.size > CACHE_LIMIT) heldCard.delete(heldCard.keys().next().value as string);
-    const card = character?.card;
     if ((card?.desc?.trim() && !held.includes('card:desc'))
       || (card && before?.some((f) => f !== 'card:desc' && !fields.includes(f)
-        && !!card[f.slice(5) as 'personality' | 'scenario']?.trim()))) refreshCharacter(chat.id!);
-    if (!character?.card) return { held, snapshot: null }; // no scope for the entries yet: wait for the card
-    const entries: CanonEntry[] = await within(Promise.all(texts.map(async (t) => {
-      let hash = textHashes.get(t.text);
+        && !!card[f.slice(5) as 'personality' | 'scenario']?.trim()))) refreshCharacter(chatId);
+    if (!card) {
+      if (!exactHit) {
+        setCanonCache(chatId, {
+          card: null, fmIndex: chat.fmIndex, note: chat.note, persona: stampPersona(persona),
+          localLore: stampLore(chat.localLore), lore: stampLore(lore),
+          prepared, canonCount, snapshot: null, byKey: null,
+        });
+      }
+      return { held, snapshot: null }; // no scope for the entries yet: wait for the card
+    }
+    if (exactHit && prev.snapshot) {
+      return { held, snapshot: { ...prev.snapshot, observedAt: Date.now() } };
+    }
+    const finalTexts = texts ?? canonTexts(card, chat, lore, persona);
+    const prevByKey = prev?.byKey ?? null;
+    const entries: CanonEntry[] = await within(Promise.all(finalTexts.map(async (t) => {
+      const prevRec = prevByKey?.get(t.key);
+      let hash = prevRec && prevRec.text === t.text ? prevRec.hash : textHashes.get(t.text);
       if (hash) {
-        textHashes.delete(t.text);
-        textHashes.set(t.text, hash);
+        if (textHashes.has(t.text)) {
+          textHashes.delete(t.text);
+          textHashes.set(t.text, hash);
+        }
       } else {
         hash = await canonHash(t.text);
         if (t.text.length <= TEXT_HASH_SINGLE_MAX) {
@@ -449,7 +663,17 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
       }
       return { key: t.key, hash, metadata: t.metadata };
     })), deadline, 'the canon hashes');
-    return { held, snapshot: { id: await canonManifestId(entries), entries, texts, observedAt: Date.now() } };
+    const id = await within(canonManifestId(entries), deadline, 'the canon manifest');
+    const byKey = new Map<string, { text: string; hash: string }>();
+    for (let i = 0; i < finalTexts.length; i++) {
+      byKey.set(finalTexts[i]!.key, { text: finalTexts[i]!.text, hash: entries[i]!.hash });
+    }
+    setCanonCache(chatId, {
+      card, fmIndex: chat.fmIndex, note: chat.note, persona: stampPersona(persona),
+      localLore: stampLore(chat.localLore), lore: stampLore(lore),
+      prepared, canonCount, snapshot: { id, entries, texts: finalTexts }, byKey,
+    });
+    return { held, snapshot: { id, entries, texts: finalTexts, observedAt: Date.now() } };
   }
 
   /** Sends the chat's canon when the sidecar does not have this manifest in force (ADR 0045): the manifest, then the
@@ -522,10 +746,46 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
     return personas?.value ? personaOf(chat, personas.value) : null;
   }
 
+  function sidecarRouteKey(settings: Settings): string {
+    return `${sidecarKey(settings)}|${settings.route}`;
+  }
+
+  /** Passive K59 `memory_rev` tracking: whenever a newer rev arrives for `(sKey, chatId)`, drop cached packets
+   *  for `chatId` and record the new watermark. `fromSelfRetrieve` drops older cached entries without bumping
+   *  `droppedAt` so the packet being stored from that retrieve itself stays cacheable. */
+  function noteMemoryRev(sKey: string, chatId: string, rev: string | null | undefined, fromSelfRetrieve = false): void {
+    if (typeof rev !== 'string' || rev.length === 0) return;
+    const revKey = `${sKey}|${chatId}`;
+    const prev = knownMemoryRev.get(revKey);
+    if (prev === rev) return;
+    knownMemoryRev.delete(revKey);
+    knownMemoryRev.set(revKey, rev);
+    while (knownMemoryRev.size > CACHE_LIMIT) knownMemoryRev.delete(knownMemoryRev.keys().next().value as string);
+    if (prev !== undefined) {
+      if (fromSelfRetrieve) {
+        for (const [k, entry] of cache) if (entry.chatId === chatId) cache.delete(k);
+      } else {
+        dropChatPackets(chatId);
+      }
+    }
+  }
+
   function remember(key: string, packet: string, ttl: number, failed = false, memory: MemoryFit | null = null,
     vectors: Vectors | null = null, canon?: string, trim: TrimDecision | null = null,
-    coverage: RecallCoverage | null = null, chatId?: string): void {
-    cache.set(key, { packet, expires: host.now() + ttl, failed, memory, vectors, canon, trim, coverage, chatId });
+    coverage: RecallCoverage | null = null, chatId?: string, conversationId?: string | null,
+    memoryRev: string | null = null, revKey?: string): void {
+    if (!failed && revKey && memoryRev) {
+      const known = knownMemoryRev.get(revKey);
+      if (known && known !== memoryRev) return;
+    }
+    const now = host.now();
+    cache.set(key, {
+      packet, expires: now + ttl, failed, memory, vectors, canon, trim, coverage, chatId,
+      conversationId: conversationId ?? null,
+      memoryRev,
+      checkedAt: now,
+      afterOutput: false,
+    });
     while (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value as string);
   }
 
@@ -629,7 +889,10 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
       const res = await within(pending, deadline, path);
       if (res.status < 200 || res.status >= 300) {
         const detail = (res.json as { detail?: unknown } | null)?.detail;
-        throw new Error(`${path} -> HTTP ${res.status}${detail ? `: ${Array.isArray(detail) ? detail.join('; ') : String(detail)}` : ''}`);
+        throw new HttpStatusError(
+          res.status,
+          `${path} -> HTTP ${res.status}${detail ? `: ${Array.isArray(detail) ? detail.join('; ') : String(detail)}` : ''}`,
+        );
       }
       return res.json as T;
     } catch (error) {
@@ -640,11 +903,63 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
 
   /** `rewritten`: how many of the bodies sent were replies the host rewrote after generating them (a trigger, Lua).
    *  `live`: checked before each step after the first; once false, the sync stops there (a background sync a request
-   *  overtook, G6). */
+   *  overtook, G6). Capability-gated Suffix-Delta sync (Phase 75, W2-1) activates only after a sidecar advertises
+   *  numeric `head_length` and automatically retries once with the full manifest on `need_full_manifest` or HTTP 422. */
   async function sync(settings: Settings, manifest: ReconcileRequest, bodies: Bodies, deadline: number,
                       live?: () => boolean) {
-    const request = { ...manifest, plugin_build: PLUGIN_BUILD };  // the sidecar tells an outdated plugin (ADR 0037)
-    let result = await call<ReconcileResult>(settings, '/v1/sync/reconcile', request, deadline);
+    const request: ReconcileRequest = { ...manifest, plugin_build: PLUGIN_BUILD };  // the sidecar tells an outdated plugin (ADR 0037)
+    const sKey = sidecarRouteKey(settings);
+    const headKey = `${sKey}|${request.chat_id}`;
+    const prev = !deltaUnsupported.has(sKey) ? syncedHeads.get(headKey) : undefined;
+    let payload: ReconcileRequest | DeltaReconcileRequest = request;
+    let usedDelta = false;
+    if (prev && prev.deltaSupported && prev.entries.length > 0 && prev.activeCommit && prev.manifestHash) {
+      const minLen = Math.min(prev.entries.length, request.messages.length);
+      let deltaStart = 0;
+      while (deltaStart < minLen && sameManifestEntry(prev.entries[deltaStart]!, request.messages[deltaStart]!)) {
+        deltaStart++;
+      }
+      if (deltaStart > 0 && (request.messages.length - deltaStart) <= Math.max(256, request.messages.length >> 1)) {
+        const { messages: _omitted, ...meta } = request;
+        payload = {
+          ...meta,
+          base_manifest_hash: prev.manifestHash,
+          base_commit_id: prev.activeCommit,
+          base_length: prev.entries.length,
+          delta_start: deltaStart,
+          delta_messages: request.messages.slice(deltaStart),
+        };
+        usedDelta = true;
+      }
+    }
+
+    let result: ReconcileResult;
+    try {
+      result = await call<ReconcileResult>(settings, '/v1/sync/reconcile', payload, deadline);
+    } catch (error) {
+      if (usedDelta && error instanceof HttpStatusError && error.status === 422) {
+        // Sidecar downgraded or does not support Suffix-Delta: disable for this sidecar and retry once full.
+        syncedHeads.delete(headKey);
+        deltaUnsupported.add(sKey);
+        payload = request;
+        usedDelta = false;
+        if (live && !live()) throw new Error('a newer request or reply came first');
+        result = await call<ReconcileResult>(settings, '/v1/sync/reconcile', request, deadline);
+      } else {
+        throw error;
+      }
+    }
+
+    if (result.status === 'need_full_manifest') {
+      if (!usedDelta) throw new Error('sidecar asked for full manifest on full reconcile');
+      syncedHeads.delete(headKey);
+      payload = request;
+      usedDelta = false;
+      if (live && !live()) throw new Error('a newer request or reply came first');
+      result = await call<ReconcileResult>(settings, '/v1/sync/reconcile', request, deadline);
+    }
+    if (result.status === 'need_full_manifest') throw new Error('sidecar still needs full manifest');
+
     let rewritten = 0;
     if (result.status === 'needs_bodies') {
       const keys = (result.needed_bodies ?? []).map((n) => bodyKey(n.host_logical_id, n.revision_hash));
@@ -658,7 +973,7 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
         const last = i + BODY_CHUNK >= needed.length;
         const out = await call<{ ok: boolean; reconcile: ReconcileResult | null }>(settings, '/v1/sync/bodies', {
           host: 'pocketrisu', chat_id: request.chat_id, bodies: needed.slice(i, i + BODY_CHUNK),
-          then_reconcile: last ? request : null,
+          then_reconcile: last ? payload : null,
         }, deadline);
         if (!out.ok) throw new Error('sidecar rejected bodies');
         if (last) {
@@ -666,9 +981,89 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
           result = out.reconcile;
         }
       }
+      if (result.status === 'need_full_manifest') {
+        if (!usedDelta) throw new Error('sidecar asked for full manifest on full reconcile');
+        syncedHeads.delete(headKey);
+        usedDelta = false;
+        if (live && !live()) throw new Error('a newer request or reply came first');
+        // Bodies are already stored on sidecar: send 1 full reconcile (never loop > 1 retry).
+        result = await call<ReconcileResult>(settings, '/v1/sync/reconcile', request, deadline);
+      }
     }
-    if (result.status === 'needs_bodies') throw new Error('sidecar still needs bodies');
+    if (result.status === 'needs_bodies' || result.status === 'need_full_manifest') {
+      throw new Error(result.status === 'needs_bodies' ? 'sidecar still needs bodies' : 'sidecar still needs full manifest');
+    }
+
+    noteMemoryRev(sKey, request.chat_id, result.memory_rev);
+    if (typeof result.head_length === 'number') {
+      deltaUnsupported.delete(sKey);
+      if (result.active_commit && result.manifest_hash && result.head_length === request.messages.length) {
+        syncedHeads.delete(headKey);
+        syncedHeads.set(headKey, {
+          activeCommit: result.active_commit,
+          manifestHash: result.manifest_hash,
+          entries: request.messages,
+          deltaSupported: true,
+        });
+        while (syncedHeads.size > SYNCED_HEADS_LIMIT) {
+          syncedHeads.delete(syncedHeads.keys().next().value as string);
+        }
+      } else {
+        syncedHeads.delete(headKey);
+      }
+    } else {
+      syncedHeads.delete(headKey);
+    }
+
     return { ...result, rewritten };
+  }
+
+  /** Validates a cached packet entry: checks expiry, canon match, and capability-gated active K59 `memory_rev`
+   *  revalidation when the entry is aged (`>= REVALIDATE_AFTER_MS`) or marked `afterOutput`. Fails open on errors/404. */
+  async function freshCacheEntry(
+    at: string,
+    settings: Settings,
+    sKey: string,
+    chatId: string,
+    canonKey: string,
+    deadline: number,
+  ): Promise<CacheEntry | undefined> {
+    const entry = cache.get(at);
+    if (!entry || entry.expires <= host.now() || (!entry.failed && entry.canon !== canonKey)) return undefined;
+    if (!entry.failed && entry.memoryRev) {
+      const now = host.now();
+      const convId = entry.conversationId ?? conversations.get(chatId);
+      if (convId && !memoryRevUnsupported.has(sKey)
+        && (entry.afterOutput || now - (entry.checkedAt ?? 0) >= REVALIDATE_AFTER_MS)) {
+        const remaining = deadline - now;
+        const subBudget = Math.min(300, remaining / 4);
+        if (subBudget > 0) {
+          try {
+            const res = await call<{ memory_rev?: string | null }>(
+              settings,
+              `/v1/conversations/${encodeURIComponent(convId)}/memory-rev`,
+              undefined,
+              now + subBudget,
+              'GET',
+            );
+            const latestRev = typeof res?.memory_rev === 'string' && res.memory_rev.length > 0 ? res.memory_rev : null;
+            if (latestRev && latestRev !== entry.memoryRev) {
+              noteMemoryRev(sKey, chatId, latestRev);
+              return undefined;
+            }
+            entry.checkedAt = host.now();
+            entry.afterOutput = false;
+          } catch (error) {
+            if (error instanceof HttpStatusError && error.status === 404
+              && !/conversation not found/i.test(error.message)) {
+              memoryRevUnsupported.add(sKey);
+            }
+            // Fail open cleanly: serve cached packet if still valid.
+          }
+        }
+      }
+    }
+    return entry;
   }
 
   async function prepare(prompt: PromptMessage[], mode: unknown): Promise<PromptMessage[]> {
@@ -732,6 +1127,18 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
       // auxiliary call in `model` mode (a script's own model call) leaves it.
       turnSeq++;
       cancelOutputSync();
+
+      // Overlap lorebook IPC with manifest hashing & prompt scanning after all skip/off/retry/turn guards (Phase 75, W1-2).
+      // Attached `.catch(() => {})` ensures a timeout or earlier error never surfaces an unhandled rejection.
+      let lorePromise: Promise<HostLoreEntry[]> | undefined;
+      if (host.lorebook) {
+        try {
+          lorePromise = Promise.resolve(host.lorebook());
+        } catch (error) {
+          lorePromise = Promise.reject(error);
+        }
+        lorePromise.catch(() => {});
+      }
 
       // `[NMOS.memory]` that a chat message itself holds (it mentions the placeholder) is not the preset's: placement
       // looks past it. Found again in a trimmed prompt, whose indices (and a copied message) differ.
@@ -830,15 +1237,17 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
       key = await keyOf(askTrim);
       // Canon (ADR 0045): which of it this prompt holds and its manifest go with the request; the texts follow in the
       // background. Observed for a cached packet too, whose canon may have changed.
-      const canon = await observeCanon(chat, prompt, deadline);
+      const canon = await observeCanon(chat, prompt, deadline, lorePromise);
       const canonKey = JSON.stringify([canon?.snapshot?.id ?? null, canon?.held ?? []]);
+      const sKey = sidecarRouteKey(settings);
       // A packet built with other canon (an entry, the card or the note edited) is stale; a cached miss holds none.
-      const lookup = (at: string) => {
-        const entry = cache.get(at);
-        return { cached: entry, hit: entry && entry.expires > host.now() && (entry.failed || entry.canon === canonKey)
+      const lookup = async (at: string) => {
+        const entry = await freshCacheEntry(at, settings!, sKey, chat.id!, canonKey, deadline);
+        if (epoch !== since) throw new Error('memory changed during this request');
+        return { cached: entry, hit: entry
           ? finishPrompt(entry.packet, k > 0 ? (entry.failed ? FAILED_TRIM : entry.trim ?? FAILED_TRIM) : null) : null };
       };
-      let { cached, hit } = lookup(key);
+      let { cached, hit } = await lookup(key);
       // A cached boundary this prompt refuses (the same state, another layout): no boundary is asked for in this
       // request; the packet without a cut is served from the cache, else fetched below and kept (a failure too) under
       // the key the next request will have.
@@ -846,7 +1255,7 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
         cache.delete(key);
         askTrim = false;
         key = await keyOf(false);
-        ({ cached, hit } = lookup(key));
+        ({ cached, hit } = await lookup(key));
       }
       if (cached && hit && !hit.refused) {
         const known = conversations.get(chat.id);
@@ -867,8 +1276,6 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
       // past the commit recall is asked for. It is given a moment to end first, within the deadline.
       if (outputRunning?.chatId === chat.id) await settleWithin(outputRunning.done,
         Math.min(OUTPUT_SYNC_WAIT_MS, (deadline - host.now()) / 2));
-      // A drop of this chat's packets from here on (its memory moved) means this packet may be from before it.
-      const dropsBefore = dropSeq;
       const t1 = host.now();
       const synced = await sync(settings, request, bodies, deadline);
       const syncMs = host.now() - t1;
@@ -879,12 +1286,16 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
         while (conversations.size > CACHE_LIMIT) conversations.delete(conversations.keys().next().value as string);
       }
 
+      // A drop of this chat's packets (or memory_rev advance) from here on means this retrieve may be from before it.
+      const revKey = `${sKey}|${chat.id}`;
+      const dropsBefore = dropSeq;
+      const revBeforeRetrieve = knownMemoryRev.get(revKey);
+
       // A Continue asks with the reply it continues (G7); the request to the sidecar is the same shape.
       const { query, previousAi, isContinue } = queryTexts(messages);
       if (isContinue) host.debug('[NMOS] continue: recall asks with the reply being continued');
       const t2 = host.now();
-      const retrieve = (withTrim: boolean) => call<{ freshness: string; packet: { text: string };
-        memory?: MemoryFit | null; vectors?: Vectors | null; trim?: unknown; coverage?: unknown }>(settings!, '/v1/retrieve', {
+      const retrieve = (withTrim: boolean) => call<RetrieveResult>(settings!, '/v1/retrieve', {
         host: 'pocketrisu',
         chat_id: chat.id,
         active_commit: synced.active_commit,
@@ -903,7 +1314,7 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
       }, deadline, undefined, late);
       let retrieved = await retrieve(askTrim);
       if (canon?.snapshot && synced.conversation_id) syncCanon(settings, synced.conversation_id, chat.id, canon.snapshot);
-      const answer = (r: typeof retrieved, withTrim: boolean) => {
+      const answer = (r: RetrieveResult, withTrim: boolean) => {
         const fresh = r.freshness === 'fresh';
         return { packet: fresh ? r.packet.text : '', memory: fresh ? r.memory ?? null : null, // older sidecars send none
           vectors: fresh ? r.vectors ?? null : null, coverage: coverageOf(r.coverage),
@@ -924,10 +1335,19 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
         done = finishPrompt(got.packet, got.decision);
       }
       const { packet, memory, vectors, decision, coverage } = got;
+      const packetRev = typeof retrieved.memory_rev === 'string' && retrieved.memory_rev.length > 0
+        ? retrieved.memory_rev
+        : typeof synced.memory_rev === 'string' && synced.memory_rev.length > 0
+          ? synced.memory_rev : null;
+      const staleInFlight = (droppedAt.get(chat.id) ?? 0) > dropsBefore
+        || knownMemoryRev.get(revKey) !== revBeforeRetrieve;
+      if (!staleInFlight && packetRev) {
+        noteMemoryRev(sKey, chat.id, packetRev, true);
+      }
       // A non-fresh answer (`stale`: the head moved past the commit asked for) is not an empty packet: not remembered.
-      if (retrieved.freshness === 'fresh' && (droppedAt.get(chat.id) ?? 0) <= dropsBefore) {
+      if (retrieved.freshness === 'fresh' && !staleInFlight) {
         remember(key, packet, packet ? SUCCESS_TTL_MS : EMPTY_TTL_MS, false, memory, vectors, canonKey, decision,
-          coverage, chat.id);
+          coverage, chat.id, synced.conversation_id ?? conversations.get(chat.id) ?? null, packetRev, revKey);
       }
       host.debug('[NMOS] request done', { ms: Math.round(host.now() - started), manifestMs: Math.round(manifestMs),
         syncMs: Math.round(syncMs), retrieveMs: Math.round(host.now() - t2), packetChars: packet.length });
@@ -1005,15 +1425,19 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
       const chat = await host.currentChat();
       if (!live() || !chat?.id || chat.id !== chatId) return;  // another chat is open: its own next request syncs it
       const messages: HostMessage[] = Array.isArray(chat.message) ? chat.message : [];
-      if (!messages.some((m) => m?.chatId === replyId) || messages.length < (syncedLength.get(chatId) ?? 0)
-        || messages.length > replyLength || chat.isStreaming === true) {
+      const syncedBefore = syncedLength.get(chatId) ?? 0;
+      if (chat.isStreaming === true || messages.length < syncedBefore || messages.length > replyLength
+        || !hasReplyIdFromEnd(messages, replyId)) {
         host.debug('[NMOS] background sync skipped: the chat read is not the one replied in', {
           messages: messages.length, synced: syncedLength.get(chatId) ?? null });
         return;
       }
       const deadline = host.now() + OUTPUT_SYNC_TIMEOUT_MS;
+      // Never trigger `host.card()` (which clones the full chat, H19) from background `outputSync`:
+      // read only the already-cached character name.
+      const cachedName = names.get(chat.id)?.name ?? null;
       const { request, bodies } = await within(buildManifest(chat, firstSaying(messages),
-        { characterName: characterName(chat.id), personaName: personaName(chat) }), deadline, 'the manifest');
+        { characterName: cachedName, personaName: personaName(chat) }), deadline, 'the manifest');
       if (!live()) return;
       // A packet cached for this chat is not reused once the ledger holds the reply: a reroll removes it from the chat
       // before its request (H14), and a reroll served from the cache would skip the sync that takes it out again.
@@ -1057,7 +1481,14 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
   /** A coverage answer for conversation `conversationId`: once what its memory holds is not what it was (or first
    *  seen, with nothing to compare), the packets cached for its chats are dropped. A reroll of an unchanged chat then
    *  asks again instead of reusing a packet built before an extraction finished. */
-  function noteCoverage(conversationId: string, answer: unknown): void {
+  function noteCoverage(settings: Settings, conversationId: string, answer: unknown): void {
+    const rev = (answer as CoverageResult | null)?.memory_rev;
+    if (typeof rev === 'string' && rev.length > 0) {
+      const sKey = sidecarRouteKey(settings);
+      for (const [chatId, id] of conversations) {
+        if (id === conversationId) noteMemoryRev(sKey, chatId, rev);
+      }
+    }
     const mark = memoryMark(answer);
     if (mark === null || coverageMarks.get(conversationId) === mark) return;
     coverageMarks.delete(conversationId);
@@ -1138,10 +1569,15 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
     names.clear();
     canonSent.clear();
     canonQueue.clear();
+    canonCache.clear();
     textHashes.clear();
     textHashChars = 0;
     heldCard.clear();
     refusedTrim.clear();
+    syncedHeads.clear();
+    deltaUnsupported.clear();
+    knownMemoryRev.clear();
+    memoryRevUnsupported.clear();
     droppedAt.clear();
     coverageMarks.clear();
     syncedLength.clear();
@@ -1150,37 +1586,66 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
     last = null;
   }
 
+  /** Background body of `onOutput`: takes only extracted primitives & single-message hash payload so `arg.chat` is
+   *  never retained across the async `host.settings()` await (Phase 75, W1-2). */
+  async function handleOutput(
+    seen: number,
+    chatId: string,
+    index: number,
+    chatLen: number,
+    replyLogicalId: string | null,
+    replyId: string | null,
+    generationId: string | null,
+    tailPayload: Record<string, unknown> | null,
+  ): Promise<void> {
+    const settings = await host.settings();
+    if (!settings.enabled || !settings.sidecarUrl || settings.offChats?.includes(chatId)) return;
+    // Scheduled first: whatever happens to the notification below, the reply is synced. Only when the sidecar
+    // extracts a reply right after it: otherwise the sync would only cost (and a request could wait on it).
+    // The reply's id goes with it: a chat read later that does not hold it is not synced (no id: never scheduled).
+    if (turnSeq === seen && outputOn(settings) && replyId) {
+      scheduleOutputSync(chatId, seen, replyId, chatLen);
+    }
+    // A reply is extracted after it (H7): an empty packet cached for this chat may have memory now. A packet with
+    // memory stays for a reroll of an unchanged chat (marked `afterOutput` synchronously in `onOutput`).
+    for (const [k, entry] of cache) {
+      if (entry.chatId === chatId && !entry.packet && !entry.failed) cache.delete(k);
+    }
+    adviseOnce(settings.language);
+    reachOnce(settings.language, settings.sidecarUrl);
+    emit({ type: 'background', conversationId: conversations.get(chatId) ?? null });
+    const out = await call<OutputResult>(settings, '/v1/output', {
+      host: 'pocketrisu',
+      chat_id: chatId,
+      host_logical_id: replyLogicalId,
+      generation_id: generationId,
+      revision_hash: tailPayload ? await sha256Hex(canonicalJson(tailPayload)) : null,
+      message_index: index,
+    }, host.now() + settings.deadlineMs);
+    noteMemoryRev(sidecarRouteKey(settings), chatId, out?.memory_rev);
+  }
+
   /** Output listener: provisional hint only (H7), and the background sync after the reply (G6). Never awaited work,
    *  never throws. */
   function onOutput(arg: { chat?: HostChat; messageIndex?: number }): void {
     const seen = ++turnSeq;
     cancelOutputSync();
-    void (async () => {
-      const settings = await host.settings();
-      if (!settings.enabled || !settings.sidecarUrl || !arg?.chat?.id || settings.offChats?.includes(arg.chat.id)) return;
-      // Scheduled first: whatever happens to the notification below, the reply is synced. Only when the sidecar
-      // extracts a reply right after it: otherwise the sync would only cost (and a request could wait on it).
-      // The reply's id goes with it: a chat read later that does not hold it is not synced (no id: never scheduled).
-      const index = arg.messageIndex ?? -1;
-      const message = index >= 0 ? arg.chat.message?.[index] : undefined;
-      if (turnSeq === seen && outputOn(settings) && typeof message?.chatId === 'string' && message.chatId) {
-        scheduleOutputSync(arg.chat.id, seen, message.chatId, arg.chat.message!.length);
-      }
-      // A reply is extracted after it (H7): an empty packet cached for this chat may have memory now. A packet with
-      // memory stays for a reroll of an unchanged chat until the background sync has the reply.
-      for (const [k, entry] of cache) if (entry.chatId === arg.chat.id && !entry.packet && !entry.failed) cache.delete(k);
-      adviseOnce(settings.language);
-      reachOnce(settings.language, settings.sidecarUrl);
-      emit({ type: 'background', conversationId: conversations.get(arg.chat.id) ?? null });
-      await call(settings, '/v1/output', {
-        host: 'pocketrisu',
-        chat_id: arg.chat.id,
-        host_logical_id: message?.chatId ?? null,
-        generation_id: message?.generationInfo?.generationId ?? null,
-        revision_hash: message ? await sha256Hex(canonicalJson(hashPayload(message))) : null,
-        message_index: index,
-      }, host.now() + settings.deadlineMs);
-    })().catch((error) => host.debug('[NMOS] output notification failed:', error instanceof Error ? error.message : error));
+    const chatId = typeof arg?.chat?.id === 'string' && arg.chat.id ? arg.chat.id : null;
+    if (!chatId) return;
+    // Mark non-failed cached packets immediately so even a same-tick reroll revalidates `memory_rev` (K59).
+    for (const entry of cache.values()) {
+      if (entry.chatId === chatId && !entry.failed) entry.afterOutput = true;
+    }
+    const index = arg.messageIndex ?? -1;
+    const list = Array.isArray(arg.chat?.message) ? arg.chat!.message : undefined;
+    const chatLen = list ? list.length : 0;
+    const rawMsg = index >= 0 && list ? list[index] : undefined;
+    const replyLogicalId = rawMsg?.chatId ?? null;
+    const replyId = typeof rawMsg?.chatId === 'string' && rawMsg.chatId ? rawMsg.chatId : null;
+    const generationId = rawMsg?.generationInfo?.generationId ?? null;
+    const tailPayload = rawMsg ? hashPayload(rawMsg) : null;
+    void handleOutput(seen, chatId, index, chatLen, replyLogicalId, replyId, generationId, tailPayload)
+      .catch((error) => host.debug('[NMOS] output notification failed:', error instanceof Error ? error.message : error));
   }
 
   /**
@@ -1241,7 +1706,7 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
     try {
       const out = await call<T>(settings, path, body, host.now() + timeoutMs, method, change ? invalidate : undefined);
       if (config) noteConfig(settings, seq, method === 'PUT', out);
-      if (covered) noteCoverage(covered, out);  // a conversation id (a UUID), as the HUD and panel put it in the path
+      if (covered) noteCoverage(settings, covered, out);  // a conversation id (a UUID), as the HUD and panel put it in the path
       return out;
     } catch (error) {
       if (config) noteConfig(settings, seq, method === 'PUT', null);

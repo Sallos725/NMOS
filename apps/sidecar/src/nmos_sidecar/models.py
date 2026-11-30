@@ -59,11 +59,39 @@ class ReconcileRequest(BaseModel):
     # The plugin's build id (ADR 0037): tells an outdated plugin. Older plugins send none.
     plugin_build: str | None = Field(default=None, max_length=40)
     hash_version: Literal[1] = 1
-    messages: list[ManifestMessage] = Field(max_length=MAX_MANIFEST_MESSAGES)
+    # Full mode: `messages` is set and all `delta_*` / `base_*` fields are None.
+    # Suffix-Delta mode (Phase 75 W2-1): `messages` is omitted (so pre-Phase-75 sidecars deterministically
+    # reject with HTTP 422 instead of retracting prefix history) and `base_*` + `delta_*` carry the tail.
+    messages: list[ManifestMessage] | None = Field(default=None, max_length=MAX_MANIFEST_MESSAGES)
+    base_manifest_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    base_commit_id: UUID | None = None
+    base_length: int | None = Field(default=None, ge=0, le=MAX_MANIFEST_MESSAGES)
+    delta_start: int | None = Field(default=None, ge=0, le=MAX_MANIFEST_MESSAGES)
+    delta_messages: list[ManifestMessage] | None = Field(default=None, max_length=MAX_MANIFEST_MESSAGES)
     # Why the plugin synced (PHASE-67): "request" before a main generation (and every older plugin, which sends none);
     # "output" for its background sync about 20 s after a reply. With `extract_on_output` on, an output sync schedules
     # the open turn's extraction early (`extraction.enqueue_open_turn`); off, it is only recorded.
     trigger: Literal["request", "output"] = "request"
+
+    @model_validator(mode="after")
+    def _validate_mode(self) -> ReconcileRequest:
+        has_delta = any(
+            v is not None
+            for v in (self.base_manifest_hash, self.base_commit_id, self.base_length,
+                      self.delta_start, self.delta_messages)
+        )
+        if self.messages is not None:
+            if has_delta:
+                raise ValueError("cannot combine full `messages` with delta fields")
+            return self
+        if (self.delta_messages is None or self.base_manifest_hash is None
+                or self.base_length is None or self.delta_start is None):
+            raise ValueError("either `messages` or complete delta fields (`base_manifest_hash`, `base_length`, `delta_start`, `delta_messages`) are required")
+        if self.delta_start > self.base_length:
+            raise ValueError("`delta_start` must not exceed `base_length`")
+        if self.delta_start + len(self.delta_messages) > MAX_MANIFEST_MESSAGES:
+            raise ValueError(f"manifest exceeds {MAX_MANIFEST_MESSAGES} messages")
+        return self
 
 
 class RevisionRef(BaseModel):
@@ -73,12 +101,14 @@ class RevisionRef(BaseModel):
 
 class ReconcileResponse(BaseModel):
     conversation_id: UUID
-    status: Literal["noop", "applied", "needs_bodies"]
+    status: Literal["noop", "applied", "needs_bodies", "need_full_manifest"]
     active_commit: UUID | None
     manifest_hash: str
     needed_bodies: list[RevisionRef] = Field(default_factory=list)
     changes_summary: dict[str, int] = Field(default_factory=dict)
     commit_reason: str | None = None
+    head_length: int | None = None
+    memory_rev: str | None = None
 
 
 class Body(BaseModel):
@@ -194,12 +224,15 @@ class RetrieveResponse(BaseModel):
     vectors: Literal["on", "off", "fallback"] | None = None
     coverage: CoverageResponse | None = None
     trim: TrimResponse | None = None
+    memory_rev: str | None = None
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler: Any) -> dict[str, Any]:
         data = handler(self)
         if self.trim is None:
             data.pop("trim", None)
+        if self.memory_rev is None:
+            data.pop("memory_rev", None)
         return data
 
 

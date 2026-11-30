@@ -6,8 +6,12 @@ anchor's turn hash, a per-message one (older generations) the message window has
 
 from __future__ import annotations
 
+from bisect import bisect_left
+from collections import OrderedDict
+import hashlib
 import json
 import re
+import threading
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from functools import lru_cache
@@ -22,7 +26,7 @@ from .packet import Line
 from .keywords import keywords
 from .predicates import (EXTENSIONS, HOLDER_PER_ITEM, REGISTRY, address_label,
                          stored_knowledge, takes_value, whereabouts)
-from . import canon, canonfacts
+from . import canon, canonfacts, entities as _entities, normtext
 from .repairs import (FACT_KINDS, IN_FORCE, READ_REGISTRY, REPAIR_COLUMNS, anchors_needed, apply_facts, apply_locks,
                       apply_told, cardinality, conditional, entity_notes, epistemic, exclusions, fungible, is_v21,
                       legacy_anchors, live, members_of, pins, quoted_turns, read_predicate, rebase, record_anchors,
@@ -396,24 +400,51 @@ def cause_links(rows: list[dict[str, Any]], events: list[dict[str, Any]], r: Res
     """For each row with a stated cause, the earlier event it names, when one clearly does (ADR 0040): an event of the
     same subject or object (or with either as a participant), at most CAUSE_TURNS turns before the row, whose value the
     cause repeats (CAUSE_MIN, leading the next by CAUSE_MARGIN). Sets `cause_event` {turn, text}; nothing is stored,
-    and no cause is inferred: without a match the stated text stands alone."""
+    and no cause is inferred: without a match the stated text stands alone.
+
+    Phase 75 (W2-1): precomputes per-event keys/names once and buckets events by `_unit(e)` with `bisect_left` +
+    `suffix_min_pos` early termination, preserving 100% equivalence (including `turn=None` and non-monotonic inputs)
+    while reducing O(R * E) scans to ~6 turn buckets per causal row."""
+    if not events or not any(row.get("because") for row in rows):
+        return
+    by_unit: dict[int, list[tuple[int, set[Any], set[str], str, dict[str, Any]]]] = {}
+    for e in events:
+        around = {_subject(e, r)} | {
+            (r.key(p["type"], p["name"]) if r else _norm(p["name"])) for p in e.get("participants") or ()
+        }
+        e_names = set(e.get("names") or [e["subject"]])
+        e_val = e.get("value") or ""
+        by_unit.setdefault(_unit(e), []).append((e["position"], around, e_names, e_val, e))
+    units = sorted(by_unit)
+    n_units = len(units)
+    suffix_min_pos = [0] * n_units
+    running_min = 2**63 - 1
+    for i in range(n_units - 1, -1, -1):
+        bmin = min(item[0] for item in by_unit[units[i]])
+        if bmin < running_min:
+            running_min = bmin
+        suffix_min_pos[i] = running_min
+
     for row in rows:
-        if not row.get("because"):
+        because = row.get("because")
+        if not because:
             continue
+        row_pos, row_u = row["position"], _unit(row)
         who = {_subject(row, r)} | ({_object(row, r)} if row.get("object") else set())
         names = set(row.get("names") or [row["subject"], row.get("object") or ""])
         scored = []
-        for e in events:
-            if e["position"] > row["position"] or _unit(row) - _unit(e) > CAUSE_TURNS:
-                continue
-            around = {_subject(e, r)} | {(r.key(p["type"], p["name"]) if r else _norm(p["name"]))
-                                          for p in e.get("participants") or ()}
-            if not who & around:
-                continue
-            # names say who, not what happened: they would make any two sentences about the same people look alike
-            drop = names | set(e.get("names") or [e["subject"]])
-            grams, named = _grams(_unnamed(row["because"], drop)), _grams(_unnamed(e.get("value") or "", drop))
-            scored.append((len(grams & named) / max(1, min(len(grams), len(named))), e))
+        idx = bisect_left(units, row_u - CAUSE_TURNS)
+        while idx < n_units:
+            if suffix_min_pos[idx] > row_pos:
+                break
+            for e_pos, around, e_names, e_val, e in by_unit[units[idx]]:
+                if e_pos > row_pos or not (who & around):
+                    continue
+                # names say who, not what happened: they would make any two sentences about the same people look alike
+                drop = names | e_names
+                grams, named = _grams(_unnamed(because, drop)), _grams(_unnamed(e_val, drop))
+                scored.append((len(grams & named) / max(1, min(len(grams), len(named))), e))
+            idx += 1
         scored.sort(key=lambda x: (-x[0], -x[1]["position"]))
         if scored and scored[0][0] >= CAUSE_MIN and (len(scored) == 1 or scored[0][0] - scored[1][0] >= CAUSE_MARGIN):
             e = scored[0][1]
@@ -744,6 +775,134 @@ _GUISE_NS = UUID("6f1e4f4e-2f6b-5c39-9a51-6e3f2b7a9c10")  # the namespace of a g
 
 LIVE: Any = object()  # `canon_facts` of a live read: decided from the manifest the request names (ADR 0047)
 
+# Phase 75 (W2-1): bounded watermark-keyed LRU cache for `memory_view()`.
+_MEMORY_VIEW_LOCK = threading.Lock()
+_MEMORY_VIEW_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_MEMORY_VIEW_MAX = 64
+_MEMORY_VIEW_EPOCH = 0
+
+_MEMORY_VIEW_WATERMARK_SQL = """
+SELECT
+    pg_current_xact_id_if_assigned() IS NOT NULL AS has_xid,
+    pg_snapshot_xmin(pg_current_snapshot()) = pg_snapshot_xmax(pg_current_snapshot()) AS clean_snap,
+    w.conversation_id AS conv_id,
+    c.xmin::text AS conv_xmin,
+    c.host_persona_name,
+    c.canon_manifest_id,
+    c.head_commit_id,
+    c.head_manifest_hash,
+    (SELECT max(wa.seq) FROM worldline_append wa WHERE wa.commit_id = %(head)s) AS append_seq,
+    tail.position AS head_max_pos,
+    tail.turn AS head_tail_turn,
+    tail.turn_hash AS head_tail_hash,
+    tail.lifecycle AS head_tail_lifecycle,
+    (SELECT e.id FROM extraction e ORDER BY e.id DESC LIMIT 1) AS ext_max_id,
+    (SELECT count(*) FROM extraction e) AS ext_total,
+    (SELECT count(*) FROM extraction e WHERE e.discarded_at IS NULL) AS ext_active,
+    (SELECT coalesce(max(e.discarded_at)::text, '') FROM extraction e) AS ext_disc_max,
+    (SELECT a.id FROM assertion a ORDER BY a.id DESC LIMIT 1) AS asrt_max_id,
+    (SELECT count(*) FROM assertion a) AS asrt_total,
+    (SELECT count(*) || ':' || coalesce(sum(hashtextextended(r.xmin::text || ':' || r.id::text, 0)), 0)
+     FROM owner_repair r WHERE r.conversation_id = w.conversation_id) AS repair_wm,
+    (SELECT count(*) || ':' || coalesce(sum(hashtextextended(l.xmin::text || ':' || l.id::text, 0)), 0)
+     FROM entity_link l WHERE l.conversation_id = w.conversation_id) AS link_wm,
+    (SELECT count(*) || ':' || coalesce(sum(hashtextextended(cm.xmin::text || ':' || cm.id, 0)), 0)
+     FROM canon_manifest cm WHERE cm.conversation_id = w.conversation_id) AS cm_wm,
+    (SELECT count(*) || ':' || coalesce(max(ca.applied_at)::text, '')
+     FROM canon_applied ca WHERE ca.conversation_id = w.conversation_id) AS ca_wm,
+    (SELECT count(*) || ':' || coalesce(sum(hashtextextended(g.xmin::text || ':' || g.key, 0)), 0)
+     FROM projection_generation g WHERE g.kind IN ('extract', 'canon')) AS gen_wm
+FROM worldline_commit w
+JOIN conversation c ON c.id = w.conversation_id
+LEFT JOIN LATERAL (
+    SELECT am.position, am.turn, am.turn_hash, sr.lifecycle
+    FROM active_membership am
+    JOIN source_revision sr ON sr.id = am.source_revision_id
+    WHERE am.commit_id = %(head)s
+    ORDER BY am.position DESC
+    LIMIT 1
+) tail ON true
+WHERE w.id = %(head)s
+"""
+
+
+def clear_memory_view_cache() -> None:
+    """Clear all cached `memory_view` entries and bump the cache epoch (called on archive restore / refresh_turns)."""
+    global _MEMORY_VIEW_EPOCH
+    with _MEMORY_VIEW_LOCK:
+        _MEMORY_VIEW_EPOCH += 1
+        _MEMORY_VIEW_CACHE.clear()
+
+
+def _clone_view(v: Any) -> Any:
+    """Fast recursive clone of mutable containers in a `memory_view` result, sharing immutables & `Resolution`."""
+    t = type(v)
+    if t is dict:
+        return {k: _clone_view(val) for k, val in v.items()}
+    if t is list:
+        return [_clone_view(x) for x in v]
+    if t is set:
+        return set(v)
+    return v
+
+
+def _carried_has_finale(carried: Carried) -> bool:
+    for row in (*carried.rows, *carried.regression):
+        if row.get("open_turn"):
+            return True
+        opening = row.get("opening")
+        if isinstance(opening, Mapping) and opening.get("open_turn"):
+            return True
+    return False
+
+
+def _carried_fp(carried: Carried | None) -> tuple[Any, ...] | None:
+    if carried is None:
+        return None
+    payload = json.dumps(
+        {"rows": carried.rows, "regression": carried.regression, "story": carried.story},
+        sort_keys=True,
+        default=str,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return (carried.link, carried.source, carried.mode, carried.names, hashlib.sha256(payload).hexdigest()[:32])
+
+
+def _conn_db_id(conn: psycopg.Connection) -> tuple[str, int, str]:
+    info = conn.info
+    return (info.host, info.port, info.dbname)
+
+
+def _memory_view_watermark(conn: psycopg.Connection, head: UUID) -> dict[str, Any] | None:
+    return conn.execute(_MEMORY_VIEW_WATERMARK_SQL, {"head": head}).fetchone()
+
+
+def _watermark_key_tuple(wm: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        wm["conv_id"],
+        wm["conv_xmin"],
+        wm["host_persona_name"],
+        wm["canon_manifest_id"],
+        wm["head_commit_id"],
+        wm["head_manifest_hash"],
+        wm["append_seq"],
+        wm["head_max_pos"],
+        wm["head_tail_turn"],
+        wm["head_tail_hash"],
+        wm["head_tail_lifecycle"],
+        wm["ext_max_id"],
+        wm["ext_total"],
+        wm["ext_active"],
+        wm["ext_disc_max"],
+        wm["asrt_max_id"],
+        wm["asrt_total"],
+        wm["repair_wm"],
+        wm["link_wm"],
+        wm["cm_wm"],
+        wm["ca_wm"],
+        wm["gen_wm"],
+    )
+
 
 def memory_view(conn: psycopg.Connection, head: UUID, extractor_key: str | None, upto: int | None = None,
                 known_at: datetime | None = None, canon_manifest: str | None = None,
@@ -808,6 +967,39 @@ def memory_view(conn: psycopg.Connection, head: UUID, extractor_key: str | None,
         return {"facts": [], "claims": [], "other": [], "entities": [], "ambiguous": [], "conflicts": [],
                 "items": [], "threads": [], "unmatched": [], "secrets": [], "unrevealed": [], "repairs": [],
                 "entity_notes": [], "assertions": [], "resolution": None, **({"told": []} if told else {})}
+    cache_key: tuple[Any, ...] | None = None
+    can_store = False
+    if not what_if and (carried is None or not _carried_has_finale(carried)):
+        wm = _memory_view_watermark(conn, head)
+        if wm is not None and not wm["has_xid"]:
+            cf_key = "LIVE" if canon_facts is LIVE else ("NONE" if canon_facts is None else ("MID", str(canon_facts)))
+            with _MEMORY_VIEW_LOCK:
+                epoch = _MEMORY_VIEW_EPOCH
+            cache_key = (
+                _conn_db_id(conn),
+                epoch,
+                head,
+                extractor_key,
+                upto,
+                known_at,
+                canon_manifest,
+                bool(canon_exact),
+                canon_key,
+                cf_key,
+                bool(told),
+                bool(include_open_turn),
+                normtext.active(),
+                _entities.RESOLVER_VERSION,
+                _carried_fp(carried),
+                _watermark_key_tuple(wm),
+            )
+            with _MEMORY_VIEW_LOCK:
+                cached = _MEMORY_VIEW_CACHE.get(cache_key)
+                if cached is not None:
+                    _MEMORY_VIEW_CACHE.move_to_end(cache_key)
+            if cached is not None:
+                return _clone_view(cached)
+            can_store = bool(wm["clean_snap"])
     served = served_assertions(conn, head, extractor_key, upto, known_at, open_turn=include_open_turn)
     # PHASE-66: extract-v21's own predicates on its own rows; its beliefs and forgettings as kinds of their own
     rows = [r for r in served if read_predicate(r) or epistemic(r)]
@@ -828,13 +1020,14 @@ def memory_view(conn: psycopg.Connection, head: UUID, extractor_key: str | None,
     # PHASE-67 part 4 (D7): an anchored repair as made on this head (`rebase`: its message's turn now, or detached and
     # reported); a live read records the anchor of a legacy repair that matches the head, once (`legacy_anchors`).
     live_read = known_at is None and not what_if
+    recorded_anchors = 0
     if repairs:
         need_messages, need_turns = anchors_needed(repairs, live_read)
         if need_messages or need_turns:
             members = members_of(conn, head, need_messages, need_turns)
             repairs = rebase(repairs, members, known_at)
             if live_read:
-                record_anchors(conn, legacy_anchors(repairs, members))
+                recorded_anchors = record_anchors(conn, legacy_anchors(repairs, members))
     last_turn = conv["last_turn"] if repairs else None
     in_force = live([x for x in repairs if not x.get("detached")], last_turn)
     # Names from canon (PHASE-14 Q6): the request's own manifest, else the canon in force at the read.
@@ -1073,6 +1266,14 @@ def memory_view(conn: psycopg.Connection, head: UUID, extractor_key: str | None,
         forgotten = {i for i, x in excluded.items() if x["scope"] == "memory"}  # as the rows above leave them out
         view["regression"] = [line for x in carried.regression
                               if (line := _regression_kept(_regression_line(x, r), r, forgotten)) is not None]
+    if cache_key is not None and can_store and recorded_anchors == 0:
+        with _MEMORY_VIEW_LOCK:
+            if cache_key[1] == _MEMORY_VIEW_EPOCH:
+                _MEMORY_VIEW_CACHE[cache_key] = view
+                _MEMORY_VIEW_CACHE.move_to_end(cache_key)
+                while len(_MEMORY_VIEW_CACHE) > _MEMORY_VIEW_MAX:
+                    _MEMORY_VIEW_CACHE.popitem(last=False)
+        return _clone_view(view)
     return view
 
 

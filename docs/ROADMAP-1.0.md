@@ -299,7 +299,7 @@ Done when:
   `irrelevant` (20 → 16, the budget fill). `packet-v19` (Phase 46) gives 319 with no category worse, and the owner made
   it the default on 2026-10-13: met.
 - upgrades: met; fixtures from `v0.1.0-beta.7`, `.16`, `.21`, `v0.2.0`, `v0.3.0`, `v0.4.0`, `v0.5.0` and `v0.6.0` pass to the
-  latest migration (`migrations/0001`–`0045`, `0045` since Phase 70).
+  latest migration (`migrations/0001`–`0046`, `0046` additive scale indexes in Phase 75; `0045` since Phase 70).
 - two quiet weeks: **started 2026-11-26 11:16 KST** on production's Phase 70 build (`exp-p70-fe70443`, migration `0045`;
   followed by non-migration deploys `exp-p71-64db910` and `v0.7.0`), earliest end `2026-12-10` (superseding the Phase 65–67
   `0041`–`0044` and Phase 64 `0040` counts of 2026-11-25, and the Phase 61 `0039` count of 2026-11-24). A heavy change (a

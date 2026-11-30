@@ -7,9 +7,11 @@ JavaScript's `JSON.stringify` (no spaces, non-ASCII kept literally).
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import json
 import re
+import threading
 import unicodedata
 from typing import Any
 
@@ -76,9 +78,65 @@ def revision_hash(metadata: dict[str, Any], content: str) -> str:
     return sha256_hex(canonical_json(revision_payload(metadata, content)))
 
 
+# Phase 75 (W2-1): bounded LRU cache of open-prefix SHA-256 midstates keyed by `(manifest_hash, length)`.
+# Because SHA-256 is collision-resistant, `(hash, length) -> open_hasher` is a pure mathematical function;
+# callers MUST `.copy()` before `.update()`, so it is immutable, thread-safe, and rollback-safe.
+_MIDSTATE_LOCK = threading.Lock()
+_MIDSTATE_CACHE: OrderedDict[tuple[str, int], Any] = OrderedDict()
+_MIDSTATE_MAX = 64
+
+
+def open_manifest_midstate(entries: list[tuple[str, str]]) -> tuple[str, Any]:
+    """Return `(manifest_hash(entries), open_sha256_hasher)` where `open_sha256_hasher` holds `_pairs_json(entries)[:-1]`."""
+    raw = _pairs_json(entries)
+    open_h = hashlib.sha256(raw[:-1].encode("utf-8"))
+    closed = open_h.copy()
+    closed.update(b"]")
+    return closed.hexdigest(), open_h
+
+
+def seed_manifest_midstate(mhash: str, length: int, open_hasher: Any) -> None:
+    """Cache the open-prefix SHA-256 midstate for `(mhash, length)`."""
+    if length < 0 or not mhash:
+        return
+    key = (mhash, length)
+    with _MIDSTATE_LOCK:
+        _MIDSTATE_CACHE[key] = open_hasher.copy()
+        _MIDSTATE_CACHE.move_to_end(key)
+        while len(_MIDSTATE_CACHE) > _MIDSTATE_MAX:
+            _MIDSTATE_CACHE.popitem(last=False)
+
+
+def get_manifest_midstate(mhash: str, length: int) -> Any | None:
+    """Return a fresh `.copy()` of the cached open-prefix SHA-256 midstate, or None on miss."""
+    key = (mhash, length)
+    with _MIDSTATE_LOCK:
+        h = _MIDSTATE_CACHE.get(key)
+        if h is None:
+            return None
+        _MIDSTATE_CACHE.move_to_end(key)
+        return h.copy()
+
+
+def extend_manifest_hash(open_hasher: Any, base_len: int, suffix: list[tuple[str, str]]) -> tuple[str, Any]:
+    """Extend an open-prefix SHA-256 midstate of `base_len` entries with `suffix` in O(|suffix|).
+
+    Returns `(full_manifest_hash, next_open_hasher)` bit-identical to `open_manifest_midstate(prefix + suffix)`.
+    """
+    h = open_hasher.copy()
+    if suffix:
+        chunk = _pairs_json(suffix)[1:-1]
+        h.update((("," + chunk) if base_len > 0 else chunk).encode("utf-8"))
+    next_open = h.copy()
+    h.update(b"]")
+    return h.hexdigest(), next_open
+
+
 def manifest_hash(entries: list[tuple[str, str]]) -> str:
     """Hash of the ordered `(host_logical_id, revision_hash)` list."""
-    return sha256_hex(_pairs_json(entries))
+    mhash, open_h = open_manifest_midstate(entries)
+    seed_manifest_midstate(mhash, len(entries), open_h)
+    return mhash
 
 
 def _pairs_json(entries: list[tuple[str, str]]) -> str:
@@ -97,8 +155,16 @@ def manifest_hashes(entries: list[tuple[str, str]], split: int) -> tuple[str, st
     assert 0 < split < len(entries)
     prefix = _pairs_json(entries[:split])
     rest = _pairs_json(entries[split:])
-    digest = hashlib.sha256(prefix[:-1].encode("utf-8"))
-    head = digest.copy()
+    open_prefix = hashlib.sha256(prefix[:-1].encode("utf-8"))
+    head = open_prefix.copy()
     head.update(b"]")
-    digest.update(("," + rest[1:]).encode("utf-8"))
-    return head.hexdigest(), digest.hexdigest()
+    head_hex = head.hexdigest()
+    seed_manifest_midstate(head_hex, split, open_prefix)
+
+    open_full = open_prefix.copy()
+    open_full.update(("," + rest[1:-1]).encode("utf-8"))
+    full = open_full.copy()
+    full.update(b"]")
+    full_hex = full.hexdigest()
+    seed_manifest_midstate(full_hex, len(entries), open_full)
+    return head_hex, full_hex

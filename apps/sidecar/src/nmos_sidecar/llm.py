@@ -6,8 +6,11 @@ from __future__ import annotations
 import asyncio
 import atexit
 import copy
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -124,6 +127,66 @@ def close_http_pools() -> None:
 atexit.register(close_http_pools)
 
 
+MAX_RETRY_AFTER_S = 600.0
+MIN_RETRY_AFTER_S = 1.0
+
+
+def parse_retry_after(
+    headers: Mapping[str, str] | None,
+    *,
+    now: float | None = None,
+    cap_s: float = MAX_RETRY_AFTER_S,
+) -> float | None:
+    """Parse RFC 9110 `Retry-After` (delay-seconds or HTTP-date) or `retry-after-ms`, clamped to [1.0, cap_s].
+
+    Returns None on missing, malformed, or past-date headers so callers fall back to exponential backoff.
+    """
+    if not headers:
+        return None
+
+    def _get(name: str) -> str | None:
+        val = headers.get(name)
+        if val is not None:
+            return str(val)
+        for k, v in headers.items():
+            if str(k).lower() == name:
+                return str(v)
+        return None
+
+    raw = _get("retry-after")
+    if raw is not None:
+        text = raw.strip()
+        if text:
+            try:
+                sec = float(text)
+                if math.isfinite(sec) and sec >= 0:
+                    return min(cap_s, max(MIN_RETRY_AFTER_S, sec))
+            except ValueError:
+                pass
+            try:
+                dt = parsedate_to_datetime(text)
+                if dt is not None:
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    delta = dt.timestamp() - (time.time() if now is None else now)
+                    if math.isfinite(delta) and delta >= 0:
+                        return min(cap_s, max(MIN_RETRY_AFTER_S, delta))
+                    return None
+            except (TypeError, ValueError, OverflowError):
+                pass
+    raw_ms = _get("retry-after-ms")
+    if raw_ms is not None:
+        text_ms = raw_ms.strip()
+        if text_ms:
+            try:
+                ms = float(text_ms)
+                if math.isfinite(ms) and ms >= 0:
+                    return min(cap_s, max(MIN_RETRY_AFTER_S, ms / 1000.0))
+            except ValueError:
+                pass
+    return None
+
+
 class LLMError(RuntimeError):
     """A model call that failed, or a reply that could not be used. How a call ended is data (PHASE-61 S6, ADR 0089),
     never parsed from the message: `fault` is `http`, `timeout`, `transport` or `bad_reply` when a call was made
@@ -131,11 +194,17 @@ class LLMError(RuntimeError):
     provider's error body (`http`), the exception's class (`timeout`, `transport`) or the kind of fault of a reply
     that could not be read (`bad_reply`: never its text). The message is what it always was."""
 
-    def __init__(self, *args: Any, fault: str | None = None, status: int | None = None, detail: str | None = None):
+    def __init__(self, *args: Any, fault: str | None = None, status: int | None = None, detail: str | None = None,
+                 retry_after_s: float | None = None):
         super().__init__(*args)
         self.fault = fault
         self.status = status
         self.detail = detail
+        self.retry_after_s = retry_after_s
+
+    @property
+    def status_code(self) -> int | None:
+        return self.status
 
 
 class ReplyError(LLMError):
@@ -144,8 +213,8 @@ class ReplyError(LLMError):
     the call counted, tokens only as the provider reported them), so a caller can keep both (ADR 0064 item 4)."""
 
     def __init__(self, message: str, raw: str, usage: dict[str, Any], *, fault: str | None = None,
-                 status: int | None = None, detail: str | None = None):
-        super().__init__(message, fault=fault, status=status, detail=detail)
+                 status: int | None = None, detail: str | None = None, retry_after_s: float | None = None):
+        super().__init__(message, fault=fault, status=status, detail=detail, retry_after_s=retry_after_s)
         self.raw = raw
         self.usage = usage
 
@@ -379,7 +448,8 @@ class ChatModel:
                 pass
             whole = storable(res.text)
             raise ReplyError(f"HTTP {res.status_code}: {res.text[:300]}", whole, usage_of(reply, started),
-                             fault="http", status=res.status_code, detail=whole)
+                             fault="http", status=res.status_code, detail=whole,
+                             retry_after_s=parse_retry_after(getattr(res, "headers", None)))
         try:
             reply = res.json()
             text = reply["choices"][0]["message"]["content"] or ""
@@ -481,7 +551,8 @@ class Embedder:
     def _decode(res: httpx.Response, started: float) -> tuple[list[list[float]], dict[str, Any]]:
         if res.status_code >= 400:
             raise LLMError(f"embedding HTTP {res.status_code}: {res.text[:300]}", fault="http", status=res.status_code,
-                           detail=storable(res.text))
+                           detail=storable(res.text),
+                           retry_after_s=parse_retry_after(getattr(res, "headers", None)))
         try:
             reply = res.json()
             data = sorted(reply["data"], key=lambda d: d.get("index", 0))

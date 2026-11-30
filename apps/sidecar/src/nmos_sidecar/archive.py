@@ -533,6 +533,8 @@ def restore_archive(database_url: str, checked: Checked) -> Restored:
         raise ArchiveError(f"the archive's rows could not be restored here; none were written: {error}") from None
     except (OSError, zipfile.BadZipFile, KeyError) as error:  # the file changed or went since its check
         raise ArchiveError(f"the archive can no longer be read as checked; none of it was written: {error}") from None
+    from .facts import clear_memory_view_cache
+    clear_memory_view_cache()
     return out
 
 

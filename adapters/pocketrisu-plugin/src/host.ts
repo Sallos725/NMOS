@@ -63,27 +63,53 @@ function positiveInt(value: string, fallback: number, max: number): number {
 
 export const risuHost: HostPort = {
   async settings(): Promise<Settings> {
-    const position = await arg('inject_position');
-    const sidecarUrl = (await arg('sidecar_url')) || DEFAULT_SIDECAR_URL;
+    const [
+      position,
+      sidecarUrlRaw,
+      routeRaw,
+      authToken,
+      disabled,
+      reservedMemoryTokens,
+      deadlineMs,
+      language,
+      offChatsRaw,
+      trimOldTurns,
+      keepRecentTurns,
+    ] = await Promise.all([
+      arg('inject_position'),
+      arg('sidecar_url'),
+      arg('route'),
+      arg('auth_token'),
+      arg('disabled'),
+      arg('reserved_memory_tokens'),
+      arg('deadline_ms'),
+      arg('language'),
+      arg(CHAT_OFF_ARG),
+      arg('trim_old_turns'),
+      arg('keep_recent_turns'),
+    ]);
+    const sidecarUrl = sidecarUrlRaw || DEFAULT_SIDECAR_URL;
     return {
       sidecarUrl,
-      route: routeFor(sidecarUrl, await arg('route')),
-      authToken: await arg('auth_token'),
-      enabled: Number(await arg('disabled')) !== 1,
-      reservedMemoryTokens: positiveInt(await arg('reserved_memory_tokens'), DEFAULT_RESERVED_TOKENS, MAX_RESERVED_TOKENS),
-      deadlineMs: positiveInt(await arg('deadline_ms'), DEFAULT_DEADLINE_MS, MAX_DEADLINE_MS),
+      route: routeFor(sidecarUrl, routeRaw),
+      authToken,
+      enabled: Number(disabled) !== 1,
+      reservedMemoryTokens: positiveInt(reservedMemoryTokens, DEFAULT_RESERVED_TOKENS, MAX_RESERVED_TOKENS),
+      deadlineMs: positiveInt(deadlineMs, DEFAULT_DEADLINE_MS, MAX_DEADLINE_MS),
       injectPosition: (position === 'end' ? 'end' : 'before_last_user') as InjectPosition,
-      language: langOf(await arg('language')),
-      offChats: parseChatIds(await arg(CHAT_OFF_ARG)),
-      trimOldTurns: Number(await arg('trim_old_turns')) === 1,
+      language: langOf(language),
+      offChats: parseChatIds(offChatsRaw),
+      trimOldTurns: Number(trimOldTurns) === 1,
       keepRecentTurns: Math.max(MIN_KEEP_RECENT_TURNS,
-        positiveInt(await arg('keep_recent_turns'), DEFAULT_KEEP_RECENT_TURNS, MAX_KEEP_RECENT_TURNS)),
+        positiveInt(keepRecentTurns, DEFAULT_KEEP_RECENT_TURNS, MAX_KEEP_RECENT_TURNS)),
     };
   },
 
   async currentChat(): Promise<HostChat | null> {
-    const characterIndex = await risuai.getCurrentCharacterIndex();
-    const chatIndex = await risuai.getCurrentChatIndex();
+    const [characterIndex, chatIndex] = await Promise.all([
+      risuai.getCurrentCharacterIndex(),
+      risuai.getCurrentChatIndex(),
+    ]);
     return risuai.getChatFromIndex(characterIndex, chatIndex);
   },
 
@@ -171,7 +197,13 @@ export function createRisuHud(link: { coverage(conversationId: string): Promise<
     enabled: async () => Number(await arg('hud')) === 1,
     lang: async () => langOf(await arg('language')),
     rootDocument: async () => (typeof risuai.getRootDocument === 'function' ? risuai.getRootDocument() : null),
-    position: async () => `${await risuai.getCurrentCharacterIndex()}:${await risuai.getCurrentChatIndex()}`,
+    position: async () => {
+      const [characterIndex, chatIndex] = await Promise.all([
+        risuai.getCurrentCharacterIndex(),
+        risuai.getCurrentChatIndex(),
+      ]);
+      return `${characterIndex}:${chatIndex}`;
+    },
     coverage: (conversationId) => link.coverage(conversationId),
     openPanel: (target) => link.openPanel(target),
     now: () => performance.now(),

@@ -19,7 +19,7 @@
 "use strict";
 (() => {
   // src/build.ts
-  var PLUGIN_BUILD = true ? "nmos-build:d3078b70cda7".replace("nmos-build:", "") : "dev";
+  var PLUGIN_BUILD = true ? "nmos-build:dfa09e86aa28".replace("nmos-build:", "") : "dev";
 
   // src/canonical.ts
   function normalizeText(value) {
@@ -226,8 +226,31 @@ ${part}`;
     return (field2 ?? "").split(/[,\n]/).map((k) => k.trim()).filter(Boolean);
   }
   var text = (value) => typeof value === "string" ? value.trim() : "";
-  function same(a, b) {
-    return a === b || !!a.id && a.id === b.id || a.content === b.content && a.key === b.key && a.comment === b.comment;
+  function indexLore(entries) {
+    const refs = /* @__PURE__ */ new Set();
+    const ids = /* @__PURE__ */ new Set();
+    const byContent = /* @__PURE__ */ new Map();
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (!e) continue;
+      refs.add(e);
+      if (e.id) ids.add(e.id);
+      const bucket = byContent.get(e.content);
+      if (bucket) bucket.push(e);
+      else byContent.set(e.content, [e]);
+    }
+    return { refs, ids, byContent };
+  }
+  function hasLore(index, entry) {
+    if (index.refs.has(entry)) return true;
+    if (entry.id && index.ids.has(entry.id)) return true;
+    const bucket = index.byContent.get(entry.content);
+    if (!bucket) return false;
+    for (let i = 0; i < bucket.length; i++) {
+      const e = bucket[i];
+      if (e.key === entry.key && e.comment === entry.comment) return true;
+    }
+    return false;
   }
   function canonTexts(card, chat, lore, persona) {
     const out = [];
@@ -246,6 +269,8 @@ ${part}`;
     if (persona) add("persona", persona.personaPrompt, { name: text(persona.name) || void 0, persona_id: persona.id });
     const local = Array.isArray(chat.localLore) ? chat.localLore : [];
     const global = Array.isArray(card?.globalLore) ? card.globalLore : [];
+    const localIdx = lore.length > 0 && local.length > 0 ? indexLore(local) : null;
+    const globalIdx = lore.length > 0 && global.length > 0 ? indexLore(global) : null;
     const seen = /* @__PURE__ */ new Map();
     for (const entry of lore) {
       if (!entry || entry.mode === "folder") continue;
@@ -253,7 +278,7 @@ ${part}`;
       const n = seen.get(key) ?? 0;
       seen.set(key, n + 1);
       if (n) key = `${key}~${n}`;
-      const scope = local.some((e) => same(e, entry)) ? "chat" : global.some((e) => same(e, entry)) ? "character" : card ? "module" : null;
+      const scope = localIdx && hasLore(localIdx, entry) ? "chat" : globalIdx && hasLore(globalIdx, entry) ? "character" : card ? "module" : null;
       const triggers = keysOf(entry.secondkey);
       add(key, entry.content, {
         scope: scope ?? void 0,
@@ -269,20 +294,99 @@ ${part}`;
   var NAME_MACRO = /\{\{\s*(char|bot|user)\s*\}\}/gi;
   var HELD_MIN_LINE = 12;
   var HELD_SHARE = 0.8;
-  function heldKeys(canon, prompt) {
-    const textOf = (content) => typeof content === "string" ? content : Array.isArray(content) ? content.filter(isTextPart).map((part) => part.text).join("\n") : "";
-    const all = normalizeText(prompt.map((m) => textOf(m?.content)).join("\n"));
+  var PREFILTER_MIN_ENTRIES = 8;
+  function trigramHash(s, i) {
+    return (s.charCodeAt(i) * 31 + s.charCodeAt(i + 1)) * 31 + s.charCodeAt(i + 2) & 262143;
+  }
+  function trigramProbes(s) {
+    const end = s.length - 3;
+    if (end < 0) return [-1, -1, -1];
+    const h0 = trigramHash(s, 0);
+    const h1 = end > 0 ? trigramHash(s, end >> 1) : h0;
+    const h2 = end > 0 ? trigramHash(s, end) : h0;
+    return [h0, h1, h2];
+  }
+  function bloomHasProbes(bloom, h0, h1, h2) {
+    if (h0 < 0) return true;
+    if ((bloom[h0 >>> 5] & 1 << (h0 & 31)) === 0) return false;
+    if ((bloom[h2 >>> 5] & 1 << (h2 & 31)) === 0) return false;
+    if ((bloom[h1 >>> 5] & 1 << (h1 & 31)) === 0) return false;
+    return true;
+  }
+  function prepareHeldCanon(canon) {
     const character = canon.find((c) => c.key === "card:name")?.text.trim();
     const persona = canon.find((c) => c.key === "persona")?.metadata.name;
     const user = typeof persona === "string" && persona.trim() ? persona.trim() : void 0;
     const named = (value) => value.replace(NAME_MACRO, (m, which) => (which.toLowerCase() === "user" ? user : character) ?? m);
-    return canon.filter((c) => {
-      if (c.key === "card:name") return false;
+    const prepared = [];
+    for (let i = 0; i < canon.length; i++) {
+      const c = canon[i];
+      if (c.key === "card:name") continue;
       const whole = normalizeText(named(c.text)).trim();
-      if (all.includes(whole)) return true;
-      const lines = whole.split("\n").map((l) => l.trim()).filter((l) => l.length >= HELD_MIN_LINE && !l.includes("{{"));
-      return lines.length >= 2 && lines.filter((l) => all.includes(l)).length >= HELD_SHARE * lines.length;
-    }).map((c) => c.key);
+      const [h0, h1, h2] = trigramProbes(whole);
+      const rawLines = whole.split("\n");
+      const lines = [];
+      for (let j = 0; j < rawLines.length; j++) {
+        const l = rawLines[j].trim();
+        if (l.length >= HELD_MIN_LINE && !l.includes("{{")) {
+          const [lh0, lh1, lh2] = trigramProbes(l);
+          lines.push({ text: l, h0: lh0, h1: lh1, h2: lh2 });
+        }
+      }
+      prepared.push({ key: c.key, whole, h0, h1, h2, lines });
+    }
+    return prepared;
+  }
+  function heldKeysPrepared(prepared, prompt, canonCount = prepared.length) {
+    if (prepared.length === 0) return [];
+    const textOf = (content) => typeof content === "string" ? content : Array.isArray(content) ? content.filter(isTextPart).map((part) => part.text).join("\n") : "";
+    const all = normalizeText(prompt.map((m) => textOf(m?.content)).join("\n"));
+    let bloom = null;
+    let promptLines = null;
+    if (canonCount >= PREFILTER_MIN_ENTRIES) {
+      bloom = new Uint32Array(8192);
+      const limit = all.length - 2;
+      for (let i = 0; i < limit; i++) {
+        const h = (all.charCodeAt(i) * 31 + all.charCodeAt(i + 1)) * 31 + all.charCodeAt(i + 2) & 262143;
+        bloom[h >>> 5] |= 1 << (h & 31);
+      }
+      promptLines = /* @__PURE__ */ new Set();
+      const split = all.split("\n");
+      for (let i = 0; i < split.length; i++) {
+        const trimmed = split[i].trim();
+        if (trimmed.length >= HELD_MIN_LINE) promptLines.add(trimmed);
+      }
+    }
+    const out = [];
+    for (let i = 0; i < prepared.length; i++) {
+      const entry = prepared[i];
+      if (promptLines) {
+        if (promptLines.has(entry.whole) || bloomHasProbes(bloom, entry.h0, entry.h1, entry.h2) && all.includes(entry.whole)) {
+          out.push(entry.key);
+          continue;
+        }
+      } else if (all.includes(entry.whole)) {
+        out.push(entry.key);
+        continue;
+      }
+      const lines = entry.lines;
+      if (lines.length < 2) continue;
+      const threshold = HELD_SHARE * lines.length;
+      let hits = 0;
+      for (let j = 0; j < lines.length; j++) {
+        const line = lines[j];
+        const matched = promptLines ? promptLines.has(line.text) || bloomHasProbes(bloom, line.h0, line.h1, line.h2) && all.includes(line.text) : all.includes(line.text);
+        if (matched) {
+          hits++;
+          if (hits >= threshold) {
+            out.push(entry.key);
+            break;
+          }
+        }
+        if (hits + (lines.length - 1 - j) < threshold) break;
+      }
+    }
+    return out;
   }
   function canonHash(text2) {
     return sha256Hex(normalizeText(text2));
@@ -1864,26 +1968,85 @@ ${revisionHash}`;
       special_comments: meta.specialComments
     };
   }
+  function contentFingerprint(s) {
+    let h1 = 2166136261;
+    let h2 = 2654435761;
+    let h3 = 2246822507;
+    let h4 = 3266489909;
+    const len = s.length;
+    h1 = Math.imul(h1 ^ len, 16777619) >>> 0;
+    h2 = Math.imul(h2 ^ len + 17, 2246822507) >>> 0;
+    h3 = Math.imul(h3 ^ Math.imul(len, 31) + 7, 3266489909) >>> 0;
+    h4 = Math.imul(h4 ^ (len << 5 ^ len >>> 2), 668265263) >>> 0;
+    for (let i = 0; i < len; i++) {
+      const c = s.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
+      h2 = Math.imul(h2 ^ c + 17, 2246822507) >>> 0;
+      h3 = Math.imul(h3 ^ c * 31 + 7, 3266489909) >>> 0;
+      h4 = Math.imul(h4 ^ (c << 5 ^ c >>> 2), 668265263) >>> 0;
+    }
+    h1 ^= h1 >>> 16;
+    h1 = Math.imul(h1, 2246822507) >>> 0;
+    h1 ^= h1 >>> 13;
+    h2 ^= h2 >>> 16;
+    h2 = Math.imul(h2, 3266489909) >>> 0;
+    h2 ^= h2 >>> 13;
+    h3 ^= h3 >>> 16;
+    h3 = Math.imul(h3, 668265263) >>> 0;
+    h3 ^= h3 >>> 13;
+    h4 ^= h4 >>> 16;
+    h4 = Math.imul(h4, 374761393) >>> 0;
+    h4 ^= h4 >>> 13;
+    return [len, h1, h2, h3, h4];
+  }
+  function isPrimitive(v) {
+    return v === null || v === void 0 || typeof v !== "object" && typeof v !== "function";
+  }
   function snapshotOf(m) {
     const content = selectedContent(m);
     const data = typeof m.data === "string" ? m.data : "";
-    const out = [
-      m.role,
-      m.saying,
-      m.name,
-      m.otherUser,
-      m.isComment,
-      m.disabled,
-      m.swipeId,
-      m.generationInfo?.generationId,
-      Array.isArray(m.swipes) ? m.swipes.length : 0,
-      content,
-      data === content ? null : data
-    ];
-    return out.every((v) => v === null || v === void 0 || typeof v !== "object" && typeof v !== "function") ? out : void 0;
+    const generationId = m.generationInfo?.generationId;
+    if (typeof content !== "string" || !isPrimitive(m.role) || !isPrimitive(m.saying) || !isPrimitive(m.name) || !isPrimitive(m.otherUser) || !isPrimitive(m.isComment) || !isPrimitive(m.disabled) || !isPrimitive(m.swipeId) || !isPrimitive(generationId)) {
+      return void 0;
+    }
+    const swipeCount = Array.isArray(m.swipes) ? m.swipes.length : 0;
+    const [cLen, c1, c2, c3, c4] = contentFingerprint(content);
+    const hasDiffData = data !== content;
+    let dLen = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0;
+    if (hasDiffData) {
+      [dLen, d1, d2, d3, d4] = contentFingerprint(data);
+    }
+    return {
+      role: m.role,
+      saying: m.saying,
+      name: m.name,
+      otherUser: m.otherUser,
+      isComment: m.isComment,
+      disabled: m.disabled,
+      swipeId: m.swipeId,
+      generationId,
+      swipeCount,
+      cLen,
+      c1,
+      c2,
+      c3,
+      c4,
+      hasDiffData,
+      dLen,
+      d1,
+      d2,
+      d3,
+      d4,
+      sourceChars: cLen + (hasDiffData ? dLen : 0)
+    };
   }
   function sameSnapshot(a, b) {
-    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    if (a.role !== b.role || a.saying !== b.saying || a.name !== b.name || a.otherUser !== b.otherUser || a.isComment !== b.isComment || a.disabled !== b.disabled || a.swipeId !== b.swipeId || a.generationId !== b.generationId || a.swipeCount !== b.swipeCount || a.cLen !== b.cLen || a.c1 !== b.c1 || a.c2 !== b.c2 || a.c3 !== b.c3 || a.c4 !== b.c4 || a.hasDiffData !== b.hasDiffData) {
+      return false;
+    }
+    if (a.hasDiffData) {
+      return a.dLen === b.dLen && a.d1 === b.d1 && a.d2 === b.d2 && a.d3 === b.d3 && a.d4 === b.d4;
+    }
     return true;
   }
   function finish(chat, messages, entries, characterRef, labels, hashed) {
@@ -1924,11 +2087,7 @@ ${revisionHash}`;
   }
   var CACHED_CHATS = 2;
   var CACHED_CHARS_LIMIT = 12e6;
-  function snapshotChars(s) {
-    const c = s[9];
-    const d = s[10];
-    return (typeof c === "string" ? c.length : 0) + (typeof d === "string" ? d.length : 0);
-  }
+  var MAX_CACHED_ENTRIES = 3e4;
   function createManifestBuilder() {
     const chats = /* @__PURE__ */ new Map();
     let totalChars = 0;
@@ -1955,8 +2114,10 @@ ${revisionHash}`;
         const hit = snapshot ? previous.get(id) : void 0;
         if (hit && sameSnapshot(hit.snapshot, snapshot)) {
           entries[i] = hit.entry;
-          next.set(id, hit);
-          nextChars += snapshotChars(hit.snapshot);
+          if (next.size < MAX_CACHED_ENTRIES) {
+            next.set(id, hit);
+            nextChars += hit.snapshot.sourceChars;
+          }
         } else {
           missing.push(i);
         }
@@ -1967,9 +2128,9 @@ ${revisionHash}`;
         const entry = manifestEntry(m, hashes[j]);
         entries[i] = entry;
         const snapshot = snapshots[i];
-        if (snapshot) {
+        if (snapshot && next.size < MAX_CACHED_ENTRIES) {
           next.set(m.chatId, { snapshot, entry });
-          nextChars += snapshotChars(snapshot);
+          nextChars += snapshot.sourceChars;
         }
       });
       chats.set(chatKey, { map: next, chars: nextChars });
@@ -2518,6 +2679,12 @@ ${GUARD_LINE}` : "";
   // src/core.ts
   var DeadlineError = class extends Error {
   };
+  var HttpStatusError = class extends Error {
+    constructor(status, message) {
+      super(message);
+      this.status = status;
+    }
+  };
   var FAILED_TRIM = { keepFromId: null, keepFromTurn: null, reason: "failed" };
   var FORMAT_TRIM = { keepFromId: null, keepFromTurn: null, reason: "format" };
   function keepRecentTurnsOf(settings) {
@@ -2549,6 +2716,9 @@ ${GUARD_LINE}` : "";
   var RETRY_MEMO_TTL_MS = 12e4;
   var RETRY_MEMO_LIMIT = 4;
   var BODY_CHUNK = 250;
+  var CANON_CACHE_LIMIT = 2;
+  var SYNCED_HEADS_LIMIT = 4;
+  var REVALIDATE_AFTER_MS = 1e4;
   var NAME_TTL_MS = 10 * 6e4;
   var NAMES_LIMIT = 8;
   var CANON_TIMEOUT_MS = 3e4;
@@ -2557,6 +2727,72 @@ ${GUARD_LINE}` : "";
   var TEXT_HASH_LIMIT = 512;
   var TEXT_HASH_CHARS_LIMIT = 2e6;
   var TEXT_HASH_SINGLE_MAX = 2e5;
+  function stampLore(list) {
+    if (!Array.isArray(list) || list.length === 0) return [];
+    const out = new Array(list.length);
+    for (let i = 0; i < list.length; i++) {
+      const e = list[i];
+      out[i] = e ? {
+        present: true,
+        id: e.id,
+        key: e.key,
+        secondkey: e.secondkey,
+        comment: e.comment,
+        content: e.content,
+        mode: e.mode,
+        alwaysActive: e.alwaysActive
+      } : {
+        present: false,
+        id: void 0,
+        key: void 0,
+        secondkey: void 0,
+        comment: void 0,
+        content: void 0,
+        mode: void 0,
+        alwaysActive: void 0
+      };
+    }
+    return out;
+  }
+  function sameLoreList(prev, list) {
+    const arr = Array.isArray(list) ? list : [];
+    if (prev.length !== arr.length) return false;
+    for (let i = 0; i < prev.length; i++) {
+      const a = prev[i];
+      const b = arr[i];
+      if (!a.present) {
+        if (b) return false;
+        continue;
+      }
+      if (!b) return false;
+      if (a.id !== b.id || a.key !== b.key || a.secondkey !== b.secondkey || a.comment !== b.comment || a.content !== b.content || a.mode !== b.mode || a.alwaysActive !== b.alwaysActive) return false;
+    }
+    return true;
+  }
+  function stampPersona(p) {
+    return p ? { id: p.id, name: p.name, personaPrompt: p.personaPrompt } : null;
+  }
+  function samePersona(a, b) {
+    if (a === null) return b === null;
+    if (b === null) return false;
+    return a.id === b.id && a.name === b.name && a.personaPrompt === b.personaPrompt;
+  }
+  function sameManifestEntry(a, b) {
+    if (a === b) return true;
+    if (a.host_logical_id !== b.host_logical_id || a.revision_hash !== b.revision_hash || a.swipe_count !== b.swipe_count || a.special_comments.length !== b.special_comments.length) {
+      return false;
+    }
+    for (let i = 0; i < a.special_comments.length; i++) {
+      if (a.special_comments[i] !== b.special_comments[i]) return false;
+    }
+    return true;
+  }
+  function hasReplyIdFromEnd(messages, replyId) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i]?.chatId === replyId) return true;
+    }
+    return false;
+  }
   var PERSONA_TTL_MS = 5e3;
   function personaOf(chat, host) {
     const list = Array.isArray(host.personas) ? host.personas : [];
@@ -2594,10 +2830,15 @@ ${GUARD_LINE}` : "";
     const names = /* @__PURE__ */ new Map();
     const canonSent = /* @__PURE__ */ new Map();
     const canonQueue = /* @__PURE__ */ new Map();
+    const canonCache = /* @__PURE__ */ new Map();
     const textHashes = /* @__PURE__ */ new Map();
     let textHashChars = 0;
     const heldCard = /* @__PURE__ */ new Map();
     const refusedTrim = /* @__PURE__ */ new Map();
+    const syncedHeads = /* @__PURE__ */ new Map();
+    const deltaUnsupported = /* @__PURE__ */ new Set();
+    const knownMemoryRev = /* @__PURE__ */ new Map();
+    const memoryRevUnsupported = /* @__PURE__ */ new Set();
     let canonUnsupported = false;
     let personas = null;
     const buildManifest = createManifestBuilder();
@@ -2625,6 +2866,7 @@ ${GUARD_LINE}` : "";
     function invalidate() {
       epoch++;
       cache.clear();
+      syncedHeads.clear();
     }
     function emit(event) {
       try {
@@ -2663,32 +2905,80 @@ ${GUARD_LINE}` : "";
       const bound = chat.bindedPersona ? list.find((p) => p?.id === chat.bindedPersona) : void 0;
       return bound ?? list[personas?.value?.selected ?? 0] ?? null;
     }
-    async function observeCanon(chat, prompt, deadline) {
+    function setCanonCache(chatId, entry) {
+      if (disposed) return;
+      canonCache.delete(chatId);
+      canonCache.set(chatId, entry);
+      while (canonCache.size > CANON_CACHE_LIMIT) canonCache.delete(canonCache.keys().next().value);
+    }
+    async function observeCanon(chat, prompt, deadline, lorePromise) {
       if (!host.lorebook) return null;
       let lore;
       try {
-        lore = await within(host.lorebook(), deadline, "the lorebook");
+        lore = await within(lorePromise ?? host.lorebook(), deadline, "the lorebook");
       } catch (error) {
         if (error instanceof DeadlineError) throw error;
         return null;
       }
       if (!Array.isArray(lore)) return null;
-      const character = names.get(chat.id);
-      const texts = canonTexts(character?.card ?? null, chat, lore, personaRecord(chat));
-      const held = heldKeys(texts, prompt);
+      const chatId = chat.id;
+      const character = names.get(chatId);
+      const card = character?.card ?? null;
+      const persona = personaRecord(chat);
+      const prev = canonCache.get(chatId);
+      const exactHit = !!prev && prev.card === card && prev.fmIndex === chat.fmIndex && prev.note === chat.note && samePersona(prev.persona, persona) && sameLoreList(prev.localLore, chat.localLore) && sameLoreList(prev.lore, lore);
+      let held;
+      let texts = null;
+      let prepared;
+      let canonCount;
+      if (exactHit) {
+        canonCache.delete(chatId);
+        canonCache.set(chatId, prev);
+        prepared = prev.prepared;
+        canonCount = prev.canonCount;
+        held = heldKeysPrepared(prepared, prompt, canonCount);
+      } else {
+        texts = canonTexts(card, chat, lore, persona);
+        prepared = prepareHeldCanon(texts);
+        canonCount = texts.length;
+        held = heldKeysPrepared(prepared, prompt, canonCount);
+      }
       const fields = CARD_FIELDS.filter((f) => held.includes(f));
-      const before = heldCard.get(chat.id);
-      heldCard.delete(chat.id);
-      heldCard.set(chat.id, fields);
+      const before = heldCard.get(chatId);
+      heldCard.delete(chatId);
+      heldCard.set(chatId, fields);
       while (heldCard.size > CACHE_LIMIT) heldCard.delete(heldCard.keys().next().value);
-      const card = character?.card;
-      if (card?.desc?.trim() && !held.includes("card:desc") || card && before?.some((f) => f !== "card:desc" && !fields.includes(f) && !!card[f.slice(5)]?.trim())) refreshCharacter(chat.id);
-      if (!character?.card) return { held, snapshot: null };
-      const entries = await within(Promise.all(texts.map(async (t2) => {
-        let hash = textHashes.get(t2.text);
+      if (card?.desc?.trim() && !held.includes("card:desc") || card && before?.some((f) => f !== "card:desc" && !fields.includes(f) && !!card[f.slice(5)]?.trim())) refreshCharacter(chatId);
+      if (!card) {
+        if (!exactHit) {
+          setCanonCache(chatId, {
+            card: null,
+            fmIndex: chat.fmIndex,
+            note: chat.note,
+            persona: stampPersona(persona),
+            localLore: stampLore(chat.localLore),
+            lore: stampLore(lore),
+            prepared,
+            canonCount,
+            snapshot: null,
+            byKey: null
+          });
+        }
+        return { held, snapshot: null };
+      }
+      if (exactHit && prev.snapshot) {
+        return { held, snapshot: { ...prev.snapshot, observedAt: Date.now() } };
+      }
+      const finalTexts = texts ?? canonTexts(card, chat, lore, persona);
+      const prevByKey = prev?.byKey ?? null;
+      const entries = await within(Promise.all(finalTexts.map(async (t2) => {
+        const prevRec = prevByKey?.get(t2.key);
+        let hash = prevRec && prevRec.text === t2.text ? prevRec.hash : textHashes.get(t2.text);
         if (hash) {
-          textHashes.delete(t2.text);
-          textHashes.set(t2.text, hash);
+          if (textHashes.has(t2.text)) {
+            textHashes.delete(t2.text);
+            textHashes.set(t2.text, hash);
+          }
         } else {
           hash = await canonHash(t2.text);
           if (t2.text.length <= TEXT_HASH_SINGLE_MAX) {
@@ -2704,7 +2994,24 @@ ${GUARD_LINE}` : "";
         }
         return { key: t2.key, hash, metadata: t2.metadata };
       })), deadline, "the canon hashes");
-      return { held, snapshot: { id: await canonManifestId(entries), entries, texts, observedAt: Date.now() } };
+      const id = await within(canonManifestId(entries), deadline, "the canon manifest");
+      const byKey = /* @__PURE__ */ new Map();
+      for (let i = 0; i < finalTexts.length; i++) {
+        byKey.set(finalTexts[i].key, { text: finalTexts[i].text, hash: entries[i].hash });
+      }
+      setCanonCache(chatId, {
+        card,
+        fmIndex: chat.fmIndex,
+        note: chat.note,
+        persona: stampPersona(persona),
+        localLore: stampLore(chat.localLore),
+        lore: stampLore(lore),
+        prepared,
+        canonCount,
+        snapshot: { id, entries, texts: finalTexts },
+        byKey
+      });
+      return { held, snapshot: { id, entries, texts: finalTexts, observedAt: Date.now() } };
     }
     function syncCanon(settings, conversationId, chatId, snapshot) {
       const key = `${settings.sidecarUrl}|${conversationId}`;
@@ -2767,8 +3074,46 @@ ${GUARD_LINE}` : "";
       if (!personas || host.now() - personas.at > PERSONA_TTL_MS) warmPersonas();
       return personas?.value ? personaOf(chat, personas.value) : null;
     }
-    function remember(key, packet, ttl, failed = false, memory = null, vectors = null, canon, trim = null, coverage = null, chatId) {
-      cache.set(key, { packet, expires: host.now() + ttl, failed, memory, vectors, canon, trim, coverage, chatId });
+    function sidecarRouteKey(settings) {
+      return `${sidecarKey(settings)}|${settings.route}`;
+    }
+    function noteMemoryRev(sKey, chatId, rev, fromSelfRetrieve = false) {
+      if (typeof rev !== "string" || rev.length === 0) return;
+      const revKey = `${sKey}|${chatId}`;
+      const prev = knownMemoryRev.get(revKey);
+      if (prev === rev) return;
+      knownMemoryRev.delete(revKey);
+      knownMemoryRev.set(revKey, rev);
+      while (knownMemoryRev.size > CACHE_LIMIT) knownMemoryRev.delete(knownMemoryRev.keys().next().value);
+      if (prev !== void 0) {
+        if (fromSelfRetrieve) {
+          for (const [k, entry] of cache) if (entry.chatId === chatId) cache.delete(k);
+        } else {
+          dropChatPackets(chatId);
+        }
+      }
+    }
+    function remember(key, packet, ttl, failed = false, memory = null, vectors = null, canon, trim = null, coverage = null, chatId, conversationId, memoryRev = null, revKey) {
+      if (!failed && revKey && memoryRev) {
+        const known = knownMemoryRev.get(revKey);
+        if (known && known !== memoryRev) return;
+      }
+      const now = host.now();
+      cache.set(key, {
+        packet,
+        expires: now + ttl,
+        failed,
+        memory,
+        vectors,
+        canon,
+        trim,
+        coverage,
+        chatId,
+        conversationId: conversationId ?? null,
+        memoryRev,
+        checkedAt: now,
+        afterOutput: false
+      });
       while (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
     }
     function promptSignature(prompt) {
@@ -2862,7 +3207,10 @@ ${GUARD_LINE}` : "";
         const res = await within(pending2, deadline, path);
         if (res.status < 200 || res.status >= 300) {
           const detail = res.json?.detail;
-          throw new Error(`${path} -> HTTP ${res.status}${detail ? `: ${Array.isArray(detail) ? detail.join("; ") : String(detail)}` : ""}`);
+          throw new HttpStatusError(
+            res.status,
+            `${path} -> HTTP ${res.status}${detail ? `: ${Array.isArray(detail) ? detail.join("; ") : String(detail)}` : ""}`
+          );
         }
         return res.json;
       } catch (error) {
@@ -2873,7 +3221,54 @@ ${GUARD_LINE}` : "";
     }
     async function sync(settings, manifest, bodies, deadline, live) {
       const request = { ...manifest, plugin_build: PLUGIN_BUILD };
-      let result = await call(settings, "/v1/sync/reconcile", request, deadline);
+      const sKey = sidecarRouteKey(settings);
+      const headKey = `${sKey}|${request.chat_id}`;
+      const prev = !deltaUnsupported.has(sKey) ? syncedHeads.get(headKey) : void 0;
+      let payload = request;
+      let usedDelta = false;
+      if (prev && prev.deltaSupported && prev.entries.length > 0 && prev.activeCommit && prev.manifestHash) {
+        const minLen = Math.min(prev.entries.length, request.messages.length);
+        let deltaStart = 0;
+        while (deltaStart < minLen && sameManifestEntry(prev.entries[deltaStart], request.messages[deltaStart])) {
+          deltaStart++;
+        }
+        if (deltaStart > 0 && request.messages.length - deltaStart <= Math.max(256, request.messages.length >> 1)) {
+          const { messages: _omitted, ...meta } = request;
+          payload = {
+            ...meta,
+            base_manifest_hash: prev.manifestHash,
+            base_commit_id: prev.activeCommit,
+            base_length: prev.entries.length,
+            delta_start: deltaStart,
+            delta_messages: request.messages.slice(deltaStart)
+          };
+          usedDelta = true;
+        }
+      }
+      let result;
+      try {
+        result = await call(settings, "/v1/sync/reconcile", payload, deadline);
+      } catch (error) {
+        if (usedDelta && error instanceof HttpStatusError && error.status === 422) {
+          syncedHeads.delete(headKey);
+          deltaUnsupported.add(sKey);
+          payload = request;
+          usedDelta = false;
+          if (live && !live()) throw new Error("a newer request or reply came first");
+          result = await call(settings, "/v1/sync/reconcile", request, deadline);
+        } else {
+          throw error;
+        }
+      }
+      if (result.status === "need_full_manifest") {
+        if (!usedDelta) throw new Error("sidecar asked for full manifest on full reconcile");
+        syncedHeads.delete(headKey);
+        payload = request;
+        usedDelta = false;
+        if (live && !live()) throw new Error("a newer request or reply came first");
+        result = await call(settings, "/v1/sync/reconcile", request, deadline);
+      }
+      if (result.status === "need_full_manifest") throw new Error("sidecar still needs full manifest");
       let rewritten2 = 0;
       if (result.status === "needs_bodies") {
         const keys = (result.needed_bodies ?? []).map((n) => bodyKey2(n.host_logical_id, n.revision_hash));
@@ -2887,7 +3282,7 @@ ${GUARD_LINE}` : "";
             host: "pocketrisu",
             chat_id: request.chat_id,
             bodies: needed.slice(i, i + BODY_CHUNK),
-            then_reconcile: last2 ? request : null
+            then_reconcile: last2 ? payload : null
           }, deadline);
           if (!out.ok) throw new Error("sidecar rejected bodies");
           if (last2) {
@@ -2895,9 +3290,73 @@ ${GUARD_LINE}` : "";
             result = out.reconcile;
           }
         }
+        if (result.status === "need_full_manifest") {
+          if (!usedDelta) throw new Error("sidecar asked for full manifest on full reconcile");
+          syncedHeads.delete(headKey);
+          usedDelta = false;
+          if (live && !live()) throw new Error("a newer request or reply came first");
+          result = await call(settings, "/v1/sync/reconcile", request, deadline);
+        }
       }
-      if (result.status === "needs_bodies") throw new Error("sidecar still needs bodies");
+      if (result.status === "needs_bodies" || result.status === "need_full_manifest") {
+        throw new Error(result.status === "needs_bodies" ? "sidecar still needs bodies" : "sidecar still needs full manifest");
+      }
+      noteMemoryRev(sKey, request.chat_id, result.memory_rev);
+      if (typeof result.head_length === "number") {
+        deltaUnsupported.delete(sKey);
+        if (result.active_commit && result.manifest_hash && result.head_length === request.messages.length) {
+          syncedHeads.delete(headKey);
+          syncedHeads.set(headKey, {
+            activeCommit: result.active_commit,
+            manifestHash: result.manifest_hash,
+            entries: request.messages,
+            deltaSupported: true
+          });
+          while (syncedHeads.size > SYNCED_HEADS_LIMIT) {
+            syncedHeads.delete(syncedHeads.keys().next().value);
+          }
+        } else {
+          syncedHeads.delete(headKey);
+        }
+      } else {
+        syncedHeads.delete(headKey);
+      }
       return { ...result, rewritten: rewritten2 };
+    }
+    async function freshCacheEntry(at, settings, sKey, chatId, canonKey, deadline) {
+      const entry = cache.get(at);
+      if (!entry || entry.expires <= host.now() || !entry.failed && entry.canon !== canonKey) return void 0;
+      if (!entry.failed && entry.memoryRev) {
+        const now = host.now();
+        const convId = entry.conversationId ?? conversations.get(chatId);
+        if (convId && !memoryRevUnsupported.has(sKey) && (entry.afterOutput || now - (entry.checkedAt ?? 0) >= REVALIDATE_AFTER_MS)) {
+          const remaining = deadline - now;
+          const subBudget = Math.min(300, remaining / 4);
+          if (subBudget > 0) {
+            try {
+              const res = await call(
+                settings,
+                `/v1/conversations/${encodeURIComponent(convId)}/memory-rev`,
+                void 0,
+                now + subBudget,
+                "GET"
+              );
+              const latestRev = typeof res?.memory_rev === "string" && res.memory_rev.length > 0 ? res.memory_rev : null;
+              if (latestRev && latestRev !== entry.memoryRev) {
+                noteMemoryRev(sKey, chatId, latestRev);
+                return void 0;
+              }
+              entry.checkedAt = host.now();
+              entry.afterOutput = false;
+            } catch (error) {
+              if (error instanceof HttpStatusError && error.status === 404 && !/conversation not found/i.test(error.message)) {
+                memoryRevUnsupported.add(sKey);
+              }
+            }
+          }
+        }
+      }
+      return entry;
     }
     async function prepare(prompt, mode) {
       const started = host.now();
@@ -2965,6 +3424,16 @@ ${GUARD_LINE}` : "";
         }
         turnSeq++;
         cancelOutputSync();
+        let lorePromise;
+        if (host.lorebook) {
+          try {
+            lorePromise = Promise.resolve(host.lorebook());
+          } catch (error) {
+            lorePromise = Promise.reject(error);
+          }
+          lorePromise.catch(() => {
+          });
+        }
         const scan = createTrimScan(prompt, messages);
         scan.turn = turn;
         const promptMatches = scan.pairs = matchPromptToHost(prompt, messages);
@@ -3055,18 +3524,20 @@ ${GUARD_LINE}` : "";
           withTrim
         ])), deadline, "the cache key");
         key = await keyOf(askTrim);
-        const canon = await observeCanon(chat, prompt, deadline);
+        const canon = await observeCanon(chat, prompt, deadline, lorePromise);
         const canonKey = JSON.stringify([canon?.snapshot?.id ?? null, canon?.held ?? []]);
-        const lookup = (at) => {
-          const entry = cache.get(at);
-          return { cached: entry, hit: entry && entry.expires > host.now() && (entry.failed || entry.canon === canonKey) ? finishPrompt(entry.packet, k > 0 ? entry.failed ? FAILED_TRIM : entry.trim ?? FAILED_TRIM : null) : null };
+        const sKey = sidecarRouteKey(settings);
+        const lookup = async (at) => {
+          const entry = await freshCacheEntry(at, settings, sKey, chat.id, canonKey, deadline);
+          if (epoch !== since) throw new Error("memory changed during this request");
+          return { cached: entry, hit: entry ? finishPrompt(entry.packet, k > 0 ? entry.failed ? FAILED_TRIM : entry.trim ?? FAILED_TRIM : null) : null };
         };
-        let { cached, hit } = lookup(key);
+        let { cached, hit } = await lookup(key);
         if (hit?.refused) {
           cache.delete(key);
           askTrim = false;
           key = await keyOf(false);
-          ({ cached, hit } = lookup(key));
+          ({ cached, hit } = await lookup(key));
         }
         if (cached && hit && !hit.refused) {
           const known = conversations.get(chat.id);
@@ -3101,7 +3572,6 @@ ${GUARD_LINE}` : "";
           outputRunning.done,
           Math.min(OUTPUT_SYNC_WAIT_MS, (deadline - host.now()) / 2)
         );
-        const dropsBefore = dropSeq;
         const t1 = host.now();
         const synced = await sync(settings, request, bodies, deadline);
         const syncMs = host.now() - t1;
@@ -3111,6 +3581,9 @@ ${GUARD_LINE}` : "";
           conversations.set(chat.id, synced.conversation_id);
           while (conversations.size > CACHE_LIMIT) conversations.delete(conversations.keys().next().value);
         }
+        const revKey = `${sKey}|${chat.id}`;
+        const dropsBefore = dropSeq;
+        const revBeforeRetrieve = knownMemoryRev.get(revKey);
         const { query, previousAi, isContinue } = queryTexts(messages);
         if (isContinue) host.debug("[NMOS] continue: recall asks with the reply being continued");
         const t2 = host.now();
@@ -3159,7 +3632,12 @@ ${GUARD_LINE}` : "";
           done = finishPrompt(got.packet, got.decision);
         }
         const { packet, memory, vectors, decision, coverage } = got;
-        if (retrieved.freshness === "fresh" && (droppedAt.get(chat.id) ?? 0) <= dropsBefore) {
+        const packetRev = typeof retrieved.memory_rev === "string" && retrieved.memory_rev.length > 0 ? retrieved.memory_rev : typeof synced.memory_rev === "string" && synced.memory_rev.length > 0 ? synced.memory_rev : null;
+        const staleInFlight = (droppedAt.get(chat.id) ?? 0) > dropsBefore || knownMemoryRev.get(revKey) !== revBeforeRetrieve;
+        if (!staleInFlight && packetRev) {
+          noteMemoryRev(sKey, chat.id, packetRev, true);
+        }
+        if (retrieved.freshness === "fresh" && !staleInFlight) {
           remember(
             key,
             packet,
@@ -3170,7 +3648,10 @@ ${GUARD_LINE}` : "";
             canonKey,
             decision,
             coverage,
-            chat.id
+            chat.id,
+            synced.conversation_id ?? conversations.get(chat.id) ?? null,
+            packetRev,
+            revKey
           );
         }
         host.debug("[NMOS] request done", {
@@ -3272,7 +3753,8 @@ ${GUARD_LINE}` : "";
         const chat = await host.currentChat();
         if (!live() || !chat?.id || chat.id !== chatId) return;
         const messages = Array.isArray(chat.message) ? chat.message : [];
-        if (!messages.some((m) => m?.chatId === replyId) || messages.length < (syncedLength.get(chatId) ?? 0) || messages.length > replyLength || chat.isStreaming === true) {
+        const syncedBefore = syncedLength.get(chatId) ?? 0;
+        if (chat.isStreaming === true || messages.length < syncedBefore || messages.length > replyLength || !hasReplyIdFromEnd(messages, replyId)) {
           host.debug("[NMOS] background sync skipped: the chat read is not the one replied in", {
             messages: messages.length,
             synced: syncedLength.get(chatId) ?? null
@@ -3280,10 +3762,11 @@ ${GUARD_LINE}` : "";
           return;
         }
         const deadline = host.now() + OUTPUT_SYNC_TIMEOUT_MS;
+        const cachedName = names.get(chat.id)?.name ?? null;
         const { request, bodies } = await within(buildManifest(
           chat,
           firstSaying(messages),
-          { characterName: characterName(chat.id), personaName: personaName(chat) }
+          { characterName: cachedName, personaName: personaName(chat) }
         ), deadline, "the manifest");
         if (!live()) return;
         dropChatPackets(chatId);
@@ -3319,7 +3802,14 @@ ${GUARD_LINE}` : "";
       droppedAt.set(chatId, ++dropSeq);
       while (droppedAt.size > CACHE_LIMIT) droppedAt.delete(droppedAt.keys().next().value);
     }
-    function noteCoverage(conversationId, answer) {
+    function noteCoverage(settings, conversationId, answer) {
+      const rev = answer?.memory_rev;
+      if (typeof rev === "string" && rev.length > 0) {
+        const sKey = sidecarRouteKey(settings);
+        for (const [chatId, id] of conversations) {
+          if (id === conversationId) noteMemoryRev(sKey, chatId, rev);
+        }
+      }
       const mark = memoryMark(answer);
       if (mark === null || coverageMarks.get(conversationId) === mark) return;
       coverageMarks.delete(conversationId);
@@ -3394,10 +3884,15 @@ ${GUARD_LINE}` : "";
       names.clear();
       canonSent.clear();
       canonQueue.clear();
+      canonCache.clear();
       textHashes.clear();
       textHashChars = 0;
       heldCard.clear();
       refusedTrim.clear();
+      syncedHeads.clear();
+      deltaUnsupported.clear();
+      knownMemoryRev.clear();
+      memoryRevUnsupported.clear();
       droppedAt.clear();
       coverageMarks.clear();
       syncedLength.clear();
@@ -3405,30 +3900,45 @@ ${GUARD_LINE}` : "";
       personas = null;
       last = null;
     }
+    async function handleOutput(seen, chatId, index, chatLen, replyLogicalId, replyId, generationId, tailPayload) {
+      const settings = await host.settings();
+      if (!settings.enabled || !settings.sidecarUrl || settings.offChats?.includes(chatId)) return;
+      if (turnSeq === seen && outputOn(settings) && replyId) {
+        scheduleOutputSync(chatId, seen, replyId, chatLen);
+      }
+      for (const [k, entry] of cache) {
+        if (entry.chatId === chatId && !entry.packet && !entry.failed) cache.delete(k);
+      }
+      adviseOnce(settings.language);
+      reachOnce(settings.language, settings.sidecarUrl);
+      emit({ type: "background", conversationId: conversations.get(chatId) ?? null });
+      const out = await call(settings, "/v1/output", {
+        host: "pocketrisu",
+        chat_id: chatId,
+        host_logical_id: replyLogicalId,
+        generation_id: generationId,
+        revision_hash: tailPayload ? await sha256Hex(canonicalJson(tailPayload)) : null,
+        message_index: index
+      }, host.now() + settings.deadlineMs);
+      noteMemoryRev(sidecarRouteKey(settings), chatId, out?.memory_rev);
+    }
     function onOutput(arg2) {
       const seen = ++turnSeq;
       cancelOutputSync();
-      void (async () => {
-        const settings = await host.settings();
-        if (!settings.enabled || !settings.sidecarUrl || !arg2?.chat?.id || settings.offChats?.includes(arg2.chat.id)) return;
-        const index = arg2.messageIndex ?? -1;
-        const message = index >= 0 ? arg2.chat.message?.[index] : void 0;
-        if (turnSeq === seen && outputOn(settings) && typeof message?.chatId === "string" && message.chatId) {
-          scheduleOutputSync(arg2.chat.id, seen, message.chatId, arg2.chat.message.length);
-        }
-        for (const [k, entry] of cache) if (entry.chatId === arg2.chat.id && !entry.packet && !entry.failed) cache.delete(k);
-        adviseOnce(settings.language);
-        reachOnce(settings.language, settings.sidecarUrl);
-        emit({ type: "background", conversationId: conversations.get(arg2.chat.id) ?? null });
-        await call(settings, "/v1/output", {
-          host: "pocketrisu",
-          chat_id: arg2.chat.id,
-          host_logical_id: message?.chatId ?? null,
-          generation_id: message?.generationInfo?.generationId ?? null,
-          revision_hash: message ? await sha256Hex(canonicalJson(hashPayload(message))) : null,
-          message_index: index
-        }, host.now() + settings.deadlineMs);
-      })().catch((error) => host.debug("[NMOS] output notification failed:", error instanceof Error ? error.message : error));
+      const chatId = typeof arg2?.chat?.id === "string" && arg2.chat.id ? arg2.chat.id : null;
+      if (!chatId) return;
+      for (const entry of cache.values()) {
+        if (entry.chatId === chatId && !entry.failed) entry.afterOutput = true;
+      }
+      const index = arg2.messageIndex ?? -1;
+      const list = Array.isArray(arg2.chat?.message) ? arg2.chat.message : void 0;
+      const chatLen = list ? list.length : 0;
+      const rawMsg = index >= 0 && list ? list[index] : void 0;
+      const replyLogicalId = rawMsg?.chatId ?? null;
+      const replyId = typeof rawMsg?.chatId === "string" && rawMsg.chatId ? rawMsg.chatId : null;
+      const generationId = rawMsg?.generationInfo?.generationId ?? null;
+      const tailPayload = rawMsg ? hashPayload(rawMsg) : null;
+      void handleOutput(seen, chatId, index, chatLen, replyLogicalId, replyId, generationId, tailPayload).catch((error) => host.debug("[NMOS] output notification failed:", error instanceof Error ? error.message : error));
     }
     let alerted = false;
     function adviseOnce(lang) {
@@ -3479,7 +3989,7 @@ ${GUARD_LINE}` : "";
       try {
         const out = await call(settings, path, body, host.now() + timeoutMs, method, change ? invalidate : void 0);
         if (config) noteConfig(settings, seq, method === "PUT", out);
-        if (covered) noteCoverage(covered, out);
+        if (covered) noteCoverage(settings, covered, out);
         return out;
       } catch (error) {
         if (config) noteConfig(settings, seq, method === "PUT", null);
@@ -11237,28 +11747,54 @@ html,body{margin:0;background:${PALETTE.bg}}
   }
   var risuHost = {
     async settings() {
-      const position = await arg("inject_position");
-      const sidecarUrl = await arg("sidecar_url") || DEFAULT_SIDECAR_URL;
+      const [
+        position,
+        sidecarUrlRaw,
+        routeRaw,
+        authToken,
+        disabled,
+        reservedMemoryTokens,
+        deadlineMs,
+        language,
+        offChatsRaw,
+        trimOldTurns,
+        keepRecentTurns
+      ] = await Promise.all([
+        arg("inject_position"),
+        arg("sidecar_url"),
+        arg("route"),
+        arg("auth_token"),
+        arg("disabled"),
+        arg("reserved_memory_tokens"),
+        arg("deadline_ms"),
+        arg("language"),
+        arg(CHAT_OFF_ARG),
+        arg("trim_old_turns"),
+        arg("keep_recent_turns")
+      ]);
+      const sidecarUrl = sidecarUrlRaw || DEFAULT_SIDECAR_URL;
       return {
         sidecarUrl,
-        route: routeFor(sidecarUrl, await arg("route")),
-        authToken: await arg("auth_token"),
-        enabled: Number(await arg("disabled")) !== 1,
-        reservedMemoryTokens: positiveInt(await arg("reserved_memory_tokens"), DEFAULT_RESERVED_TOKENS, MAX_RESERVED_TOKENS),
-        deadlineMs: positiveInt(await arg("deadline_ms"), DEFAULT_DEADLINE_MS, MAX_DEADLINE_MS),
+        route: routeFor(sidecarUrl, routeRaw),
+        authToken,
+        enabled: Number(disabled) !== 1,
+        reservedMemoryTokens: positiveInt(reservedMemoryTokens, DEFAULT_RESERVED_TOKENS, MAX_RESERVED_TOKENS),
+        deadlineMs: positiveInt(deadlineMs, DEFAULT_DEADLINE_MS, MAX_DEADLINE_MS),
         injectPosition: position === "end" ? "end" : "before_last_user",
-        language: langOf(await arg("language")),
-        offChats: parseChatIds(await arg(CHAT_OFF_ARG)),
-        trimOldTurns: Number(await arg("trim_old_turns")) === 1,
+        language: langOf(language),
+        offChats: parseChatIds(offChatsRaw),
+        trimOldTurns: Number(trimOldTurns) === 1,
         keepRecentTurns: Math.max(
           MIN_KEEP_RECENT_TURNS,
-          positiveInt(await arg("keep_recent_turns"), DEFAULT_KEEP_RECENT_TURNS, MAX_KEEP_RECENT_TURNS)
+          positiveInt(keepRecentTurns, DEFAULT_KEEP_RECENT_TURNS, MAX_KEEP_RECENT_TURNS)
         )
       };
     },
     async currentChat() {
-      const characterIndex = await risuai.getCurrentCharacterIndex();
-      const chatIndex = await risuai.getCurrentChatIndex();
+      const [characterIndex, chatIndex] = await Promise.all([
+        risuai.getCurrentCharacterIndex(),
+        risuai.getCurrentChatIndex()
+      ]);
       return risuai.getChatFromIndex(characterIndex, chatIndex);
     },
     async characterName(chatId) {
@@ -11338,7 +11874,13 @@ html,body{margin:0;background:${PALETTE.bg}}
       enabled: async () => Number(await arg("hud")) === 1,
       lang: async () => langOf(await arg("language")),
       rootDocument: async () => typeof risuai.getRootDocument === "function" ? risuai.getRootDocument() : null,
-      position: async () => `${await risuai.getCurrentCharacterIndex()}:${await risuai.getCurrentChatIndex()}`,
+      position: async () => {
+        const [characterIndex, chatIndex] = await Promise.all([
+          risuai.getCurrentCharacterIndex(),
+          risuai.getCurrentChatIndex()
+        ]);
+        return `${characterIndex}:${chatIndex}`;
+      },
       coverage: (conversationId) => link.coverage(conversationId),
       openPanel: (target) => link.openPanel(target),
       now: () => performance.now(),

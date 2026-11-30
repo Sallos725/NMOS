@@ -69,8 +69,40 @@ function keysOf(field: string | undefined): string[] {
 
 const text = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
 
-function same(a: HostLoreEntry, b: HostLoreEntry): boolean {
-  return a === b || (!!a.id && a.id === b.id) || (a.content === b.content && a.key === b.key && a.comment === b.comment);
+interface LoreIndex {
+  refs: Set<HostLoreEntry>;
+  ids: Set<string>;
+  byContent: Map<string | undefined, HostLoreEntry[]>;
+}
+
+/** O(1)-average lookup table preserving exact `same(a, b)` semantics:
+ *  `a === b || (!!a.id && a.id === b.id) || (a.content === b.content && a.key === b.key && a.comment === b.comment)`. */
+function indexLore(entries: HostLoreEntry[]): LoreIndex {
+  const refs = new Set<HostLoreEntry>();
+  const ids = new Set<string>();
+  const byContent = new Map<string | undefined, HostLoreEntry[]>();
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (!e) continue;
+    refs.add(e);
+    if (e.id) ids.add(e.id);
+    const bucket = byContent.get(e.content);
+    if (bucket) bucket.push(e);
+    else byContent.set(e.content, [e]);
+  }
+  return { refs, ids, byContent };
+}
+
+function hasLore(index: LoreIndex, entry: HostLoreEntry): boolean {
+  if (index.refs.has(entry)) return true;
+  if (entry.id && index.ids.has(entry.id)) return true;
+  const bucket = index.byContent.get(entry.content);
+  if (!bucket) return false;
+  for (let i = 0; i < bucket.length; i++) {
+    const e = bucket[i]!;
+    if (e.key === entry.key && e.comment === entry.comment) return true;
+  }
+  return false;
 }
 
 /**
@@ -97,6 +129,8 @@ export function canonTexts(card: HostCard | null, chat: HostChat, lore: HostLore
   if (persona) add('persona', persona.personaPrompt, { name: text(persona.name) || undefined, persona_id: persona.id });
   const local = Array.isArray(chat.localLore) ? chat.localLore : [];
   const global = Array.isArray(card?.globalLore) ? card!.globalLore! : [];
+  const localIdx = lore.length > 0 && local.length > 0 ? indexLore(local) : null;
+  const globalIdx = lore.length > 0 && global.length > 0 ? indexLore(global) : null;
   const seen = new Map<string, number>();
   for (const entry of lore) {
     if (!entry || entry.mode === 'folder') continue;
@@ -104,7 +138,8 @@ export function canonTexts(card: HostCard | null, chat: HostChat, lore: HostLore
     const n = seen.get(key) ?? 0;
     seen.set(key, n + 1);
     if (n) key = `${key}~${n}`; // two entries alike in what names them: keep both, in host order
-    const scope = local.some((e) => same(e, entry)) ? 'chat' : global.some((e) => same(e, entry)) ? 'character'
+    const scope = (localIdx && hasLore(localIdx, entry)) ? 'chat'
+      : (globalIdx && hasLore(globalIdx, entry)) ? 'character'
       : card ? 'module' : null;
     // `keys` are what the entry is about (the sidecar reads them as its names); a selective entry's secondary keys
     // (`secondkey`) only gate when it fires, so they go apart, and only when there are any (an entry without them
@@ -122,6 +157,133 @@ const NAME_MACRO = /\{\{\s*(char|bot|user)\s*\}\}/gi;
 const HELD_MIN_LINE = 12;
 /** The share of a text's lines a prompt must hold when the text is not in it whole (ADR 0047). */
 const HELD_SHARE = 0.8;
+/** Minimum canon entry count to engage the 262,144-bit trigram Bloom filter + prompt line set prefilter. */
+const PREFILTER_MIN_ENTRIES = 8;
+
+function trigramHash(s: string, i: number): number {
+  return ((s.charCodeAt(i) * 31 + s.charCodeAt(i + 1)) * 31 + s.charCodeAt(i + 2)) & 0x3ffff;
+}
+
+function trigramProbes(s: string): [number, number, number] {
+  const end = s.length - 3;
+  if (end < 0) return [-1, -1, -1];
+  const h0 = trigramHash(s, 0);
+  const h1 = end > 0 ? trigramHash(s, end >> 1) : h0;
+  const h2 = end > 0 ? trigramHash(s, end) : h0;
+  return [h0, h1, h2];
+}
+
+function bloomHasProbes(bloom: Uint32Array, h0: number, h1: number, h2: number): boolean {
+  if (h0 < 0) return true;
+  if ((bloom[h0 >>> 5]! & (1 << (h0 & 31))) === 0) return false;
+  if ((bloom[h2 >>> 5]! & (1 << (h2 & 31))) === 0) return false;
+  if ((bloom[h1 >>> 5]! & (1 << (h1 & 31))) === 0) return false;
+  return true;
+}
+
+export interface PreparedCanonLine {
+  text: string;
+  h0: number;
+  h1: number;
+  h2: number;
+}
+
+export interface PreparedCanonEntry {
+  key: string;
+  whole: string;
+  h0: number;
+  h1: number;
+  h2: number;
+  lines: PreparedCanonLine[];
+}
+
+/** Pre-normalizes canon entries and precomputes trigram probes once per unchanged canon snapshot (Phase 75, K36). */
+export function prepareHeldCanon(canon: CanonText[]): PreparedCanonEntry[] {
+  const character = canon.find((c) => c.key === 'card:name')?.text.trim();
+  const persona = canon.find((c) => c.key === 'persona')?.metadata.name;
+  const user = typeof persona === 'string' && persona.trim() ? persona.trim() : undefined;
+  const named = (value: string) =>
+    value.replace(NAME_MACRO, (m, which: string) => (which.toLowerCase() === 'user' ? user : character) ?? m);
+  const prepared: PreparedCanonEntry[] = [];
+  for (let i = 0; i < canon.length; i++) {
+    const c = canon[i]!;
+    if (c.key === 'card:name') continue;
+    const whole = normalizeText(named(c.text)).trim();
+    const [h0, h1, h2] = trigramProbes(whole);
+    const rawLines = whole.split('\n');
+    const lines: PreparedCanonLine[] = [];
+    for (let j = 0; j < rawLines.length; j++) {
+      const l = rawLines[j]!.trim();
+      if (l.length >= HELD_MIN_LINE && !l.includes('{{')) {
+        const [lh0, lh1, lh2] = trigramProbes(l);
+        lines.push({ text: l, h0: lh0, h1: lh1, h2: lh2 });
+      }
+    }
+    prepared.push({ key: c.key, whole, h0, h1, h2, lines });
+  }
+  return prepared;
+}
+
+/** Matches pre-prepared canon entries against `prompt` with 0%-false-negative trigram Bloom + prompt-line prefilter
+ *  and exact early-exit line accounting. Bit-for-bit identical to naive `heldKeys`. */
+export function heldKeysPrepared(prepared: PreparedCanonEntry[], prompt: PromptMessage[], canonCount = prepared.length): string[] {
+  if (prepared.length === 0) return [];
+  // A multipart message's text parts count too (the same reading as `contentText`, kept here so the bundle's module
+  // order stays as it was).
+  const textOf = (content: unknown): string => (typeof content === 'string' ? content
+    : Array.isArray(content) ? content.filter(isTextPart).map((part) => part.text).join('\n') : '');
+  const all = normalizeText(prompt.map((m) => textOf(m?.content)).join('\n'));
+
+  let bloom: Uint32Array | null = null;
+  let promptLines: Set<string> | null = null;
+  if (canonCount >= PREFILTER_MIN_ENTRIES) {
+    bloom = new Uint32Array(8192); // 262,144 bits (mask 0x3ffff)
+    const limit = all.length - 2;
+    for (let i = 0; i < limit; i++) {
+      const h = ((all.charCodeAt(i) * 31 + all.charCodeAt(i + 1)) * 31 + all.charCodeAt(i + 2)) & 0x3ffff;
+      bloom[h >>> 5]! |= 1 << (h & 31);
+    }
+    promptLines = new Set<string>();
+    const split = all.split('\n');
+    for (let i = 0; i < split.length; i++) {
+      const trimmed = split[i]!.trim();
+      if (trimmed.length >= HELD_MIN_LINE) promptLines.add(trimmed);
+    }
+  }
+
+  const out: string[] = [];
+  for (let i = 0; i < prepared.length; i++) {
+    const entry = prepared[i]!;
+    if (promptLines) {
+      if (promptLines.has(entry.whole) || (bloomHasProbes(bloom!, entry.h0, entry.h1, entry.h2) && all.includes(entry.whole))) {
+        out.push(entry.key);
+        continue;
+      }
+    } else if (all.includes(entry.whole)) {
+      out.push(entry.key);
+      continue;
+    }
+    const lines = entry.lines;
+    if (lines.length < 2) continue;
+    const threshold = HELD_SHARE * lines.length;
+    let hits = 0;
+    for (let j = 0; j < lines.length; j++) {
+      const line = lines[j]!;
+      const matched = promptLines
+        ? (promptLines.has(line.text) || (bloomHasProbes(bloom!, line.h0, line.h1, line.h2) && all.includes(line.text)))
+        : all.includes(line.text);
+      if (matched) {
+        hits++;
+        if (hits >= threshold) {
+          out.push(entry.key);
+          break;
+        }
+      }
+      if (hits + (lines.length - 1 - j) < threshold) break;
+    }
+  }
+  return out;
+}
 
 /**
  * The canon keys whose text the outgoing prompt holds (the host sent them; an entry it activated, H19). The host puts
@@ -130,23 +292,7 @@ const HELD_SHARE = 0.8;
  * HELD_MIN_LINE characters and no other macro; a text needs two such lines).
  */
 export function heldKeys(canon: CanonText[], prompt: PromptMessage[]): string[] {
-  // A multipart message's text parts count too (the same reading as `contentText`, kept here so the bundle's module
-  // order stays as it was).
-  const textOf = (content: unknown): string => (typeof content === 'string' ? content
-    : Array.isArray(content) ? content.filter(isTextPart).map((part) => part.text).join('\n') : '');
-  const all = normalizeText(prompt.map((m) => textOf(m?.content)).join('\n'));
-  const character = canon.find((c) => c.key === 'card:name')?.text.trim();
-  const persona = canon.find((c) => c.key === 'persona')?.metadata.name;
-  const user = typeof persona === 'string' && persona.trim() ? persona.trim() : undefined;
-  const named = (value: string) =>
-    value.replace(NAME_MACRO, (m, which: string) => (which.toLowerCase() === 'user' ? user : character) ?? m);
-  return canon.filter((c) => {
-    if (c.key === 'card:name') return false;
-    const whole = normalizeText(named(c.text)).trim();
-    if (all.includes(whole)) return true;
-    const lines = whole.split('\n').map((l) => l.trim()).filter((l) => l.length >= HELD_MIN_LINE && !l.includes('{{'));
-    return lines.length >= 2 && lines.filter((l) => all.includes(l)).length >= HELD_SHARE * lines.length;
-  }).map((c) => c.key);
+  return heldKeysPrepared(prepareHeldCanon(canon), prompt, canon.length);
 }
 
 export interface CanonEntry {
