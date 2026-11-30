@@ -295,6 +295,30 @@ def router(ctx: AppContext) -> APIRouter:
             return preview_of(conn, conv_id, head_of(conn, conv_id), "split", entity_type=body.entity_type,
                               name=body.item, other=body.other)
 
+    def resolve_turn_anchor(conn, head: UUID, turn: int) -> str | None:
+        """Last eligible head message at `turn` for `fact_add` when anchored by turn instead of message id (PHASE-77)."""
+        row = conn.execute(
+            """
+            SELECT so.host_logical_id
+            FROM active_membership am
+            JOIN source_revision sr ON sr.id = am.source_revision_id
+            JOIN source_object so ON so.id = sr.source_object_id
+            WHERE am.commit_id = %s AND am.turn = %s
+              AND am.position > (
+                  SELECT coalesce(max(am2.position), -1)
+                  FROM active_membership am2
+                  JOIN source_revision sr2 ON sr2.id = am2.source_revision_id
+                  WHERE am2.commit_id = %s AND sr2.metadata->>'disabled' = 'allBefore'
+              )
+              AND coalesce(sr.metadata->>'disabled', '') NOT IN ('true', 'allBefore')
+              AND coalesce(sr.metadata->>'isComment', '') <> 'true'
+            ORDER BY am.position DESC
+            LIMIT 1
+            """,
+            (head, turn, head),
+        ).fetchone()
+        return str(row["host_logical_id"]) if row is not None else None
+
     @r.post("/v1/conversations/{conv_id}/repairs", dependencies=[Depends(auth)])
     def add_repair(conv_id: UUID, body: RepairRequest, request: Request):
         """The owner repairs one item of this chat's memory (ADR 0044): `item` is the id the Inspector shows for a
@@ -308,6 +332,11 @@ def router(ctx: AppContext) -> APIRouter:
             head = conv["head_commit_id"]
             if body.lock and body.kind != "fact_correct":
                 raise HTTPException(status_code=422, detail="only a correction is locked with it")
+            if body.kind == "fact_add" and not body.item and body.turn is not None:
+                anchor_msg = resolve_turn_anchor(conn, head, body.turn)
+                if anchor_msg is None:
+                    raise HTTPException(status_code=422, detail=f"no message at turn {body.turn} in this chat now")
+                body = body.model_copy(update={"item": anchor_msg})
             view = repair_view(conn, conv, head, {body.kind}, [body.item] if body.kind == "fact_add" else [])
             if body.kind == "entity_exclude":
                 host_character(conn, conv_id, view, body.entity_type, body.item)
@@ -442,19 +471,31 @@ def router(ctx: AppContext) -> APIRouter:
             if conv is None or conv["head_commit_id"] is None:
                 raise HTTPException(status_code=404, detail="conversation not found")
             head = conv["head_commit_id"]
-            view = repair_view(conn, conv, head, {i.kind for i in body.items},
-                               [i.item for i in body.items if i.kind == "fact_add"])
+            resolved_items: list[tuple[RepairRequest, str | None]] = []
+            for i in body.items:
+                if i.kind == "fact_add" and not i.item and i.turn is not None:
+                    anchor_msg = resolve_turn_anchor(conn, head, i.turn)
+                    if anchor_msg is None:
+                        resolved_items.append((i, f"no message at turn {i.turn} in this chat now"))
+                    else:
+                        resolved_items.append((i.model_copy(update={"item": anchor_msg}), None))
+                else:
+                    resolved_items.append((i, None))
+            view = repair_view(conn, conv, head, {i.kind for i, _ in resolved_items},
+                               [i.item for i, err in resolved_items if i.kind == "fact_add" and err is None])
             plan: list[dict[str, Any]] = []
             planned: list[tuple[RepairRequest, dict, dict]] = []
             seen: set[tuple] = set()
             seen_notes: set[str] = set()
-            for n, item in enumerate(body.items):
+            for n, (item, resolve_err) in enumerate(resolved_items):
                 entry: dict[str, Any] = {"index": n, "kind": item.kind, "item": item.item}
                 key = (item.kind, item.item, item.outcome, item.character, item.new_subject, item.new_object, item.new_value,
                        item.turn, item.new_because, item.hidden, item.attention,
                        item.fact.model_dump_json() if item.fact else None,
                        item.note if item.kind == "entity_note" else None)
-                if item.kind in PREVIEWED or item.lock:
+                if resolve_err is not None:
+                    entry["error"] = resolve_err
+                elif item.kind in PREVIEWED or item.lock:
                     entry["error"] = "this repair is made one at a time, from its preview"
                 elif key in seen:
                     entry["error"] = "the same repair twice"

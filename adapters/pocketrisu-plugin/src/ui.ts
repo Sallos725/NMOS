@@ -3,6 +3,7 @@
 // together; status rules have a separate explicit card-bound Apply (PHASE-39 amendment 2).
 
 import { budgetAdvice } from './budget';
+import { PLUGIN_BUILD } from './build';
 import type { StatusInfo } from './core';
 import { deadlineAdvice, formatMs } from './deadline';
 import { DEFAULT_RESERVED_TOKENS } from './form';
@@ -25,6 +26,7 @@ import { createRepairsController } from './ui-repairs';
 import { buildExportCard, buildRestoreCard, exportTo } from './ui-restore';
 import { createSettingsController } from './ui-settings';
 import { CSS } from './ui-styles';
+import { createTracesController } from './ui-traces';
 
 export type { HudControl, PanelDeps, Tab };
 export { archiveName, repairIcon, repairTone };
@@ -82,8 +84,10 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
   let hubConversation: string | null = null; // the chat the hub is about (PHASE-52), from its answer
   let activePrimary: PrimaryTab = 'home';
   let activeMemSub: MemorySub = 'story';
+  let activeDiagMode: 'traces' | 'working' | 'calls' | 'raw' = 'working';
   let activeChatId: string | null = null;
   let hostConversationId: string | null = null;
+  let unlockedChatId: string | null = null;
   let activeChatName = '';
   let attentionCount = 0;
   let lastMeta: HubMeta | null = null;
@@ -135,6 +139,7 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
 
   // --- feature module controllers -------------------------------------------------------------
   const notes = createNotesController({ deps, lang, L, notesCard });
+  const traces = createTracesController({ deps, lang, L, container: inspectorBody });
 
   const repairs = createRepairsController({
     deps, lang, L, preview, actionMsg, factAddCard, linkCard, noteCard, pinCard,
@@ -209,10 +214,12 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
         if (activeChatId && removed.has(activeChatId)) {
           activeChatId = null;
           activeChatName = '';
+          unlockedChatId = null;
           updateChatLabel();
         }
         if (hubConversation && removed.has(hubConversation)) hubConversation = null;
         if (hostConversationId && removed.has(hostConversationId)) hostConversationId = null;
+        if (unlockedChatId && removed.has(unlockedChatId)) unlockedChatId = null;
         visited.length = 0;
       },
     }),
@@ -230,6 +237,7 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
   }
 
   async function showInspector(path = inspectorPath, at?: Place): Promise<void> {
+    traces.cancel();
     const load = ++loads;
     const again = path === shownPath; // a refresh keeps the reader's place and open sections
     const keep = at ?? (again ? inspector.place() : undefined);
@@ -238,6 +246,7 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
     const conversation = inspectorConversation(path);
     if (conversation) {
       hubConversation = conversation;
+      if (conversation !== activeChatId) unlockedChatId = null;
       activeChatId = conversation;
     }
     if (conversation !== actionConversation) {
@@ -386,6 +395,7 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
   let onDocClick: ((e: MouseEvent) => void) | null = null;
   let onDocKey: ((e: KeyboardEvent) => void) | null = null;
   function cleanupPanel(): void {
+    traces.cancel();
     chatCards.cleanup();
     notes.clearTimer();
     settings.clearModalCancel();
@@ -395,6 +405,7 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
     inspector.resetTabCtrl();
     knownChats = [];
     lastMeta = null;
+    unlockedChatId = null;
   }
   function shut(): void {
     cleanupPanel();
@@ -498,6 +509,7 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
     if (!meta) return;
     lastMeta = meta;
     if (meta.conv) {
+      if (meta.conv.id !== activeChatId) unlockedChatId = null;
       activeChatId = meta.conv.id;
       activeChatName = meta.conv.name;
       updateChatLabel();
@@ -559,6 +571,7 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
   }
 
   async function switchActiveChat(chat: HubChatItem): Promise<void> {
+    if (chat.id !== activeChatId) unlockedChatId = null;
     activeChatId = chat.id;
     hubConversation = chat.id;
     activeChatName = chat.name;
@@ -569,7 +582,8 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
       inspectorPath = base;
       void showInspector(base);
     } else if (activePrimary === 'memory') {
-      openMemorySub(activeMemSub, false);
+      if (activeMemSub === 'diag' && activeDiagMode === 'traces') openDiag('traces');
+      else openMemorySub(activeMemSub, false);
     } else if (activePrimary === 'notes') {
       notes.resetFor();
       openNotesStudio(chat.id);
@@ -582,6 +596,7 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
     if (!hostConversationId || !activeChatId || activeChatId === hostConversationId) return null;
     const back = el('button', { class: 'primary mini', text: L('home.back_host') });
     back.addEventListener('click', () => {
+      unlockedChatId = null;
       activeChatId = hostConversationId;
       hubConversation = hostConversationId;
       const found = knownChats.find((c) => c.id === hostConversationId);
@@ -597,8 +612,10 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
       back);
   }
 
-  function openDiag(mode: 'working' | 'calls' | 'raw'): void {
+  function openDiag(mode: 'traces' | 'working' | 'calls' | 'raw'): void {
     const cid = activeChatId ?? hubConversation;
+    activeDiagMode = mode;
+    traces.cancel();
     notesStudioView.style.display = 'none';
     settingsView.style.display = 'none';
     statusView.style.display = 'none';
@@ -615,6 +632,23 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
     if (!cid) {
       inspbar.style.display = 'none';
       inspectorBody.replaceChildren(el('div', { class: 'card muted', text: L('mem.no_chat') }));
+      return;
+    }
+    if (mode === 'traces') {
+      loads += 1;
+      shownPath = null;
+      inspectorPath = `/v1/conversations/${cid}/traces`;
+      inspbar.style.display = 'none';
+      chatCards.actions.style.display = 'none';
+      factAddCard.style.display = 'none';
+      notesCard.style.display = 'none';
+      linkCard.style.display = 'none';
+      noteCard.style.display = 'none';
+      pinCard.style.display = 'none';
+      modeCard.style.display = 'none';
+      statusCard.style.display = 'none';
+      inspectorAddress.textContent = '';
+      void traces.show(cid);
       return;
     }
     go(mode === 'raw' ? `/v1/inspector/c/${cid}` : `/v1/views/c/${cid}/working`);
@@ -671,6 +705,32 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
       if (s.insecure) {
         items.unshift(el('div', { class: 'adv-card err' }, el('div', {}, el('b', { class: 'err', text: L('status.insecure') }))));
       }
+      if (s.connected && s.pluginExpected && s.pluginExpected !== PLUGIN_BUILD) {
+        const get = el('button', { type: 'button', class: 'mini primary', text: L('status.plugin_file') });
+        const got = el('div', { class: 'msg' });
+        get.addEventListener('click', async () => {
+          get.disabled = true;
+          try {
+            await deps.download('/v1/plugin/nmos-pocketrisu.js', 'nmos-pocketrisu.js');
+            say(got, L('status.plugin_saved', { name: 'nmos-pocketrisu.js' }), 'ok');
+          } catch (error) {
+            say(got, errorText(lang, error), 'err');
+          } finally {
+            get.disabled = false;
+          }
+        });
+        items.unshift(el('div', { class: 'adv-card plugin-mismatch' },
+          el('div', {},
+            el('b', { class: 'warn', text: L('status.plugin_mismatch', { mine: PLUGIN_BUILD, theirs: s.pluginExpected }) }),
+            got),
+          get));
+      }
+      if (s.connected && (s.policy || s.normalizer)) {
+        const engineText = [s.policy, s.normalizer].filter(Boolean).join(' · ');
+        items.push(el('div', { class: 'engine-row' },
+          el('span', { class: 'engine-badge', title: L('home.engine_badge') },
+            icon('cpu', 13), el('span', { text: engineText }))));
+      }
       const advice = deadlineAdvice(s.last);
       if (advice) {
         const open = el('button', { class: 'mini', text: L('deadline.open_settings') });
@@ -720,8 +780,9 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
     });
   }
 
-  function renderMemSubBar(sub: MemorySub, diagMode: 'working' | 'calls' | 'raw' = 'working'): void {
+  function renderMemSubBar(sub: MemorySub, diagMode: 'traces' | 'working' | 'calls' | 'raw' = 'working'): void {
     activeMemSub = sub;
+    if (sub === 'diag') activeDiagMode = diagMode;
     const defs: { key: MemorySub; label: StringKey; ic: IconName; hide?: boolean }[] = [
       { key: 'story', label: 'mem.story', ic: 'book' },
       { key: 'explore', label: 'mem.explore', ic: 'search' },
@@ -746,13 +807,15 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
       el('p', { class: 'mem-subtext', text: L(`mem.${sub}_sub` as StringKey) }));
     if (sub === 'diag') {
       const cid = activeChatId ?? hubConversation;
-      const bWork = el('button', { class: diagMode === 'working' ? 'on' : '', text: L('mem.diag_working') });
-      const bCalls = el('button', { class: diagMode === 'calls' ? 'on' : '', text: L('mem.diag_calls') });
-      const bRaw = el('button', { class: diagMode === 'raw' ? 'on' : '', text: L('mem.diag_raw') });
-      bWork.addEventListener('click', () => { if (cid) go(`/v1/views/c/${cid}/working`); });
-      bCalls.addEventListener('click', () => go('/v1/inspector/calls'));
-      bRaw.addEventListener('click', () => { if (cid) go(`/v1/inspector/c/${cid}`); });
-      subHead.append(el('div', { class: 'diag-toggle' }, bWork, bCalls, bRaw));
+      const bXray = el('button', { class: diagMode === 'traces' ? 'on' : '', 'data-diag': 'traces', text: L('mem.diag_xray') });
+      const bWork = el('button', { class: diagMode === 'working' ? 'on' : '', 'data-diag': 'working', text: L('mem.diag_working') });
+      const bCalls = el('button', { class: diagMode === 'calls' ? 'on' : '', 'data-diag': 'calls', text: L('mem.diag_calls') });
+      const bRaw = el('button', { class: diagMode === 'raw' ? 'on' : '', 'data-diag': 'raw', text: L('mem.diag_raw') });
+      bXray.addEventListener('click', () => openDiag('traces'));
+      bWork.addEventListener('click', () => { if (cid) openDiag('working'); });
+      bCalls.addEventListener('click', () => openDiag('calls'));
+      bRaw.addEventListener('click', () => { if (cid) openDiag('raw'); });
+      subHead.append(el('div', { class: 'diag-toggle' }, bXray, bWork, bCalls, bRaw));
     }
     memSubBar.replaceChildren(tabsRow, subHead);
   }
@@ -790,6 +853,7 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
   }
 
   function openNotesStudio(conversation: string | null): void {
+    traces.cancel();
     const cid = conversation ?? activeChatId ?? hubConversation;
     inspectorView.style.display = 'none';
     settingsView.style.display = 'none';
@@ -970,6 +1034,7 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
   }
 
   function select(next: Tab): void {
+    if (next !== 'inspector') traces.cancel();
     shown = next;
     notesStudioView.style.display = 'none';
     if (viewsOn && next === 'settings') {
@@ -1021,7 +1086,7 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
     select('inspector');
   }
 
-  /** This chat's tools in one place (PHASE-52 D6, PHASE-59 D5): ON/OFF switch, memory mode, status windows, and risk-badged maintenance. */
+  /** This chat's tools in one place (PHASE-52 D6, PHASE-59 D5, PHASE-77 scope lock): ON/OFF switch, memory mode, status windows, and risk-badged maintenance. */
   function showChatPage(): void {
     const cid = activeChatId ?? hubConversation;
     if (!cid) {
@@ -1031,6 +1096,7 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
     actionConversation = cid;
     chatCards.disarm();
     const other = otherChatBanner();
+    const isOther = Boolean(other);
     const switchSlot = el('div');
     if (!other) {
       void deps.status().then((s) => chatCards.chatCard(s.enabled, s.connected, () => {
@@ -1042,11 +1108,83 @@ async function render(deps: PanelDeps, lang: Lang, tab: Tab, initialTarget?: Pan
     const maintCard = chatCards.buildMaintenanceCard(cid);
     const pinsCard = el('div', { class: 'card' }, el('h2', { text: L('pins.title') }), el('p', { class: 'sub', text: L('pin.sub') }));
     const carryCard = el('div', { class: 'card', style: 'display:none' });
-    chatPage.replaceChildren(...(other ? [other] : [switchSlot]), modeCard, statusCard, pinsCard, carryCard, maintCard);
-    void carryPins.showPins(cid, pinsCard);
-    void carryPins.showCarry(cid, carryCard);
-    void chatCards.showMode(cid, loads);
-    void chatCards.showStatusWindows(cid, loads);
+    const cardsWrap = el('div', { class: 'chat-cards-wrap' }, modeCard, statusCard, pinsCard, carryCard, maintCard);
+
+    type LockableCtrl = HTMLButtonElement | HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
+    const applyScopeLock = (locked: boolean) => {
+      cardsWrap.classList.toggle('scope-locked', locked);
+      if (locked) cardsWrap.setAttribute('inert', '');
+      else cardsWrap.removeAttribute('inert');
+      const ctrls = cardsWrap.querySelectorAll<LockableCtrl>('button, input, select, textarea');
+      for (const ctrl of Array.from(ctrls)) {
+        if (locked) {
+          if (!ctrl.disabled) {
+            ctrl.disabled = true;
+            ctrl.dataset.scopeDisabled = '1';
+          }
+        } else if (ctrl.dataset.scopeDisabled === '1') {
+          ctrl.disabled = false;
+          delete ctrl.dataset.scopeDisabled;
+        }
+      }
+    };
+    const blockWhenLocked = (e: Event) => {
+      if (!cardsWrap.classList.contains('scope-locked')) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    };
+    for (const ev of ['click', 'change', 'input', 'submit'] as const) {
+      cardsWrap.addEventListener(ev, blockWhenLocked, true);
+    }
+
+    const headerNodes: HTMLElement[] = [];
+    if (other) {
+      headerNodes.push(other);
+      const chatLabel = activeChatName || cid.slice(0, 8);
+      const lockNotice = el('div', { class: 'scope-lock' });
+      const renderLockBanner = () => {
+        const locked = unlockedChatId !== cid;
+        lockNotice.className = `scope-lock ${locked ? 'locked' : 'unlocked'}`;
+        const toggleBtn = el('button', {
+          type: 'button',
+          class: locked ? 'mini primary scope-lock-btn' : 'mini scope-lock-btn',
+          text: L(locked ? 'chat.scope_unlock' : 'chat.scope_relock'),
+        });
+        toggleBtn.addEventListener('click', () => {
+          unlockedChatId = locked ? cid : null;
+          renderLockBanner();
+        });
+        if (locked) {
+          lockNotice.replaceChildren(
+            el('div', { class: 'scope-lock-body' },
+              el('div', { class: 'scope-lock-title' }, icon('lock', 14), el('b', { text: L('chat.scope_locked_title', { name: chatLabel }) })),
+              el('div', { class: 'chat-strip-sub', text: L('chat.scope_locked_sub') })),
+            toggleBtn);
+        } else {
+          lockNotice.replaceChildren(
+            el('div', { class: 'scope-lock-body' },
+              el('div', { class: 'chat-strip-sub', text: L('chat.scope_unlocked', { name: chatLabel }) })),
+            toggleBtn);
+        }
+        applyScopeLock(locked);
+      };
+      renderLockBanner();
+      headerNodes.push(lockNotice);
+    } else {
+      applyScopeLock(false);
+      headerNodes.push(switchSlot);
+    }
+
+    chatPage.replaceChildren(...headerNodes, cardsWrap);
+    const syncLateLock = () => {
+      if (isOther && cardsWrap.isConnected && actionConversation === cid) {
+        applyScopeLock(unlockedChatId !== cid);
+      }
+    };
+    void carryPins.showPins(cid, pinsCard).finally(syncLateLock);
+    void carryPins.showCarry(cid, carryCard).finally(syncLateLock);
+    void chatCards.showMode(cid, loads).finally(syncLateLock);
+    void chatCards.showStatusWindows(cid, loads).finally(syncLateLock);
   }
 
   /** The hub for the chat open in the host (PHASE-52/59): or an explicit chat picked in the top switcher. */

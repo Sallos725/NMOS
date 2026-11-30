@@ -48,6 +48,20 @@ export interface InspectorHelpers {
 export function createInspectorHelpers(ctx: InspectorHelpersContext): InspectorHelpers {
   const { deps, lang, L, root, inspectorBody, factAddCard, repairs } = ctx;
   let inspectorTabCtrl: InspectorTabCtrl | null = null;
+  interface ExploreFilterState {
+    activeCat: string;
+    query: string;
+    selectedWho: string;
+    includeCanon: boolean;
+  }
+  const exploreState = new Map<string, ExploreFilterState>();
+  let exploreSearchTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearExploreTimer = () => {
+    if (exploreSearchTimer !== null) {
+      clearTimeout(exploreSearchTimer);
+      exploreSearchTimer = null;
+    }
+  };
 
   function place(): Place {
     const open = Array.from(inspectorBody.querySelectorAll<HTMLDetailsElement>('details[id]')).filter((d) => d.open);
@@ -136,6 +150,7 @@ export function createInspectorHelpers(ctx: InspectorHelpersContext): InspectorH
   /** Adapt a page to the panel: times in the viewer's zone, the character links as a drop-down. */
   function enhance(page: DocumentFragment): void {
     const inspectorPath = ctx.getInspectorPath();
+    clearExploreTimer();
     repairs.resetClosers();
     inspectorTabCtrl = null;
     // The chat list's search box (PHASE-52 D7): the sidecar marks where; the sanitizer keeps no input of its own.
@@ -219,33 +234,46 @@ export function createInspectorHelpers(ctx: InspectorHelpersContext): InspectorH
         }
       }
     }
-    // PHASE-69 S1: Memory Explorer interactive toolbar (category pills, search, character dropdown, canon toggle, +Add fact).
+    // PHASE-69 S1 + PHASE-77: Memory Explorer interactive toolbar (persistent filters, cached haystack, adaptive debounce).
     if (inspectorPath.includes('/explore')) {
       const slot = page.querySelector<HTMLElement>('.v-exp-toolbar-slot');
       const cards = Array.from(page.querySelectorAll<HTMLElement>('.v-exp-card'));
       const sections = Array.from(page.querySelectorAll<HTMLElement>('.v-sec[data-cat]'));
       if (slot) {
         const CATS = ['facts', 'pairs', 'threads', 'epistemic', 'items', 'entities', 'canon'] as const;
+        const DEBOUNCE_CARD_THRESHOLD = 40;
+        const DEBOUNCE_MS = 140;
+        const convId = inspectorConversation(inspectorPath);
         const whoCounts = new Map<string, number>();
+        const cardHaystack = new WeakMap<HTMLElement, string>();
+        const cardWho = new WeakMap<HTMLElement, Set<string>>();
         let canonCount = 0;
         let nonCanonStoryCount = 0;
         for (const c of cards) {
+          cardHaystack.set(c, (c.textContent ?? '').toLowerCase());
           const isCanon = c.getAttribute('data-canon') === '1';
           if (isCanon) canonCount += 1;
           else if (['facts', 'pairs', 'items'].includes(c.getAttribute('data-cat') ?? '')) nonCanonStoryCount += 1;
           const rawWho = c.getAttribute('data-who') ?? '';
+          const whoSet = new Set<string>();
           for (const w of rawWho.split('|')) {
             const name = w.trim();
-            if (name) whoCounts.set(name, (whoCounts.get(name) ?? 0) + 1);
+            if (name) {
+              whoSet.add(name);
+              whoCounts.set(name, (whoCounts.get(name) ?? 0) + 1);
+            }
           }
+          cardWho.set(c, whoSet);
         }
-        let activeCat = 'all';
-        let includeCanon = canonCount > 0 && nonCanonStoryCount === 0;
+        const presentCats = CATS.filter((k) => cards.some((c) => c.getAttribute('data-cat') === k));
+        const saved = convId ? exploreState.get(convId) : undefined;
+        let activeCat = saved && (saved.activeCat === 'all' || (presentCats as readonly string[]).includes(saved.activeCat))
+          ? saved.activeCat : 'all';
+        let includeCanon = saved ? saved.includeCanon : (canonCount > 0 && nonCanonStoryCount === 0);
         const catBtns = new Map<string, HTMLButtonElement>();
         const chipsRow = el('div', { class: 'filter-chips' });
-        const presentCats = CATS.filter((k) => cards.some((c) => c.getAttribute('data-cat') === k));
         for (const k of ['all', ...presentCats] as const) {
-          const btn = el('button', { type: 'button', class: `filter-chip${k === 'all' ? ' on' : ''}`,
+          const btn = el('button', { type: 'button', class: `filter-chip${k === activeCat ? ' on' : ''}`,
             'data-exp-cat': k, text: L(`exp.cat_${k}` as StringKey) });
           btn.addEventListener('click', () => {
             activeCat = k;
@@ -257,6 +285,7 @@ export function createInspectorHelpers(ctx: InspectorHelpersContext): InspectorH
           chipsRow.append(btn);
         }
         const searchInput = el('input', { type: 'search', placeholder: L('exp.search'), 'aria-label': L('exp.search') });
+        if (saved?.query) searchInput.value = saved.query;
         const controls = el('div', { class: 'exp-controls' }, searchInput);
         const whoNames = Array.from(whoCounts.entries())
           .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
@@ -266,6 +295,7 @@ export function createInspectorHelpers(ctx: InspectorHelpersContext): InspectorH
           whoSelect = el('select', { class: 'exp-who', 'aria-label': L('exp.who_label') },
             el('option', { value: '', text: L('exp.who_all') }),
             ...whoNames.map((name) => el('option', { value: name, text: name })));
+          if (saved?.selectedWho && whoNames.includes(saved.selectedWho)) whoSelect.value = saved.selectedWho;
           whoSelect.addEventListener('change', () => applyExploreFilter());
           controls.append(whoSelect);
         }
@@ -280,7 +310,6 @@ export function createInspectorHelpers(ctx: InspectorHelpersContext): InspectorH
           });
           controls.append(canonBtn);
         }
-        const convId = inspectorConversation(inspectorPath);
         if (convId) {
           const addBtn = el('button', { type: 'button', class: 'primary mini exp-add', text: L('exp.add_fact') });
           addBtn.addEventListener('click', () => {
@@ -299,16 +328,20 @@ export function createInspectorHelpers(ctx: InspectorHelpersContext): InspectorH
         slot.replaceChildren(toolbar, emptyNote);
 
         const applyExploreFilter = () => {
+          clearExploreTimer();
           const q = searchInput.value.trim().toLowerCase();
           const selectedWho = whoSelect?.value ?? '';
+          if (convId) {
+            exploreState.set(convId, { activeCat, query: searchInput.value, selectedWho, includeCanon });
+          }
           const perCat = new Map<string, number>();
           let totalMatchingAll = 0;
           let visibleTotal = 0;
           for (const card of cards) {
             const cat = card.getAttribute('data-cat') ?? '';
             const isCanon = card.getAttribute('data-canon') === '1';
-            const whoOk = !selectedWho || (card.getAttribute('data-who') ?? '').split('|').includes(selectedWho);
-            const textOk = !q || (card.textContent ?? '').toLowerCase().includes(q);
+            const whoOk = !selectedWho || (cardWho.get(card)?.has(selectedWho) ?? false);
+            const textOk = !q || (cardHaystack.get(card) ?? '').includes(q);
             const canonOkForAll = includeCanon || !isCanon;
             if (whoOk && textOk && (cat === 'canon' || canonOkForAll)) {
               perCat.set(cat, (perCat.get(cat) ?? 0) + 1);
@@ -336,7 +369,20 @@ export function createInspectorHelpers(ctx: InspectorHelpersContext): InspectorH
           }
           emptyNote.style.display = cards.length > 0 && visibleTotal === 0 ? '' : 'none';
         };
-        searchInput.addEventListener('input', applyExploreFilter);
+        searchInput.addEventListener('input', () => {
+          if (cards.length < DEBOUNCE_CARD_THRESHOLD || searchInput.value.trim() === '') {
+            applyExploreFilter();
+            return;
+          }
+          clearExploreTimer();
+          exploreSearchTimer = setTimeout(() => {
+            exploreSearchTimer = null;
+            applyExploreFilter();
+          }, DEBOUNCE_MS);
+        });
+        searchInput.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') applyExploreFilter();
+        });
         applyExploreFilter();
       }
     }
@@ -513,6 +559,9 @@ export function createInspectorHelpers(ctx: InspectorHelpersContext): InspectorH
     showMark,
     focusTab: (sectionId) => inspectorTabCtrl?.focus(sectionId) ?? false,
     selectTabSection: (sectionId) => inspectorTabCtrl?.selectSection(sectionId) ?? false,
-    resetTabCtrl: () => { inspectorTabCtrl = null; },
+    resetTabCtrl: () => {
+      clearExploreTimer();
+      inspectorTabCtrl = null;
+    },
   };
 }

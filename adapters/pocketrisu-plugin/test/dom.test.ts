@@ -643,8 +643,8 @@ describe('panel', () => {
             : (language === 'en' ? 'only if needed' : '필요할 때만 입력'));
           expect(wait.previousElementSibling!.textContent).toBe(language === 'en' ? 'Reranker wait (ms)' : '재정렬 대기(ms)');
           expect([wait.type, wait.min, wait.max, wait.value]).toEqual(['number', '50', '5000', configured ? '800' : '600']);
-          // no test action, no format control
-          expect(card.querySelectorAll('button')).toHaveLength(0);
+          // PHASE-77 adds the Reranker Test button; still no format <select> control
+          expect(card.querySelectorAll('button')).toHaveLength(1);
           expect(card.querySelectorAll('select')).toHaveLength(0);
           panel.remove();
         }

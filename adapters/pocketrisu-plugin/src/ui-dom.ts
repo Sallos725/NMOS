@@ -62,7 +62,7 @@ export interface ServerConfig {
   rerank?: { url: string; model: string; timeout_ms: number; format: string; key_set: boolean; configured: boolean;
     note?: string };
   recall: { threshold: number; vector_min_sim: number; embed_timeout_ms?: number; top_k: number; facts_limit: number;
-    pin_at_mentions?: boolean };
+    pin_at_mentions?: boolean; packet_policy?: string };
   /** `on_output` (PHASE-67) only from a sidecar that has the switch. */
   extraction: { backfill: number; summaries?: boolean; canon_facts?: boolean; on_output?: boolean };
   parsers: { rules: unknown; source: string; active_rules: number; errors: string[];

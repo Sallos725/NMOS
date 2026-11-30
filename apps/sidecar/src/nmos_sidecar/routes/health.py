@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 
 from ..extraction import worker_status
-from .. import __version__, calls as model_calls, plugin
+from .. import __version__, calls as model_calls, normtext, plugin
 
 from .. import api
 from ._ctx import AppContext
@@ -39,6 +39,8 @@ def router(ctx: AppContext) -> APIRouter:
                 "worker": {"llm_concurrency": max(1, s.settings.worker_concurrency),
                            "embed_concurrency": max(1, s.settings.worker_embed_concurrency)},
                 "rerank": {"configured": s.recall.reranker is not None},  # PHASE-60 S5: never its URL or key
+                "policy": s.recall.policy,
+                "normalizer": normtext.active(),
                 "plugin": {"expected": plugin.expected(), "seen": plugins.recent()},
                 "install": settings.install or None}
 

@@ -443,63 +443,381 @@ def t(lang: str, key: str, **kw: Any) -> str:
 
 
 # The browser page places the timeline's marks itself; in the panel, `placeMarks` does (it runs no page script).
-PLACE = ("document.querySelectorAll('[data-l]').forEach(function(m){var l=Number(m.getAttribute('data-l'));"
-         "if(l>=0&&l<=100)m.style.left=l+'%';var w=m.getAttribute('data-w');"
-         "if(w!==null&&Number(w)>=0&&Number(w)<=100)m.style.width='calc('+Number(w)+'% - 2px)';});"
-         "document.querySelectorAll('.v-filter').forEach(function(f){var i=document.createElement('input');i.type='search';"
-         "f.appendChild(i);i.addEventListener('input',function(){var q=i.value.toLowerCase();"
-         "document.querySelectorAll('.v-chat').forEach(function(r){r.style.display="
-         "r.textContent.toLowerCase().indexOf(q)<0?'none':'';});});});"
-         "(function(){"
-         "var topBtn=document.querySelector('.nm-top');"
-         "if(topBtn){"
-         "var syncTop=function(){topBtn.classList.toggle('show',window.scrollY>280);};"
-         "window.addEventListener('scroll',syncTop,{passive:true});"
-         "topBtn.addEventListener('click',function(){window.scrollTo({top:0,behavior:'smooth'});});"
-         "syncTop();}"
-         "var slot=document.querySelector('.v-explore .v-exp-toolbar-slot');"
-         "var main=document.querySelector('.vb-main');"
-         "if(!slot)return;"
-         "var secs=Array.prototype.slice.call(document.querySelectorAll('.v-explore .v-sec[data-cat]'));"
-         "var cards=Array.prototype.slice.call(document.querySelectorAll('.v-explore .v-exp-card'));"
-         "if(!secs.length)return;"
-         "var bar=document.createElement('div');bar.className='vb-exp-bar';"
-         "var chips=document.createElement('div');chips.className='vb-exp-chips';"
-         "var allLbl=(main&&main.getAttribute('data-all-cat'))||'All';"
-         "var searchPh=(main&&main.getAttribute('data-search'))||'Search...';"
-         "var active='all';var btns=[];"
-         "function addBtn(cat,label){"
-         "var b=document.createElement('button');b.type='button';b.className='vb-chip'+(cat==='all'?' on':'');"
-         "b.setAttribute('data-cat',cat);b.textContent=label;"
-         "b.addEventListener('click',function(){active=cat;btns.forEach(function(x){x.b.classList.toggle('on',x.cat===cat);});"
-         "apply();if(window.scrollY>220)window.scrollTo({top:0,behavior:'smooth'});});"
-         "btns.push({cat:cat,label:label,b:b});chips.appendChild(b);}"
-         "addBtn('all',allLbl);"
-         "secs.forEach(function(s){"
-         "var cat=s.getAttribute('data-cat')||'';"
-         "var h2=s.querySelector('.v-h2');"
-         "var lbl=h2&&h2.firstChild&&h2.firstChild.nodeType===3?h2.firstChild.textContent.trim():cat;"
-         "if(cards.some(function(c){return c.getAttribute('data-cat')===cat;}))addBtn(cat,lbl);});"
-         "var inp=document.createElement('input');inp.type='search';inp.className='vb-exp-search';"
-         "inp.placeholder=searchPh;inp.setAttribute('aria-label',searchPh);"
-         "function apply(){"
-         "var q=inp.value.trim().toLowerCase();var per={};var total=0;"
-         "cards.forEach(function(c){"
-         "var cat=c.getAttribute('data-cat')||'';"
-         "var ok=!q||(c.textContent||'').toLowerCase().indexOf(q)>=0;"
-         "if(ok){per[cat]=(per[cat]||0)+1;total+=1;}"
-         "c.style.display=(ok&&(active==='all'||cat===active))?'':'none';});"
-         "btns.forEach(function(x){var n=x.cat==='all'?total:(per[x.cat]||0);x.b.textContent=x.label+' ('+n+')';});"
-         "secs.forEach(function(s){"
-         "var cat=s.getAttribute('data-cat')||'';"
-         "var shown=cards.filter(function(c){return c.getAttribute('data-cat')===cat&&c.style.display!=='none';}).length;"
-         "var catOk=active==='all'||cat===active;"
-         "s.style.display=(catOk&&(shown>0||(!q&&active==='all'&&!cards.some(function(c){return c.getAttribute('data-cat')===cat;}))))?'':'none';"
-         "var badge=s.querySelector('.v-h2 .v-n');if(badge)badge.textContent=String(shown);});}"
-         "inp.addEventListener('input',apply);"
-         "bar.appendChild(chips);bar.appendChild(inp);"
-         "while(slot.firstChild)slot.removeChild(slot.firstChild);slot.appendChild(bar);"
-         "apply();})();")
+PLACE = (
+    "(function(){"
+    "function placeMarks(root){"
+    "root.querySelectorAll('[data-l]').forEach(function(m){var l=Number(m.getAttribute('data-l'));"
+    "if(l>=0&&l<=100)m.style.left=l+'%';var w=m.getAttribute('data-w');"
+    "if(w!==null&&Number(w)>=0&&Number(w)<=100)m.style.width='calc('+Number(w)+'% - 2px)';});"
+    "root.querySelectorAll('[data-fs]').forEach(function(m){var s=Number(m.getAttribute('data-fs'));"
+    "if(s>0&&s<=200)m.style.fontSize=s+'px';});"
+    "root.querySelectorAll('.v-filter').forEach(function(f){if(f.querySelector('input'))return;"
+    "var i=document.createElement('input');i.type='search';"
+    "f.appendChild(i);i.addEventListener('input',function(){var q=i.value.toLowerCase();"
+    "root.querySelectorAll('.v-chat').forEach(function(r){r.style.display="
+    "r.textContent.toLowerCase().indexOf(q)<0?'none':'';});});});"
+    "}"
+    "var topBtn=document.querySelector('.nm-top');"
+    "if(topBtn){"
+    "var syncTop=function(){topBtn.classList.toggle('show',window.scrollY>280);};"
+    "window.addEventListener('scroll',syncTop,{passive:true});"
+    "topBtn.addEventListener('click',function(){window.scrollTo({top:0,behavior:'smooth'});});"
+    "syncTop();}"
+    "function mountExplorer(root){"
+    "var slot=root.querySelector('.v-explore .v-exp-toolbar-slot');"
+    "var main=root.classList&&root.classList.contains('vb-main')?root:document.querySelector('.vb-main');"
+    "if(!slot)return;"
+    "var secs=Array.prototype.slice.call(root.querySelectorAll('.v-explore .v-sec[data-cat]'));"
+    "var cards=Array.prototype.slice.call(root.querySelectorAll('.v-explore .v-exp-card'));"
+    "if(!secs.length)return;"
+    "var bar=document.createElement('div');bar.className='vb-exp-bar';"
+    "var chips=document.createElement('div');chips.className='vb-exp-chips';"
+    "var allLbl=(main&&main.getAttribute('data-all-cat'))||'All';"
+    "var searchPh=(main&&main.getAttribute('data-search'))||'Search...';"
+    "var active='all';var btns=[];"
+    "function addBtn(cat,label){"
+    "var b=document.createElement('button');b.type='button';b.className='vb-chip'+(cat==='all'?' on':'');"
+    "b.setAttribute('data-cat',cat);b.textContent=label;"
+    "b.addEventListener('click',function(){active=cat;btns.forEach(function(x){x.b.classList.toggle('on',x.cat===cat);});"
+    "apply();if(window.scrollY>220)window.scrollTo({top:0,behavior:'smooth'});});"
+    "btns.push({cat:cat,label:label,b:b});chips.appendChild(b);}"
+    "addBtn('all',allLbl);"
+    "secs.forEach(function(s){"
+    "var cat=s.getAttribute('data-cat')||'';"
+    "var h2=s.querySelector('.v-h2');"
+    "var lbl=h2&&h2.firstChild&&h2.firstChild.nodeType===3?h2.firstChild.textContent.trim():cat;"
+    "if(cards.some(function(c){return c.getAttribute('data-cat')===cat;}))addBtn(cat,lbl);});"
+    "var inp=document.createElement('input');inp.type='search';inp.className='vb-exp-search';"
+    "inp.placeholder=searchPh;inp.setAttribute('aria-label',searchPh);"
+    "function apply(){"
+    "var q=inp.value.trim().toLowerCase();var per={};var total=0;"
+    "cards.forEach(function(c){"
+    "var cat=c.getAttribute('data-cat')||'';"
+    "var ok=!q||(c.textContent||'').toLowerCase().indexOf(q)>=0;"
+    "if(ok){per[cat]=(per[cat]||0)+1;total+=1;}"
+    "c.style.display=(ok&&(active==='all'||cat===active))?'':'none';});"
+    "btns.forEach(function(x){var n=x.cat==='all'?total:(per[x.cat]||0);x.b.textContent=x.label+' ('+n+')';});"
+    "secs.forEach(function(s){"
+    "var cat=s.getAttribute('data-cat')||'';"
+    "var shown=cards.filter(function(c){return c.getAttribute('data-cat')===cat&&c.style.display!=='none';}).length;"
+    "var catOk=active==='all'||cat===active;"
+    "s.style.display=(catOk&&(shown>0||(!q&&active==='all'&&!cards.some(function(c){return c.getAttribute('data-cat')===cat;}))))?'':'none';"
+    "var badge=s.querySelector('.v-h2 .v-n');if(badge)badge.textContent=String(shown);});}"
+    "var timer=0;"
+    "inp.addEventListener('input',function(){"
+    "if(timer){clearTimeout(timer);timer=0;}"
+    "if(!inp.value||cards.length<40){apply();return;}"
+    "timer=setTimeout(function(){timer=0;apply();},140);});"
+    "inp.addEventListener('keydown',function(ev){if(ev.key==='Enter'){if(timer){clearTimeout(timer);timer=0;}apply();}});"
+    "bar.appendChild(chips);bar.appendChild(inp);"
+    "while(slot.firstChild)slot.removeChild(slot.firstChild);slot.appendChild(bar);"
+    "apply();}"
+    "var sp=new URLSearchParams(location.search);"
+    "var authToken=sp.get('token')||'';"
+    "if(authToken){"
+    "sp.delete('token');"
+    "var cleanQs=sp.toString();"
+    "try{history.replaceState(null,'',location.pathname+(cleanQs?'?'+cleanQs:'')+location.hash);}catch(e){}}"
+    "var authBar=null;var toastEl=null;var toastTimer=0;"
+    "function isKo(){var m=document.querySelector('.vb-main');return !m||m.getAttribute('data-lang')!=='en';}"
+    "function L(ko,en){return isKo()?ko:en;}"
+    "function el(tag,cls,text){var n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined&&text!==null)n.textContent=String(text);return n;}"
+    "function showToast(msg,isErr){"
+    "if(!toastEl){toastEl=el('div','vb-toast');document.body.appendChild(toastEl);}"
+    "toastEl.textContent=String(msg);toastEl.className='vb-toast show'+(isErr?' err':'');"
+    "if(toastTimer)clearTimeout(toastTimer);"
+    "toastTimer=setTimeout(function(){if(toastEl)toastEl.className='vb-toast';},3400);}"
+    "function ensureAuthBar(parent,reason){"
+    "if(authBar&&authBar.parentNode)authBar.parentNode.removeChild(authBar);"
+    "var box=el('div','vb-auth-bar');"
+    "box.appendChild(el('span','vb-auth-msg',reason||L('편집하려면 인증 토큰을 입력하세요 (메모리에만 보관)','Enter auth token to edit (held in memory only)')));"
+    "var inp=el('input','vb-inp');inp.type='password';inp.autocomplete='off';inp.placeholder='Bearer token';"
+    "var btn=el('button','vb-btn vb-btn-act',L('잠금 해제','Unlock'));btn.type='button';"
+    "btn.addEventListener('click',function(){var v=inp.value.trim();if(!v)return;authToken=v;inp.value='';"
+    "if(box.parentNode)box.parentNode.removeChild(box);authBar=null;"
+    "showToast(L('인증 토큰이 세션 메모리에 적용되었습니다.','Token applied in session memory.'));});"
+    "inp.addEventListener('keydown',function(ev){if(ev.key==='Enter')btn.click();});"
+    "box.appendChild(inp);box.appendChild(btn);"
+    "if(parent.firstChild)parent.insertBefore(box,parent.firstChild);else parent.appendChild(box);"
+    "authBar=box;inp.focus();}"
+    "function apiFetch(path,opts){"
+    "var o=opts||{};var hdrs={};"
+    "if(o.headers){Object.keys(o.headers).forEach(function(k){hdrs[k]=o.headers[k];});}"
+    "if(authToken)hdrs['Authorization']='Bearer '+authToken;"
+    "if(o.body!==undefined&&!hdrs['Content-Type'])hdrs['Content-Type']='application/json';"
+    "return fetch(path,{method:o.method||'GET',headers:hdrs,body:o.body}).then(function(res){"
+    "if(res.status===401){var m=document.querySelector('.vb-main');if(m)ensureAuthBar(m,L('인증 필요 (401): 토큰을 입력하세요','Auth required (401): enter token'));}"
+    "return res;});}"
+    "function apiJson(path,opts){"
+    "return apiFetch(path,opts).then(function(res){"
+    "return res.text().then(function(txt){"
+    "var data=null;try{data=txt?JSON.parse(txt):null;}catch(e){}"
+    "if(!res.ok){"
+    "var msg=(data&&typeof data.detail==='string')?data.detail:(data&&data.detail&&data.detail.message)?data.detail.message:('HTTP '+res.status);"
+    "throw new Error(msg);}"
+    "return data;});});}"
+    "function refreshView(){"
+    "var cur=document.querySelector('.vb-main');"
+    "var needAuth=cur&&cur.getAttribute('data-auth-required')==='1';"
+    "if(!needAuth&&!authToken){location.reload();return Promise.resolve();}"
+    "return apiFetch(location.pathname+location.search,{headers:{'Accept':'text/html'}}).then(function(res){"
+    "if(!res.ok)throw new Error('HTTP '+res.status);return res.text();}).then(function(html){"
+    "var doc=new DOMParser().parseFromString(html,'text/html');"
+    "var next=doc.querySelector('.vb-main');"
+    "if(!next||!cur||!cur.parentNode)return;"
+    "next.querySelectorAll('script').forEach(function(s){if(s.parentNode)s.parentNode.removeChild(s);});"
+    "var imported=document.importNode(next,true);"
+    "cur.parentNode.replaceChild(imported,cur);"
+    "mountAll(imported);}).catch(function(e){showToast(e.message||String(e),true);});}"
+    "function dec(s){try{return decodeURIComponent(s);}catch(e){return s;}}"
+    "var PREDS=['located_in','has_status','relationship','role_toward','feels_toward','addresses','possesses',"
+    "'has_trait','identity','member_of','world_fact','event','vital_status','lives_in','holds_rank','contained_in'];"
+    "var ETYPES=['character','place','item','group','concept'];"
+    "function mountFactAdd(root,cid){"
+    "var slot=root.querySelector('.v-explore .v-exp-toolbar-slot');if(!slot)return;"
+    "var det=el('details','vb-add-fact');"
+    "det.appendChild(el('summary','',L('+ 사실 추가','+ Add fact')));"
+    "var form=el('div','vb-form vb-add-grid');"
+    "var entAll=el('datalist','');entAll.id='vb-ent-all';"
+    "var entChar=el('datalist','');entChar.id='vb-ent-chars';"
+    "form.appendChild(entAll);form.appendChild(entChar);"
+    "var msgSel=el('select','vb-inp');var turnInp=el('input','vb-inp vb-turn-inp');"
+    "turnInp.type='number';turnInp.min='0';turnInp.placeholder=L('과거 턴 #','Past turn #');"
+    "var turnBtn=el('button','vb-btn',L('턴 불러오기','Load turn'));turnBtn.type='button';"
+    "var msgRow=el('div','vb-form-row');msgRow.appendChild(el('label','vb-lbl',L('기준 메시지','Anchor message')));"
+    "msgRow.appendChild(msgSel);msgRow.appendChild(turnInp);msgRow.appendChild(turnBtn);form.appendChild(msgRow);"
+    "function fillMsgs(rows){"
+    "while(msgSel.firstChild)msgSel.removeChild(msgSel.firstChild);"
+    "if(!rows||!rows.length){var o=el('option','',L('(메시지 없음)','(no messages)'));o.value='';msgSel.appendChild(o);return;}"
+    "rows.forEach(function(r){var o=el('option','');o.value=r.host_logical_id||'';"
+    "o.textContent='t'+r.turn+' ['+(r.role||'')+'] '+(r.preview||'').slice(0,60);msgSel.appendChild(o);});}"
+    "var loaded=false;"
+    "det.addEventListener('toggle',function(){if(!det.open||loaded)return;loaded=true;"
+    "apiJson('/v1/conversations/'+cid+'/messages?limit=50').then(fillMsgs).catch(function(){});"
+    "apiJson('/v1/conversations/'+cid+'/entities').then(function(rows){"
+    "while(entAll.firstChild)entAll.removeChild(entAll.firstChild);"
+    "while(entChar.firstChild)entChar.removeChild(entChar.firstChild);"
+    "(rows||[]).forEach(function(e){var o=el('option','');o.value=e.name||'';entAll.appendChild(o);"
+    "if(e.type==='character'){var c=el('option','');c.value=e.name||'';entChar.appendChild(c);}});}).catch(function(){});});"
+    "turnBtn.addEventListener('click',function(){var tv=turnInp.value.trim();if(!tv)return;"
+    "apiJson('/v1/conversations/'+cid+'/messages?turn='+encodeURIComponent(tv)).then(function(rows){"
+    "fillMsgs(rows);showToast(L('t'+tv+' 메시지 '+(rows||[]).length+'건','Loaded '+(rows||[]).length+' msg(s) at t'+tv));"
+    "}).catch(function(e){showToast(e.message||String(e),true);});});"
+    "var predSel=el('select','vb-inp');PREDS.forEach(function(p){var o=el('option','',p);o.value=p;predSel.appendChild(o);});"
+    "var stSel=el('select','vb-inp');ETYPES.forEach(function(t){var o=el('option','',t);o.value=t;stSel.appendChild(o);});"
+    "var subjInp=el('input','vb-inp');subjInp.placeholder=L('주어 (예: 하나)','Subject');subjInp.setAttribute('list','vb-ent-all');"
+    "var otSel=el('select','vb-inp');var oBlank=el('option','',L('대상 종류(선택)','Object type'));oBlank.value='';otSel.appendChild(oBlank);"
+    "ETYPES.forEach(function(t){var o=el('option','',t);o.value=t;otSel.appendChild(o);});"
+    "var objInp=el('input','vb-inp');objInp.placeholder=L('대상 (선택)','Object (optional)');objInp.setAttribute('list','vb-ent-all');"
+    "var valInp=el('input','vb-inp');valInp.placeholder=L('값 / 내용','Value / detail');"
+    "var hidInp=el('input','vb-inp');hidInp.placeholder=L('숨길 인물 (쉼표 구분, 선택)','Hidden from (comma-separated)');hidInp.setAttribute('list','vb-ent-chars');"
+    "var r1=el('div','vb-form-row');r1.appendChild(predSel);r1.appendChild(stSel);r1.appendChild(subjInp);"
+    "var r2=el('div','vb-form-row');r2.appendChild(otSel);r2.appendChild(objInp);r2.appendChild(valInp);"
+    "var r3=el('div','vb-form-row');r3.appendChild(hidInp);"
+    "var subBtn=el('button','vb-btn vb-btn-act',L('사실 저장','Save fact'));subBtn.type='button';"
+    "r3.appendChild(subBtn);form.appendChild(r1);form.appendChild(r2);form.appendChild(r3);"
+    "subBtn.addEventListener('click',function(){"
+    "var subj=subjInp.value.trim();if(!subj){showToast(L('주어를 입력하세요','Subject is required'),true);return;}"
+    "var msgId=msgSel.value.trim();var tv=turnInp.value.trim();"
+    "if(!msgId&&!tv){showToast(L('메시지 또는 턴을 선택하세요','Pick a message or turn'),true);return;}"
+    "var hid=hidInp.value.split(',').map(function(x){return x.trim();}).filter(Boolean);"
+    "var body={kind:'fact_add',item:msgId,fact:{predicate:predSel.value,subject:subj,subject_type:stSel.value,"
+    "object:objInp.value.trim()||null,object_type:otSel.value||null,value:valInp.value.trim()||null,hidden_from:hid}};"
+    "if(!msgId&&tv)body.turn=Number(tv);"
+    "subBtn.disabled=true;"
+    "apiJson('/v1/conversations/'+cid+'/repairs',{method:'POST',body:JSON.stringify(body)}).then(function(){"
+    "showToast(L('사실을 추가했습니다.','Fact added.'));refreshView();}).catch(function(e){"
+    "subBtn.disabled=false;showToast(e.message||String(e),true);});});"
+    "det.appendChild(form);slot.appendChild(det);}"
+    "function mountBulk(root,cid){"
+    "var marks=Array.prototype.slice.call(root.querySelectorAll('span.rq[data-bulk]'));"
+    "if(!marks.length)return;"
+    "var items=[];"
+    "marks.forEach(function(m){"
+    "var spec=null;try{spec=JSON.parse(m.getAttribute('data-bulk')||'');}catch(e){}"
+    "if(!spec)return;"
+    "var chk=el('input','vb-bulk-chk');chk.type='checkbox';"
+    "m.appendChild(chk);items.push({chk:chk,spec:spec});});"
+    "if(!items.length)return;"
+    "var sec=root.querySelector('#s-attention');if(!sec)return;"
+    "var bar=el('div','vb-bulk-bar');"
+    "var selAll=el('button','vb-btn',L('전체 선택','Select all'));selAll.type='button';"
+    "var selNone=el('button','vb-btn',L('선택 해제','Clear'));selNone.type='button';"
+    "var applyBtn=el('button','vb-btn vb-btn-act','');applyBtn.type='button';applyBtn.style.display='none';"
+    "var retBtn=el('button','vb-btn vb-btn-danger','');retBtn.type='button';retBtn.style.display='none';"
+    "var info=el('span','vb-bulk-info','');"
+    "function sync(){"
+    "var ap=0,rt=0;items.forEach(function(x){if(!x.chk.checked)return;if(x.spec.apply)ap++;if(x.spec.retract)rt++;});"
+    "applyBtn.style.display=ap?'':'none';applyBtn.textContent=L('선택 반영 ('+ap+')','Apply selected ('+ap+')');"
+    "retBtn.style.display=rt?'':'none';retBtn.textContent=L('선택 정리/지우기 ('+rt+')','Dismiss/retract ('+rt+')');"
+    "info.textContent=(ap||rt)?L((ap+rt)+'건 선택됨',(ap+rt)+' selected'):'';}"
+    "items.forEach(function(x){x.chk.addEventListener('change',sync);});"
+    "selAll.addEventListener('click',function(){items.forEach(function(x){x.chk.checked=true;});sync();});"
+    "selNone.addEventListener('click',function(){items.forEach(function(x){x.chk.checked=false;});sync();});"
+    "function runBulk(mode){"
+    "var reqs=[];items.forEach(function(x){if(x.chk.checked&&x.spec[mode])reqs.push(x.spec[mode]);});"
+    "if(!reqs.length)return;"
+    "apiJson('/v1/conversations/'+cid+'/repairs/batch',{method:'POST',body:JSON.stringify({items:reqs,preview:false})})"
+    ".then(function(){showToast(L(reqs.length+'건 일괄 적용 완료','Applied '+reqs.length+' items'));refreshView();})"
+    ".catch(function(e){showToast(e.message||String(e),true);});}"
+    "applyBtn.addEventListener('click',function(){runBulk('apply');});"
+    "retBtn.addEventListener('click',function(){runBulk('retract');});"
+    "bar.appendChild(selAll);bar.appendChild(selNone);bar.appendChild(applyBtn);bar.appendChild(retBtn);bar.appendChild(info);"
+    "var list=sec.querySelector('.v-exp-list');if(list)sec.insertBefore(bar,list);else sec.appendChild(bar);sync();}"
+    "function mountRepairs(root,cid){"
+    "var marks=Array.prototype.slice.call(root.querySelectorAll('span.rp[data-repair]'));"
+    "marks.forEach(function(span){"
+    "if(span.getAttribute('data-vb-wired')==='1')return;span.setAttribute('data-vb-wired','1');"
+    "var raw=span.getAttribute('data-repair')||'';"
+    "var i1=raw.indexOf(':');if(i1<0)return;"
+    "var kind=raw.slice(0,i1);var rest=raw.slice(i1+1);"
+    "var i2=rest.indexOf(':');"
+    "var item=i2<0?rest:rest.slice(0,i2);"
+    "var extra=i2<0?'':dec(rest.slice(i2+1));"
+    "function postRepair(payload,doneMsg){"
+    "return apiJson('/v1/conversations/'+cid+'/repairs',{method:'POST',body:JSON.stringify(payload)}).then(function(){"
+    "showToast(doneMsg||L('반영되었습니다.','Saved.'));refreshView();}).catch(function(e){showToast(e.message||String(e),true);});}"
+    "function openInline(build){"
+    "var prev=span.querySelector('.vb-inline');if(prev){prev.parentNode.removeChild(prev);return;}"
+    "var box=el('div','vb-inline');build(box,function(){if(box.parentNode)box.parentNode.removeChild(box);});"
+    "span.appendChild(box);}"
+    "function mkBtn(label,tone,onClick){"
+    "var b=el('button','vb-btn'+(tone?' vb-btn-'+tone:''),label);b.type='button';"
+    "b.addEventListener('click',onClick);span.appendChild(b);return b;}"
+    "if(kind==='fact_retract'||kind==='told_retract'){"
+    "mkBtn(kind==='told_retract'?L('전달 지우기','Retract told'):L('지우기','Retract'),'danger',function(){"
+    "openInline(function(box,close){"
+    "box.appendChild(el('span','vb-ask',L('이 항목을 지울까요?','Retract this item?')));"
+    "var ok=el('button','vb-btn vb-btn-danger',L('확인','Confirm'));ok.type='button';"
+    "var no=el('button','vb-btn',L('취소','Cancel'));no.type='button';"
+    "ok.addEventListener('click',function(){ok.disabled=true;postRepair({kind:kind,item:item},L('지웠습니다.','Retracted.'));});"
+    "no.addEventListener('click',close);box.appendChild(ok);box.appendChild(no);});});}"
+    "else if(kind==='fact_lock'){mkBtn(L('고정','Lock'),'act',function(){postRepair({kind:kind,item:item},L('고정했습니다.','Locked.'));});}"
+    "else if(kind==='fact_restore'){mkBtn(L('복원','Restore'),'act',function(){postRepair({kind:kind,item:item},L('복원했습니다.','Restored.'));});}"
+    "else if(kind==='thread_reopen'){mkBtn(L('다시 열기','Reopen'),'act',function(){postRepair({kind:kind,item:item},L('다시 열었습니다.','Reopened.'));});}"
+    "else if(kind==='state_dismiss'){mkBtn(L('무시','Dismiss'),'act',function(){postRepair({kind:kind,item:item},L('무시했습니다.','Dismissed.'));});}"
+    "else if(kind==='entity_pin'){mkBtn(L('항상 고정','Pin'),'act',function(){postRepair({kind:kind,item:item},L('고정했습니다.','Pinned.'));});}"
+    "else if(kind==='attention_dismiss'){mkBtn(L('무시','Dismiss'),'act',function(){postRepair({kind:kind,item:item,attention:extra},L('무시했습니다.','Dismissed.'));});}"
+    "else if(kind==='secret_found_out'){mkBtn(L('알게 됨','Found out'),'act',function(){postRepair({kind:kind,item:item,character:extra},L('반영했습니다.','Updated.'));});}"
+    "else if(kind==='secret_keep'){mkBtn(L('다시 숨김','Keep secret'),'act',function(){postRepair({kind:kind,item:item,character:extra},L('반영했습니다.','Updated.'));});}"
+    "else if(kind==='thread_close'){"
+    "var outs=extra?extra.split(',').filter(Boolean):['resolved'];"
+    "mkBtn(L('닫기','Close'),'act',function(){openInline(function(box,close){"
+    "var sel=el('select','vb-inp');outs.forEach(function(o){var op=el('option','',o);op.value=o;sel.appendChild(op);});"
+    "var note=el('input','vb-inp');note.placeholder=L('메모 (선택)','Note (optional)');"
+    "var ok=el('button','vb-btn vb-btn-act',L('닫기','Close'));ok.type='button';"
+    "var no=el('button','vb-btn',L('취소','Cancel'));no.type='button';"
+    "ok.addEventListener('click',function(){ok.disabled=true;postRepair({kind:kind,item:item,outcome:sel.value,note:note.value.trim()||null},L('닫았습니다.','Closed.'));});"
+    "no.addEventListener('click',close);box.appendChild(sel);box.appendChild(note);box.appendChild(ok);box.appendChild(no);});});}"
+    "else if(kind==='fact_correct'){"
+    "var lock=extra.slice(-5)==='.lock';var fld=lock?extra.slice(0,-5):extra;"
+    "var lbl=fld==='subject'?L('소지자 수정','Edit holder'):fld==='object'?L('대상 수정','Edit target'):L('값 수정','Edit value');"
+    "if(lock)lbl+=L(' + 고정',' + lock');"
+    "mkBtn(lbl,'act',function(){openInline(function(box,close){"
+    "var inp=el('input','vb-inp');inp.placeholder=lbl;"
+    "var bec=el('input','vb-inp');bec.placeholder=L('이유 (선택)','Because (optional)');"
+    "var ok=el('button','vb-btn vb-btn-act',L('저장','Save'));ok.type='button';"
+    "var no=el('button','vb-btn',L('취소','Cancel'));no.type='button';"
+    "ok.addEventListener('click',function(){var v=inp.value.trim();if(!v)return;ok.disabled=true;"
+    "var p={kind:kind,item:item,lock:lock};"
+    "if(fld==='subject')p.new_subject=v;else if(fld==='object')p.new_object=v;else p.new_value=v;"
+    "if(bec.value.trim())p.new_because=bec.value.trim();"
+    "postRepair(p,L('수정했습니다.','Updated.'));});"
+    "no.addEventListener('click',close);box.appendChild(inp);box.appendChild(bec);box.appendChild(ok);box.appendChild(no);inp.focus();});});}"
+    "else if(kind==='fact_hidden'){"
+    "mkBtn(L('숨김 변경','Hidden from'),'act',function(){openInline(function(box,close){"
+    "var who=el('input','vb-inp');who.placeholder=L('인물 이름','Character name');who.setAttribute('list','vb-ent-chars');"
+    "var mode=el('select','vb-inp');"
+    "var o1=el('option','',L('숨기기','Hide from'));o1.value='1';var o2=el('option','',L('숨김 해제','Reveal to'));o2.value='0';"
+    "mode.appendChild(o1);mode.appendChild(o2);"
+    "var ok=el('button','vb-btn vb-btn-act',L('저장','Save'));ok.type='button';"
+    "var no=el('button','vb-btn',L('취소','Cancel'));no.type='button';"
+    "ok.addEventListener('click',function(){var c=who.value.trim();if(!c)return;ok.disabled=true;"
+    "postRepair({kind:kind,item:item,character:c,hidden:mode.value==='1'},L('반영했습니다.','Updated.'));});"
+    "no.addEventListener('click',close);box.appendChild(who);box.appendChild(mode);box.appendChild(ok);box.appendChild(no);who.focus();});});}"
+    "else if(kind==='entity_note'){"
+    "mkBtn(extra==='edit'?L('메모 수정','Edit note'):L('메모 추가','Add note'),'act',function(){openInline(function(box,close){"
+    "var card=span.closest('.v-card,.v-sec');var existing=card&&card.querySelector('.v-note-text');"
+    "var ta=el('textarea','vb-inp vb-ta');ta.maxLength=300;ta.rows=3;"
+    "ta.placeholder=L('인물/대상 설명 메모 (최대 300자)','Canonical description note (max 300 chars)');"
+    "if(existing)ta.value=existing.textContent||'';"
+    "var cnt=el('span','vb-cnt',ta.value.length+'/300');"
+    "ta.addEventListener('input',function(){cnt.textContent=ta.value.length+'/300';});"
+    "var ok=el('button','vb-btn vb-btn-act',L('저장','Save'));ok.type='button';"
+    "var no=el('button','vb-btn',L('취소','Cancel'));no.type='button';"
+    "ok.addEventListener('click',function(){var v=ta.value.trim();if(!v)return;ok.disabled=true;"
+    "postRepair({kind:kind,item:item,new_value:v},L('메모를 저장했습니다.','Note saved.'));});"
+    "no.addEventListener('click',close);box.appendChild(ta);box.appendChild(cnt);box.appendChild(ok);box.appendChild(no);ta.focus();});});}"
+    "else if(kind==='entity_exclude'){"
+    "mkBtn(L('인물에서 빼기','Exclude')+(extra?' ('+extra+')':''),'danger',function(){openInline(function(box,close){"
+    "var sc=el('select','vb-inp');"
+    "var s1=el('option','',L('인물 목록만 제외 (cast)','Cast only'));s1.value='cast';"
+    "var s2=el('option','',L('기억에서도 제외 (memory)','All memory'));s2.value='memory';"
+    "sc.appendChild(s1);sc.appendChild(s2);"
+    "var prevOut=el('span','vb-ask','');"
+    "var go=el('button','vb-btn vb-btn-danger',L('미리보기','Preview'));go.type='button';"
+    "var no=el('button','vb-btn',L('취소','Cancel'));no.type='button';"
+    "var fp='';"
+    "sc.addEventListener('change',function(){fp='';prevOut.textContent='';go.textContent=L('미리보기','Preview');});"
+    "go.addEventListener('click',function(){go.disabled=true;"
+    "if(!fp){apiJson('/v1/conversations/'+cid+'/repairs/preview',{method:'POST',body:JSON.stringify({kind:kind,item:item,scope:sc.value})})"
+    ".then(function(p){fp=p.fingerprint||'';var scInfo=(p.scopes&&p.scopes[sc.value])||{};"
+    "prevOut.textContent=L('영향: 관계 '+(scInfo.pairs||0)+' · 숨김 사실 '+(scInfo.facts||0),'Impact: '+(scInfo.pairs||0)+' pairs · '+(scInfo.facts||0)+' hidden facts');"
+    "go.textContent=L('제외 확정','Confirm exclude');go.disabled=false;}).catch(function(e){go.disabled=false;showToast(e.message||String(e),true);});}"
+    "else{postRepair({kind:kind,item:item,scope:sc.value,expect:fp},L('제외했습니다.','Excluded.'));}});"
+    "no.addEventListener('click',close);box.appendChild(sc);box.appendChild(prevOut);box.appendChild(go);box.appendChild(no);});});}"
+    "else if(kind==='alias_join'){"
+    "var parts=extra.split('|');var n1=parts[0]||'';var n2=parts[1]||'';"
+    "mkBtn(L('같은 인물로 합치기','Join names'),'act',function(){openInline(function(box,close){"
+    "var prevOut=el('span','vb-ask',L('미리보기 불러오는 중…','Loading preview…'));"
+    "var ok=el('button','vb-btn vb-btn-act',L('합치기 확정','Confirm join'));ok.type='button';ok.disabled=true;"
+    "var no=el('button','vb-btn',L('취소','Cancel'));no.type='button';var fp='';"
+    "box.appendChild(prevOut);box.appendChild(ok);box.appendChild(no);"
+    "apiJson('/v1/conversations/'+cid+'/entity-links/preview',{method:'POST',body:JSON.stringify({entity_type:'character',name:n1,same_as:n2,held_alias:item})})"
+    ".then(function(p){fp=p.fingerprint||'';prevOut.textContent=n1+' = '+n2;ok.disabled=false;})"
+    ".catch(function(e){prevOut.textContent=e.message||String(e);});"
+    "ok.addEventListener('click',function(){ok.disabled=true;"
+    "apiJson('/v1/conversations/'+cid+'/entity-links',{method:'POST',body:JSON.stringify({entity_type:'character',name:n1,same_as:n2,held_alias:item,expect:fp})})"
+    ".then(function(){showToast(L('이름을 합쳤습니다.','Names joined.'));refreshView();}).catch(function(e){ok.disabled=false;showToast(e.message||String(e),true);});});"
+    "no.addEventListener('click',close);});});}"
+    "else if(kind==='undo'){"
+    "mkBtn(L('되돌리기','Undo'),'undo',function(){openInline(function(box,close){"
+    "var needsPrev=(extra==='name_split'||extra==='entity_exclude');"
+    "var ask=el('span','vb-ask',needsPrev?L('미리보기 확인 중…','Checking preview…'):L('이 수정을 되돌릴까요?','Undo this edit?'));"
+    "var ok=el('button','vb-btn vb-btn-undo',L('되돌리기 확인','Confirm undo'));ok.type='button';"
+    "var no=el('button','vb-btn',L('취소','Cancel'));no.type='button';var fp=null;"
+    "if(needsPrev){ok.disabled=true;apiJson('/v1/conversations/'+cid+'/repairs/'+encodeURIComponent(item)+'/remove/preview',{method:'POST',body:'{}'})"
+    ".then(function(p){fp=p.fingerprint||null;ask.textContent=L('되돌릴 준비가 되었습니다.','Ready to undo.');ok.disabled=false;})"
+    ".catch(function(e){ask.textContent=e.message||String(e);});}"
+    "ok.addEventListener('click',function(){ok.disabled=true;"
+    "apiJson('/v1/conversations/'+cid+'/repairs/'+encodeURIComponent(item)+'/remove',{method:'POST',body:JSON.stringify(fp?{expect:fp}:{})})"
+    ".then(function(){showToast(L('되돌렸습니다.','Undone.'));refreshView();}).catch(function(e){ok.disabled=false;showToast(e.message||String(e),true);});});"
+    "no.addEventListener('click',close);box.appendChild(ask);box.appendChild(ok);box.appendChild(no);});});}"
+    "else if(kind==='undo_batch'){"
+    "mkBtn(L('일괄 되돌리기','Undo batch'),'undo',function(){openInline(function(box,close){"
+    "box.appendChild(el('span','vb-ask',L('이 일괄 수정을 모두 되돌릴까요?','Undo all edits in this batch?')));"
+    "var ok=el('button','vb-btn vb-btn-undo',L('확인','Confirm'));ok.type='button';"
+    "var no=el('button','vb-btn',L('취소','Cancel'));no.type='button';"
+    "ok.addEventListener('click',function(){ok.disabled=true;"
+    "apiJson('/v1/conversations/'+cid+'/repairs/batch/'+encodeURIComponent(item)+'/remove',{method:'POST',body:'{}'})"
+    ".then(function(){showToast(L('일괄 되돌림 완료','Batch undone.'));refreshView();}).catch(function(e){ok.disabled=false;showToast(e.message||String(e),true);});});"
+    "no.addEventListener('click',close);box.appendChild(ok);box.appendChild(no);});});}"
+    "});}"
+    "function mountAll(root){"
+    "placeMarks(root);"
+    "mountExplorer(root);"
+    "var main=root.classList&&root.classList.contains('vb-main')?root:document.querySelector('.vb-main');"
+    "var rawCid=main?main.getAttribute('data-conv'):'';"
+    "if(!rawCid)return;"
+    "var cid=encodeURIComponent(rawCid);"
+    "mountFactAdd(root,cid);"
+    "mountBulk(root,cid);"
+    "mountRepairs(root,cid);"
+    "}"
+    "var initMain=document.querySelector('.vb-main')||document;"
+    "mountAll(initMain);"
+    "})();"
+)
 
 
 _BROWSER_HREF = re.compile(r'href="((?:/views/|/inspector)(?:[^"#?]*))(\?[^"#]*)?(#[^"]*)?"')
@@ -525,12 +843,26 @@ def _with_browser_params(body: str, lang: str, token: str | None) -> str:
     return _BROWSER_HREF.sub(repl, body)
 
 
-def full_page(title: str, body: str, lang: str = "ko", active: str = "hub", token: str | None = None) -> str:
-    """A screen as a page of its own, for the browser: the panel's root class, favicon, and unified top chrome."""
+def full_page(
+    title: str,
+    body: str,
+    lang: str = "ko",
+    active: str = "hub",
+    token: str | None = None,
+    *,
+    nonce: str | None = None,
+    conv_id: str | None = None,
+    auth_required: bool = False,
+) -> str:
+    """A screen as a page of its own, for the browser: the panel's root class, favicon, unified top chrome,
+    per-request CSP nonce hooks, and standalone browser edit console (PHASE-77)."""
     body = _with_browser_params(body, lang, token)
     all_cat = "전체" if lang == "ko" else "All"
     search_ph = ("사실, 인물, 약속, 비밀, 로어북 검색…" if lang == "ko"
                  else "Search facts, people, promises, secrets, lorebook…")
+    nonce_attr = f' nonce="{_v(nonce)}"' if nonce else ""
+    conv_attr = f' data-conv="{_v(conv_id)}"' if conv_id else ""
+    auth_attr = ' data-auth-required="1"' if auth_required else ' data-auth-required="0"'
     root = (
         "*{box-sizing:border-box}body{margin:0;background:var(--c-bg);color:var(--c-text);"
         "font:15px/1.6 system-ui,-apple-system,\"Apple SD Gothic Neo\",\"Malgun Gothic\",\"Noto Sans KR\",sans-serif;"
@@ -540,9 +872,10 @@ def full_page(title: str, body: str, lang: str = "ko", active: str = "hub", toke
         + ".nmos{" + tokens.css_vars() + ";min-height:100vh}"
         ".nmos .vb-main{max-width:1120px;margin:0 auto;padding:20px 22px 48px}"
         ".nmos .v{max-width:none}"
-        ".nmos .v-filter input,.nmos .vb-exp-search{width:100%;background:var(--c-sunken);color:var(--c-text);"
-        "border:1px solid var(--c-line-strong);border-radius:8px;padding:8px 12px;font:inherit;font-size:14px}"
-        ".nmos .v-filter input:focus,.nmos .vb-exp-search:focus{border-color:rgba(74,106,245,0.7);outline:none;box-shadow:0 0 0 3px rgba(74,106,245,0.22)}"
+        ".nmos .v-filter input,.nmos .vb-exp-search,.nmos .vb-inp{background:var(--c-sunken);color:var(--c-text);"
+        "border:1px solid var(--c-line-strong);border-radius:8px;padding:7px 11px;font:inherit;font-size:13.5px}"
+        ".nmos .v-filter input,.nmos .vb-exp-search{width:100%;padding:8px 12px;font-size:14px}"
+        ".nmos .v-filter input:focus,.nmos .vb-exp-search:focus,.nmos .vb-inp:focus{border-color:rgba(74,106,245,0.7);outline:none;box-shadow:0 0 0 3px rgba(74,106,245,0.22)}"
         ".nmos .vb-exp-bar{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:12px;"
         "background:var(--c-surface);border:1px solid var(--c-line)}"
         ".nmos .vb-exp-chips{display:flex;flex-wrap:wrap;gap:6px}"
@@ -550,6 +883,40 @@ def full_page(title: str, body: str, lang: str = "ko", active: str = "hub", toke
         "border:1px solid var(--c-line);color:var(--c-text-soft);cursor:pointer;transition:background .15s ease,border-color .15s ease,color .15s ease}"
         ".nmos .vb-chip:hover{background:var(--c-raised);color:var(--c-text-strong)}"
         ".nmos .vb-chip.on{background:rgba(74,106,245,0.18);border-color:rgba(74,106,245,0.48);color:var(--c-text-strong);font-weight:600}"
+        ".nmos .vb-btn{display:inline-flex;align-items:center;gap:4px;padding:4px 10px;border-radius:7px;font:inherit;"
+        "font-size:12.5px;font-weight:550;background:var(--c-raised);border:1px solid var(--c-line-strong);"
+        "color:var(--c-text-soft);cursor:pointer;transition:background .15s ease,border-color .15s ease,color .15s ease}"
+        ".nmos .vb-btn:hover{background:var(--c-raised-hover);border-color:var(--c-line-hover);color:var(--c-text-strong)}"
+        ".nmos .vb-btn:disabled{opacity:.5;cursor:not-allowed}"
+        ".nmos .vb-btn-act{background:rgba(74,106,245,0.15);border-color:rgba(74,106,245,0.42);color:var(--c-link)}"
+        ".nmos .vb-btn-act:hover{background:rgba(74,106,245,0.26);color:var(--c-text-strong)}"
+        ".nmos .vb-btn-danger{background:rgba(240,93,94,0.13);border-color:rgba(240,93,94,0.38);color:var(--c-err)}"
+        ".nmos .vb-btn-danger:hover{background:rgba(240,93,94,0.24);color:#fff}"
+        ".nmos .vb-btn-undo{background:rgba(232,172,67,0.13);border-color:rgba(232,172,67,0.38);color:var(--c-warn)}"
+        ".nmos .vb-btn-undo:hover{background:rgba(232,172,67,0.24);color:#fff}"
+        ".nmos .vb-inline{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:6px;padding:8px 10px;"
+        "border-radius:9px;background:var(--c-surface);border:1px solid var(--c-line-strong);width:100%}"
+        ".nmos .vb-ta{width:100%;min-height:66px;resize:vertical}"
+        ".nmos .vb-cnt,.nmos .vb-ask,.nmos .vb-bulk-info{font-size:12.5px;color:var(--c-text-muted)}"
+        ".nmos .vb-auth-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 14px;padding:10px 14px;"
+        "border-radius:11px;background:rgba(232,172,67,0.12);border:1px solid rgba(232,172,67,0.36)}"
+        ".nmos .vb-auth-msg{font-size:13px;color:var(--c-warn);font-weight:550}"
+        ".nmos .vb-bulk-bar{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin:0 0 10px;padding:8px 10px;"
+        "border-radius:10px;background:var(--c-sunken);border:1px solid var(--c-line)}"
+        ".nmos .vb-bulk-chk{width:16px;height:16px;accent-color:var(--c-accent);cursor:pointer}"
+        ".nmos .vb-add-fact{margin-top:8px;padding:8px 12px;border-radius:11px;background:var(--c-surface);border:1px solid var(--c-line)}"
+        ".nmos .vb-add-fact>summary{cursor:pointer;font-size:13.5px;font-weight:600;color:var(--c-link);list-style:none}"
+        ".nmos .vb-add-fact>summary::-webkit-details-marker{display:none}"
+        ".nmos .vb-add-grid{display:flex;flex-direction:column;gap:8px;margin-top:10px}"
+        ".nmos .vb-form-row{display:flex;flex-wrap:wrap;align-items:center;gap:7px}"
+        ".nmos .vb-form-row .vb-inp{flex:1 1 140px;min-width:120px}"
+        ".nmos .vb-form-row .vb-turn-inp{flex:0 1 110px;min-width:90px}"
+        ".nmos .vb-lbl{font-size:12.5px;color:var(--c-text-muted);flex:none}"
+        ".vb-toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,12px);z-index:60;opacity:0;pointer-events:none;"
+        "padding:9px 16px;border-radius:10px;background:rgba(30,33,42,0.96);border:1px solid rgba(79,209,139,0.45);"
+        "color:#eef1f7;font-size:13.5px;box-shadow:0 8px 24px rgba(0,0,0,0.45);transition:opacity .16s ease,transform .16s ease}"
+        ".vb-toast.show{opacity:1;transform:translate(-50%,0)}"
+        ".vb-toast.err{border-color:rgba(240,93,94,0.6);color:#fecaca}"
         "@media (min-width:721px){.nmos .v-explore .v-exp-toolbar-slot{position:sticky;top:56px;z-index:16}"
         ".nmos .vb-exp-bar{background:rgba(30,33,42,0.95);backdrop-filter:blur(12px);box-shadow:0 6px 18px rgba(0,0,0,0.28)}}"
         "@media (max-width:720px){.nmos .vb-main{padding:14px 14px 40px}}"
@@ -558,10 +925,11 @@ def full_page(title: str, body: str, lang: str = "ko", active: str = "hub", toke
         f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         f'<title>{_v(title)}</title><link rel="icon" type="image/svg+xml" href="{_v(FAVICON)}">'
-        f'<style>{root}{STYLE}</style></head>'
+        f'<style{nonce_attr}>{root}{STYLE}</style></head>'
         f'<body><div class="nmos">{tokens.browser_bar(active, lang, token)}'
-        f'<main class="vb-main" data-all-cat="{_v(all_cat)}" data-search="{_v(search_ph)}">{body}</main>'
-        f'{tokens.browser_top_button(lang)}</div><script>{PLACE}</script></body></html>'
+        f'<main class="vb-main" data-lang="{_v(lang)}"{conv_attr}{auth_attr}'
+        f' data-all-cat="{_v(all_cat)}" data-search="{_v(search_ph)}">{body}</main>'
+        f'{tokens.browser_top_button(lang)}</div><script{nonce_attr}>{PLACE}</script></body></html>'
     )
 
 
@@ -1181,11 +1549,13 @@ def overview(spans: list[dict[str, Any]], first: int, last: int, lang: str) -> s
             f'<div class="v-ends"><span>t{first}</span><span>{_v(t(lang, "now_turn", t=last))}</span></div>')
 
 
-def person(d: dict[str, Any], lang: str, rich: bool = False, *, embed: bool = True) -> str:
+def person(d: dict[str, Any], lang: str, rich: bool = False, *, embed: bool = True,
+           interactive: bool | None = None) -> str:
     """A person's sheet (PHASE-52 D3, PHASE-69 S3): now, relationships, promises and goals, what they know and do not,
     the timeline. With `rich=False` (default), renders byte-identical to the Phase 60 baseline; `rich=True` adds
     editable facts about them, held items, disguises, status badges, and a character switcher. With `embed=False`
-    (standalone browser read-only page), empty repair drawers and panel-only markers are omitted."""
+    and `interactive=True` (PHASE-77 standalone browser console), exposes interactive repair/note/pin controls."""
+    show_edits = embed if interactive is None else interactive
     conv, e, ents = d["conv"], d["entity"], d.get("entities") or {}
     cid = conv["id"]
     nm = lambda name: name_link(cid, ents, name)  # noqa: E731
@@ -1194,15 +1564,25 @@ def person(d: dict[str, Any], lang: str, rich: bool = False, *, embed: bool = Tr
     now = f'<p class="v-text">{" · ".join(_v(x) for x in d.get("now") or [])}</p>' if d.get("now") else nothing
     if rich and e.get("note"):
         now += _entity_note_box(e["note"], lang)
+    if rich and not embed and show_edits:
+        owner_acts = ""
+        if (e.get("excluded") or {}).get("scope") != "memory":
+            owner_acts += _entity_note_acts(str(e["id"]), e.get("note"))
+        if e.get("pinned"):
+            owner_acts += _act("undo", e["pinned"])
+        elif not e.get("persona") and not e.get("excluded"):
+            owner_acts += _act("entity_pin", e["id"])
+        if owner_acts:
+            now += f'<div class="v-card-acts">{owner_acts}</div>'
     rels = []
     for p in d.get("pairs") or []:
         other = [n for i, n in p["names"].items() if str(i) != str(e["id"])]
         rel = [str(_slotted(f, lang)) for f in p["relationship"] if f.get("value")]
-        pair_edit = _edit_drawer(_pair_edit_rows(p, lang), lang, embed=embed) if rich else ""
+        pair_edit = _edit_drawer(_pair_edit_rows(p, lang), lang, embed=show_edits) if rich else ""
         rels.append(line(" · ".join([nm(o) for o in other] + [_v(r) for r in rel]), " · ".join(_pair_bits(p, lang)), pair_edit))
     threads = [line(f"{_v(th['text'])}" + (f" → {nm(th['to'])}" if th.get("to") and th.get("by") == e.get("name") else ""),
                     _thread_meta(th, lang),
-                    _close_own(th) if embed else "") for th in d.get("threads") or []]
+                    _close_own(th) if show_edits else "") for th in d.get("threads") or []]
     knows = [line(_v(content(s)), _v(t(lang, "knows") + f" · t{s.get('turn')}")) for s in d.get("knows") or []]
     knows += [line(_v(content(s)), _v(t(lang, "unaware", who=", ".join(s.get("holders") or [])) + f" · t{s.get('turn')}"))
               for s in d.get("kept") or []]
@@ -1213,12 +1593,12 @@ def person(d: dict[str, Any], lang: str, rich: bool = False, *, embed: bool = Tr
     if rich:
         if p_facts := d.get("facts") or []:
             grouped, under = _guise_grouped(p_facts[:120])
-            cards = [_fact_card(f, cid, ents, lang, under=id(f) in under, with_cat=False, embed=embed) for f in grouped]
+            cards = [_fact_card(f, cid, ents, lang, under=id(f) in under, with_cat=False, embed=show_edits) for f in grouped]
             extra_facts = (f'<div class="v-sec" id="s-facts"><h2 class="v-h2">{_v(t(lang, "ps_facts"))}'
                            f'<span class="v-n">{len(p_facts)}</span></h2>'
                            f'<div class="v-exp-list">{more(cards, lang, 8)}</div></div>')
         if p_held := d.get("held") or []:
-            h_cards = [_fact_card(f, cid, ents, lang, with_cat=False, embed=embed) for f in p_held[:60]]
+            h_cards = [_fact_card(f, cid, ents, lang, with_cat=False, embed=show_edits) for f in p_held[:60]]
             extra_held = section("s-held", lang, f'<div class="v-exp-list">{more(h_cards, lang, 6)}</div>', len(p_held))
         if p_disguises := d.get("disguises") or []:
             d_cards = [_disguise_card(dg, cid, ents, lang, with_cat=False) for dg in p_disguises[:30]]
@@ -1238,7 +1618,7 @@ def person(d: dict[str, Any], lang: str, rich: bool = False, *, embed: bool = Tr
         not_char_key = "ps_is_not_char" if rich else "is_not_char"
         if e.get("excluded"):
             body += f'<p class="v-note">{_v(t(lang, not_char_key))}</p>'
-        elif embed:
+        elif show_edits:
             body += line(_v(t(lang, "not_char")), "", _act("entity_exclude", e["id"], e.get("name")))
     who_picker = ""
     badges = ""
@@ -1481,7 +1861,7 @@ def _svg(cid: str, d: dict[str, Any], lang: str, every_name: bool = False) -> st
     grow = max(1.0, 2 * (r + 40) / DRAWN_WIDTH)
     mx = my = 40 * grow
     w, h = round(2 * (r + mx)), round(2 * (r + my) + 30 * grow)
-    size_style = f' style="font-size:{16 * grow:.0f}px"' if grow > 1 else ""
+    size_style = f' data-fs="{16 * grow:.0f}"' if grow > 1 else ""
     lines = []
     for e in d["edges"]:
         (x1, y1), (x2, y2) = pos[e["a"]], pos[e["b"]]
@@ -1896,16 +2276,18 @@ def _inspector_keys() -> dict[str, Any]:
     return _INSPECTOR_T
 
 
-def explore(d: dict[str, Any], lang: str, *, embed: bool = True) -> str:
+def explore(d: dict[str, Any], lang: str, *, embed: bool = True, interactive: bool | None = None) -> str:
     """PHASE-69 S1: Card-based Memory Explorer promoting all reading & editing power of `자세히` with zero tables."""
+    show_edits = embed if interactive is None else interactive
     conv, ents = d["conv"], d.get("entities_map") or {}
     cid = conv["id"]
     nm = lambda name: name_link(cid, ents, name)  # noqa: E731
     persona_ids = frozenset(str(e["id"]) for e in d.get("entities") or [] if e.get("persona"))
 
     # 1. Facts
-    raw_facts = (d.get("facts") or [])[:300]
-    fact_by_id = {f["id"]: f for f in d.get("facts") or [] if f.get("id") is not None}
+    all_facts = d.get("facts") or []
+    raw_facts = all_facts[:300]
+    fact_by_id = {f["id"]: f for f in all_facts if f.get("id") is not None}
     notes_by_eid = {str(n["entity_id"]): n for n in d.get("entity_notes") or [] if n.get("entity_id")}
     excluded_map = d.get("excluded") or {}
     item_eid_by_name = {
@@ -1913,11 +2295,12 @@ def explore(d: dict[str, Any], lang: str, *, embed: bool = True) -> str:
         for e in d.get("entities") or [] if e.get("type") == "item" and e.get("id")
     }
     grouped_facts, under = _guise_grouped(raw_facts)
-    fact_cards = [_fact_card(f, cid, ents, lang, under=id(f) in under, embed=embed) for f in grouped_facts]
+    fact_cards = [_fact_card(f, cid, ents, lang, under=id(f) in under, embed=show_edits) for f in grouped_facts]
 
     # 2. Pairs (relationships, roles, feelings, addresses)
+    all_pairs = d.get("pairs") or []
     pair_cards = []
-    for p in (d.get("pairs") or [])[:100]:
+    for p in all_pairs[:100]:
         names_list = sorted(p["names"].values())
         rel = [_slotted(f, lang) for f in p["relationship"] if f.get("value")]
         head = " ↔ ".join(nm(n) for n in names_list) + (f" · {_v(', '.join(str(r) for r in rel))}" if rel else "")
@@ -1946,11 +2329,12 @@ def explore(d: dict[str, Any], lang: str, *, embed: bool = True) -> str:
             + f'<div class="v-card-main">{head}</div>'
             + (f'<div class="v-card-sub">{"<br>".join(bits)}</div>' if bits else "")
             + (f'<div class="v-card-sub">{_v(" · ".join(hist_notes[:4]))}</div>' if hist_notes else "")
-            + _edit_drawer(acts, lang, embed=embed) + "</div>"
+            + _edit_drawer(acts, lang, embed=show_edits) + "</div>"
         )
 
     # 3. Threads (promises, goals, questions, threats, debts — open first, then closed)
-    raw_threads = (d.get("threads") or [])[:100]
+    all_threads = d.get("threads") or []
+    raw_threads = all_threads[:100]
     sorted_threads = sorted(raw_threads, key=lambda th: (0 if th.get("status") == "open" else 1))
     thread_cards = []
     for th in sorted_threads:
@@ -1984,12 +2368,18 @@ def explore(d: dict[str, Any], lang: str, *, embed: bool = True) -> str:
             f'<span class="v-card-turn">{_turn_badge(th, lang)}</span></div>'
             f'<div class="v-card-main">{main}</div>'
             + (f'<div class="v-card-sub">{" · ".join(subs)}</div>' if subs else "")
-            + _edit_drawer(acts, lang, embed=embed) + "</div>"
+            + _edit_drawer(acts, lang, embed=show_edits) + "</div>"
         )
 
     # 4. Epistemic (secrets, beliefs, forgotten, disguises, told chains)
+    all_secrets = d.get("secrets") or []
+    all_beliefs = d.get("beliefs") or []
+    all_forgotten = d.get("forgotten") or []
+    all_disguises = d.get("disguises") or []
+    all_told_chains = told_chains(d.get("told") or [], include_id=True) if d.get("told") else []
+    ep_total = len(all_secrets) + len(all_beliefs) + len(all_forgotten) + len(all_disguises) + len(all_told_chains)
     ep_cards = []
-    for s in (d.get("secrets") or [])[:100]:
+    for s in all_secrets[:100]:
         is_open = bool(s.get("open"))
         badges = [f'<span class="v-tag{" k-warn" if is_open else ""}">{_v(t(lang, "ex_secret"))}</span>']
         holders = s.get("holders") or []
@@ -1999,7 +2389,7 @@ def explore(d: dict[str, Any], lang: str, *, embed: bool = True) -> str:
             subs.append(_v(t(lang, "by", who=", ".join(holders))))
         if s.get("kept_from"):
             st = _secret_status(s, lang)
-            subs.append(re.sub(r'\s*<span class="rp"[^>]*></span>', "", st) if not embed else st)
+            subs.append(re.sub(r'\s*<span class="rp"[^>]*></span>', "", st) if not show_edits else st)
         elif s.get("open"):
             subs.append(_v(t(lang, "kept", who=", ".join(s["open"]))))
         if h := happened_text(s, lang):
@@ -2012,9 +2402,9 @@ def explore(d: dict[str, Any], lang: str, *, embed: bool = True) -> str:
             f'<span class="v-card-turn">{_turn_badge(s, lang)}</span></div>'
             f'<div class="v-card-main">{_v(content(s))}</div>'
             + (f'<div class="v-card-sub">{"<br>".join(subs)}</div>' if subs else "")
-            + _edit_drawer(s_acts, lang, embed=embed) + "</div>"
+            + _edit_drawer(s_acts, lang, embed=show_edits) + "</div>"
         )
-    for b in (d.get("beliefs") or [])[:100]:
+    for b in all_beliefs[:100]:
         subj = _named(b, "subject")
         e = b.get("ended_by")
         state = t(lang, "b_ended", what=" ".join(str(x) for x in (e.get("predicate"), e.get("object"), e.get("value")) if x)) \
@@ -2026,9 +2416,9 @@ def explore(d: dict[str, Any], lang: str, *, embed: bool = True) -> str:
             f'<div class="v-card-top"><div class="v-card-badges">{"".join(badges)}</div>'
             f'<span class="v-card-turn">{_turn_badge(b, lang)}</span></div>'
             f'<div class="v-card-main">{nm(subj)}: {_v(b.get("value") or "")}</div>'
-            + _edit_drawer(_epistemic_acts(b), lang, embed=embed) + "</div>"
+            + _edit_drawer(_epistemic_acts(b), lang, embed=show_edits) + "</div>"
         )
-    for g in (d.get("forgotten") or [])[:100]:
+    for g in all_forgotten[:100]:
         who = str(g.get("who") or g.get("subject") or "")
         badges = [f'<span class="v-tag">{_v(t(lang, "ex_forgot"))}</span>']
         wd = g.get("withdrew") or []
@@ -2039,31 +2429,31 @@ def explore(d: dict[str, Any], lang: str, *, embed: bool = True) -> str:
             f'<span class="v-card-turn">{_turn_badge(g, lang)}</span></div>'
             f'<div class="v-card-main">{nm(who)}: {_v(_forgot_what(g, lang))}</div>'
             + (f'<div class="v-card-sub">{sub_txt}</div>' if sub_txt else "")
-            + _edit_drawer(_epistemic_acts(g), lang, embed=embed) + "</div>"
+            + _edit_drawer(_epistemic_acts(g), lang, embed=show_edits) + "</div>"
         )
-    for dg in (d.get("disguises") or [])[:50]:
+    for dg in all_disguises[:50]:
         ep_cards.append(_disguise_card(dg, cid, ents, lang))
-    if told_rows := d.get("told") or []:
-        for chain in told_chains(told_rows, include_id=True)[:60]:
-            people = [chain[0]["teller"], *(link["hearer"] for link in chain)]
-            who_html = " → ".join(nm(p) for p in people)
-            turns = [turn_link(link["turn"], f"t{link['turn']}") for link in chain
-                     if isinstance(link.get("turn"), int) and not isinstance(link.get("turn"), bool)]
-            about = list(dict.fromkeys(w for link in chain for w in link.get("about") or ()))
-            acts = "".join(_act("told_retract", link["id"]) for link in chain if link.get("id") is not None)
-            ep_cards.append(
-                f'<div class="v-card v-exp-card" data-cat="epistemic"{_who_attr([*people, *about])}>'
-                f'<div class="v-card-top"><div class="v-card-badges">'
-                f'<span class="v-tag">{_v(t(lang, "ex_told"))}</span></div>'
-                f'<span class="v-card-turn">{" → ".join(turns)}</span></div>'
-                f'<div class="v-card-main">{who_html}: {_v(chain[0]["what"])}</div>'
-                + (f'<div class="v-card-sub">{_v(t(lang, "told_about", who=", ".join(about)))}</div>' if about else "")
-                + _edit_drawer(acts, lang, embed=embed) + "</div>"
-            )
+    for chain in all_told_chains[:60]:
+        people = [chain[0]["teller"], *(link["hearer"] for link in chain)]
+        who_html = " → ".join(nm(p) for p in people)
+        turns = [turn_link(link["turn"], f"t{link['turn']}") for link in chain
+                 if isinstance(link.get("turn"), int) and not isinstance(link.get("turn"), bool)]
+        about = list(dict.fromkeys(w for link in chain for w in link.get("about") or ()))
+        acts = "".join(_act("told_retract", link["id"]) for link in chain if link.get("id") is not None)
+        ep_cards.append(
+            f'<div class="v-card v-exp-card" data-cat="epistemic"{_who_attr([*people, *about])}>'
+            f'<div class="v-card-top"><div class="v-card-badges">'
+            f'<span class="v-tag">{_v(t(lang, "ex_told"))}</span></div>'
+            f'<span class="v-card-turn">{" → ".join(turns)}</span></div>'
+            f'<div class="v-card-main">{who_html}: {_v(chain[0]["what"])}</div>'
+            + (f'<div class="v-card-sub">{_v(t(lang, "told_about", who=", ".join(about)))}</div>' if about else "")
+            + _edit_drawer(acts, lang, embed=show_edits) + "</div>"
+        )
 
     # 5. Items
+    all_items = d.get("items") or []
     item_cards = []
-    for item in (d.get("items") or [])[:100]:
+    for item in all_items[:100]:
         hist = item.get("history") or []
         canon_only = bool(hist) and all(h.get("canon") for h in hist)
         canon_attr = ' data-canon="1"' if canon_only else ""
@@ -2098,13 +2488,14 @@ def explore(d: dict[str, Any], lang: str, *, embed: bool = True) -> str:
             + (f'<div class="v-card-main">{cur_html}</div>' if cur_html else "")
             + _entity_note_box(ent_note, lang)
             + hist_fold
-            + _edit_drawer("".join(edit_rows), lang, embed=embed) + "</div>"
+            + _edit_drawer("".join(edit_rows), lang, embed=show_edits) + "</div>"
         )
 
     # 6. Entities
+    all_entities = d.get("entities") or []
     pinned_ids = {str(p.get("entity_id")) for p in d.get("pins") or []}
     sorted_ents = sorted(
-        (d.get("entities") or [])[:150],
+        all_entities[:150],
         key=lambda e: (0 if e.get("type") == "character" else 1, -int(e.get("mentions") or 0), str(e.get("name") or "")),
     )
     ent_cards = []
@@ -2134,11 +2525,12 @@ def explore(d: dict[str, Any], lang: str, *, embed: bool = True) -> str:
             + (f'<div class="v-card-sub">{_v(t(lang, "aka", names=", ".join(aka)))}</div>' if aka else "")
             + _entity_note_box(ent_note, lang)
             + (f'<div class="v-dash-links">{sheet_link}</div>' if sheet_link else "")
-            + _edit_drawer(note_acts, lang, embed=embed) + "</div>"
+            + _edit_drawer(note_acts, lang, embed=show_edits) + "</div>"
         )
 
     # 7. Canon (card / lorebook / persona / author's note)
-    canon_rows = (d.get("canon_rows") or [])[:200]
+    all_canon = d.get("canon_rows") or []
+    canon_rows = all_canon[:200]
     canon_hist = d.get("canon_history") or {}
     canon_held = d.get("canon_held") or {}
     canon_read = d.get("canon_read")
@@ -2146,27 +2538,29 @@ def explore(d: dict[str, Any], lang: str, *, embed: bool = True) -> str:
     canon_note = note_blocks(canon_rows, conv.get("turns"), lang)
 
     cat_sections = [
-        ("facts", "s-facts", fact_cards, ""),
-        ("pairs", "s-pairs", pair_cards, ""),
-        ("threads", "s-threads", thread_cards, ""),
-        ("epistemic", "s-epistemic", ep_cards, ""),
-        ("items", "s-items", item_cards, ""),
-        ("entities", "s-entities", ent_cards, ""),
-        ("canon", "s-canon", canon_cards, canon_note),
+        ("facts", "s-facts", fact_cards, "", len(all_facts)),
+        ("pairs", "s-pairs", pair_cards, "", len(all_pairs)),
+        ("threads", "s-threads", thread_cards, "", len(all_threads)),
+        ("epistemic", "s-epistemic", ep_cards, "", ep_total),
+        ("items", "s-items", item_cards, "", len(all_items)),
+        ("entities", "s-entities", ent_cards, "", len(all_entities)),
+        ("canon", "s-canon", canon_cards, canon_note, len(all_canon)),
     ]
     jump_chips = '<div class="v-chips">' + "".join(
         f'<a href="#{sec_id}"><span>{_v(t(lang, sec_id))}</span>'
         + (f'<span class="v-chip-n">{len(cards)}</span>' if cards else "") + "</a>"
-        for _, sec_id, cards, _ in cat_sections if cards
+        for _, sec_id, cards, _, _ in cat_sections if cards
     ) + "</div>"
 
     sec_html = []
-    for cat, sec_id, cards, extra_note in cat_sections:
+    for cat, sec_id, cards, extra_note, total_n in cat_sections:
         inner = (f'<div class="v-exp-list">{"".join(cards)}</div>' if cards
                  else f'<p class="v-text">{_v(t(lang, "ex_canon_empty" if cat == "canon" else "ex_empty"))}</p>')
+        trunc = (f'<span class="v-tag k-warn v-trunc">{len(cards)}/{total_n}</span>'
+                 if total_n > len(cards) else "")
         sec_html.append(
             f'<div class="v-sec" id="{sec_id}" data-cat="{cat}">'
-            f'<h2 class="v-h2">{_v(t(lang, sec_id))}<span class="v-n">{len(cards)}</span></h2>'
+            f'<h2 class="v-h2">{_v(t(lang, sec_id))}<span class="v-n">{len(cards)}</span>{trunc}</h2>'
             f'{extra_note}{inner}</div>'
         )
 
@@ -2183,8 +2577,9 @@ def explore(d: dict[str, Any], lang: str, *, embed: bool = True) -> str:
             f'{"".join(sec_html)}{foot}</div>')
 
 
-def attention(d: dict[str, Any], lang: str, *, embed: bool = True) -> str:
+def attention(d: dict[str, Any], lang: str, *, embed: bool = True, interactive: bool | None = None) -> str:
     """PHASE-69 S2: Dedicated 3-section Attention & Repairs triage screen (zero tables, full Phase 57 bulk support)."""
+    show_edits = embed if interactive is None else interactive
     conv = d["conv"]
     cid = conv["id"]
 
@@ -2192,8 +2587,8 @@ def attention(d: dict[str, Any], lang: str, *, embed: bool = True) -> str:
     queue = d.get("queue") or []
     attn_cards = []
     for issue_html, text_html, turn_html, acts_html in queue:
-        rqs = "".join(_RQ_MARK.findall(acts_html)) if embed else ""
-        rps = _RQ_MARK.sub("", acts_html).strip() if embed else ""
+        rqs = "".join(_RQ_MARK.findall(acts_html)) if show_edits else ""
+        rps = _RQ_MARK.sub("", acts_html).strip() if show_edits else ""
         check_html = f'<span class="v-card-check">{rqs}</span>' if rqs else ""
         turn_str = str(turn_html or "")
         turn_disp = turn_link(int(turn_str), f"t{turn_str}") if turn_str.isdigit() else turn_str
@@ -2218,7 +2613,7 @@ def attention(d: dict[str, Any], lang: str, *, embed: bool = True) -> str:
         against = c.get("against") or {}
         fields = _corrections(against) if against.get("predicate") else []
         acts = ""
-        if embed:
+        if show_edits:
             if ckind == "canon" and against.get("id") is not None:
                 acts = (_act("fact_lock", against["id"]) + _act("fact_retract", against["id"])
                         + _fix(against["id"], fields, lock=True) + _fix(c["fact"], fields))
@@ -2253,7 +2648,7 @@ def attention(d: dict[str, Any], lang: str, *, embed: bool = True) -> str:
     batch_html = "".join(
         f'<div class="v-card"><div class="v-card-main">{_v(_it(lang, "rs.batch").format(n=len(reps)))} '
         f'{timestamp(reps[-1]["created_at"])}</div>'
-        + (f'<div class="v-card-acts">{_act("undo_batch", batch)}</div>' if embed else "") + '</div>'
+        + (f'<div class="v-card-acts">{_act("undo_batch", batch)}</div>' if show_edits else "") + '</div>'
         for batch, reps in batches.items()
     )
     repair_cards = []
@@ -2265,13 +2660,13 @@ def attention(d: dict[str, Any], lang: str, *, embed: bool = True) -> str:
             acts = ""
         elif rep.get("via"):
             st_badge = f'<span class="v-tag k-warn">{_v(_it(lang, "rs.via").format(names=", ".join(rep["via"])))}</span>'
-            acts = _undo(rep) if embed else ""
+            acts = _undo(rep) if show_edits else ""
         elif rep.get("applied"):
             st_badge = f'<span class="v-tag k-owner">{_v(_it(lang, "rs.applied"))}</span>'
-            acts = _undo(rep) if embed else ""
+            acts = _undo(rep) if show_edits else ""
         else:
             st_badge = f'<span class="v-tag k-warn">{_v(_it(lang, "rs.unmatched"))}</span>'
-            acts = _undo(rep) if embed else ""
+            acts = _undo(rep) if show_edits else ""
         val_html = _repair_value(rep, lang)
         repair_cards.append(
             f'<div class="v-card">'

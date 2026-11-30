@@ -574,13 +574,21 @@ export function createRepairsController(ctx: RepairsContext): RepairsController 
     updateBulk();
   }
 
-  /** Inline form for `fact_add`: pick a recent message, enter predicate/subject/object/value, and submit. */
+  let factAddDlSeq = 0;
+
+  /** Inline form for `fact_add`: pick a recent message (or jump to a past turn), enter predicate/subject/object/value with entity autocomplete, and submit. */
   async function buildFactAdd(conversation: string): Promise<void> {
     interface MsgRow { host_logical_id: string; turn: number; position: number; role: string; name: string | null; preview: string }
     factAddCard.replaceChildren(el('b', { text: L('fa.title') }), el('p', { class: 'sub', text: L('act.working') }));
     let msgs: MsgRow[];
+    let entities: EntityRow[] = [];
     try {
-      msgs = await deps.api<MsgRow[]>('GET', `/v1/conversations/${conversation}/messages?limit=40`, undefined, 15_000);
+      const [m, e] = await Promise.all([
+        deps.api<MsgRow[]>('GET', `/v1/conversations/${conversation}/messages?limit=40`, undefined, 15_000),
+        deps.api<EntityRow[]>('GET', `/v1/conversations/${conversation}/entities`, undefined, 15_000).catch(() => [] as EntityRow[]),
+      ]);
+      msgs = Array.isArray(m) ? m : [];
+      entities = Array.isArray(e) ? e : [];
     } catch (error) {
       factAddCard.replaceChildren(el('b', { text: L('fa.title') }), el('p', { class: 'msg err', text: errorText(lang, error) }));
       return;
@@ -616,17 +624,112 @@ export function createRepairsController(ctx: RepairsContext): RepairsController 
       { pred: 'event', subjectTypes: ['character', 'place', 'item', 'group', 'concept'], objectTypes: null, needsValue: true },
       { pred: 'world_fact', subjectTypes: ['item', 'place', 'group', 'concept'], objectTypes: null, needsValue: true },
     ];
+    const formatMsgOption = (m: MsgRow): string =>
+      `t${m.turn} #${m.position} (${m.name || m.role}) ${(m.preview ?? '').slice(0, 48)}`;
+    const seenMsgIds = new Set(msgs.map((m) => m.host_logical_id));
     const msgSel = el('select', { 'aria-label': L('fa.msg') }, ...msgs.map((m) =>
-      el('option', { value: m.host_logical_id, text: `t${m.turn} #${m.position} (${m.name || m.role}) ${m.preview.slice(0, 48)}` })));
+      el('option', { value: m.host_logical_id, text: formatMsgOption(m) })));
+
+    // Past-turn jump (PHASE-77): load messages from any earlier turn and prepend/select in msgSel.
+    const turnInput = el('input', {
+      type: 'number',
+      min: 0,
+      step: 1,
+      class: 'fact-turn-input',
+      placeholder: L('fa.turn_placeholder'),
+      'aria-label': L('fa.turn_label'),
+    });
+    const turnLoad = el('button', { type: 'button', class: 'mini fact-turn-load', text: L('fa.turn_load') });
+    const turnMsg = el('span', { class: 'msg' });
+    const loadPastTurn = async () => {
+      const raw = turnInput.value.trim();
+      const n = Number(raw);
+      if (raw === '' || !Number.isInteger(n) || n < 0) {
+        say(turnMsg, L('fa.turn_invalid'), 'err');
+        return;
+      }
+      turnLoad.disabled = true;
+      say(turnMsg, L('act.working'));
+      try {
+        const rows = await deps.api<MsgRow[]>(
+          'GET',
+          `/v1/conversations/${conversation}/messages?turn=${n}`,
+          undefined,
+          15_000,
+        );
+        if (!Array.isArray(rows) || !rows.length) {
+          say(turnMsg, L('fa.turn_empty', { n }), 'warn');
+          return;
+        }
+        const toPrepend: HTMLOptionElement[] = [];
+        for (const m of rows) {
+          if (seenMsgIds.has(m.host_logical_id)) continue;
+          seenMsgIds.add(m.host_logical_id);
+          toPrepend.push(el('option', { value: m.host_logical_id, text: formatMsgOption(m) }));
+        }
+        if (toPrepend.length) msgSel.prepend(...toPrepend);
+        msgSel.value = rows[0]!.host_logical_id;
+        say(turnMsg, L('fa.turn_loaded', { n, c: rows.length }), 'ok');
+      } catch (error) {
+        say(turnMsg, errorText(lang, error), 'err');
+      } finally {
+        turnLoad.disabled = false;
+      }
+    };
+    turnLoad.addEventListener('click', () => void loadPastTurn());
+    turnInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); void loadPastTurn(); }
+    });
+    const turnRow = el('div', { class: 'fact-turn-row' },
+      el('span', { class: 'muted', text: L('fa.turn_label') }),
+      turnInput,
+      turnLoad,
+      turnMsg);
+
+    // Dynamic entity autocomplete datalists filtered by subject/object type (PHASE-77).
+    const dlBase = `nmos-fa-${++factAddDlSeq}`;
+    const subjList = el('datalist', { id: `${dlBase}-subj` });
+    const objList = el('datalist', { id: `${dlBase}-obj` });
+    const hidList = el('datalist', { id: `${dlBase}-hid` });
+
+    const entityNamesForType = (type: string): string[] => {
+      const seen = new Set<string>();
+      const out: string[] = [];
+      const add = (raw: string | null | undefined) => {
+        const v = (raw ?? '').trim();
+        if (v && !seen.has(v)) { seen.add(v); out.push(v); }
+      };
+      for (const e of entities) {
+        if (type && e.type !== type) continue;
+        add(e.name);
+        if (Array.isArray(e.names)) for (const n of e.names) add(n);
+        if (Array.isArray(e.aliases)) {
+          for (const a of e.aliases) { add(a.name); add(a.other); }
+        }
+      }
+      return out;
+    };
+    const fillDatalist = (list: HTMLDataListElement, names: string[]) => {
+      list.replaceChildren(...names.map((n) => el('option', { value: n })));
+    };
+    fillDatalist(hidList, entityNamesForType('character'));
+
     const predSel = el('select', { 'aria-label': L('fa.pred') }, ...preds.map((spec) =>
       el('option', { value: spec.pred, text: L(`fp.${spec.pred}` as StringKey) })));
     const subjTypeSel = el('select', { 'aria-label': L('fa.subj_type') });
     const objTypeSel = el('select', { 'aria-label': L('fa.obj_type') });
-    const subj = el('input', { type: 'text', placeholder: L('fa.subj'), 'aria-label': L('fa.subj') });
-    const obj = el('input', { type: 'text', placeholder: L('fa.obj'), 'aria-label': L('fa.obj') });
+    const subj = el('input', { type: 'text', list: subjList.id, placeholder: L('fa.subj'), 'aria-label': L('fa.subj') });
+    const obj = el('input', { type: 'text', list: objList.id, placeholder: L('fa.obj'), 'aria-label': L('fa.obj') });
     const val = el('input', { type: 'text', placeholder: L('fa.val'), 'aria-label': L('fa.val') });
-    const hid = el('input', { type: 'text', placeholder: L('fa.hidden'), 'aria-label': L('fa.hidden') });
+    const hid = el('input', { type: 'text', list: hidList.id, placeholder: L('fa.hidden'), 'aria-label': L('fa.hidden') });
     const currentSpec = (): FactPredSpec => preds.find((x) => x.pred === predSel.value) ?? preds[0]!;
+    const syncEntityLists = () => {
+      const spec = currentSpec();
+      const sType = subjTypeSel.value || spec.subjectTypes[0] || '';
+      fillDatalist(subjList, entityNamesForType(sType));
+      const oType = spec.objectTypes && spec.objectTypes.length ? (objTypeSel.value || spec.objectTypes[0] || '') : '';
+      fillDatalist(objList, oType ? entityNamesForType(oType) : []);
+    };
     const syncPredFields = () => {
       const spec = currentSpec();
       const prevSubj = subjTypeSel.value;
@@ -647,8 +750,11 @@ export function createRepairsController(ctx: RepairsContext): RepairsController 
         objTypeSel.style.display = 'none';
       }
       val.style.display = spec.needsValue ? '' : 'none';
+      syncEntityLists();
     };
     predSel.addEventListener('change', syncPredFields);
+    subjTypeSel.addEventListener('change', syncEntityLists);
+    objTypeSel.addEventListener('change', syncEntityLists);
     syncPredFields();
     const save = el('button', { class: 'primary', text: L('save') });
     const cancel = el('button', { text: L('cancel') });
@@ -682,8 +788,9 @@ export function createRepairsController(ctx: RepairsContext): RepairsController 
       }
     });
     factAddCard.replaceChildren(el('b', { text: L('fa.title') }),
-      el('div', { class: 'row' }, msgSel), el('div', { class: 'row' }, predSel, subjTypeSel),
+      el('div', { class: 'row' }, msgSel), turnRow, el('div', { class: 'row' }, predSel, subjTypeSel),
       el('div', { class: 'row' }, subj, objTypeSel, obj), el('div', { class: 'row' }, val, hid),
+      subjList, objList, hidList,
       el('div', { class: 'btns' }, save, cancel), formMsg);
   }
 

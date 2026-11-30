@@ -29,6 +29,7 @@ from nmos_sidecar import (
     rerank,
     retrieval,
     summaries,
+    views,
 )
 from nmos_sidecar.entities import Resolution
 from nmos_sidecar.rerank import Reranker
@@ -453,11 +454,12 @@ def test_w03_replay_sequence_dedupes_consecutive_rerolls_under_v21(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# W0-4: Standalone browser /views/* token propagation & read-only embed=False
+# W0-4: Standalone browser /views/* token propagation, nonce CSP & edit console (upgraded in Phase 77)
 # ---------------------------------------------------------------------------
 
 def test_w04_views_browser_routes_propagate_token_and_hide_empty_edit_drawers(migrated):
-    """All 8 /views/* routes propagate ?token=, /inspector links /views/chats?token=, and embed=False omits edit drawers."""
+    """All 8 /views/* routes propagate ?token= with nonce CSP & no-store, /inspector links /views/chats?token=,
+    browser /explore,/attention,/person expose Phase 77 live console markers, and read-only embed=False omits drawers."""
     tok = "tok-phase73-views"
     with make_client(migrated, auth_token=tok, **settings_for("full")) as client:
         client.headers["Authorization"] = f"Bearer {tok}"
@@ -484,9 +486,18 @@ def test_w04_views_browser_routes_propagate_token_and_hide_empty_edit_drawers(mi
             assert res.status_code == 200, f"{url} returned {res.status_code}"
             html = res.text
             assert f"token={tok}" in html, f"{url} dropped token in chrome/links"
+            csp = res.headers["content-security-policy"]
+            assert "'nonce-" in csp and "'unsafe-inline'" not in csp and "connect-src 'self'" in csp
+            assert res.headers.get("cache-control") == "no-store"
             if any(k in url for k in ("/explore", "/attention", "/person/")):
-                assert 'class="v-edit"' not in html, f"{url} rendered empty panel-only edit drawer in browser mode"
-                assert "data-repair=" not in html, f"{url} rendered panel-only repair marker in browser mode"
+                assert f'data-conv="{cid}"' in html, f"{url} missing browser console conversation id"
+                assert 'data-auth-required="1"' in html
+
+        # Explicit read-only views.explore(..., embed=False) (default interactive=None) still omits drawers
+        ro_html = views.explore({"conv": {"id": cid, "name": "Test", "turns": 1}, "facts": [
+            {"id": "f1", "predicate": "located_in", "subject": "Hana", "object": "Lighthouse", "turn": 0, "position": 0}
+        ]}, "ko", embed=False)
+        assert 'class="v-edit"' not in ro_html and "data-repair=" not in ro_html
 
         # Inspector index link to /views/chats must also preserve token
         insp = client.get(f"/inspector?token={tok}")

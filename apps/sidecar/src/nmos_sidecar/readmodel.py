@@ -167,8 +167,15 @@ def traces(conn: psycopg.Connection, conv_id: UUID, limit: int = 30) -> list[dic
     return conn.execute(
         """
         SELECT id, created_at, left(query, 160) AS query, freshness, token_estimate,
+               policy, budget_tokens,
                jsonb_array_length(candidates) AS candidates, jsonb_array_length(selected) AS selected,
-               jsonb_array_length(excluded_in_context) AS excluded, latency_ms, recall_options
+               jsonb_array_length(excluded_in_context) AS excluded, latency_ms, recall_options,
+               coalesce((SELECT count(*) FROM jsonb_array_elements(coalesce(lines, '[]'::jsonb)) e
+                         WHERE (e->>'placed')::boolean IS TRUE AND coalesce(e->>'label', '') <> 'hidden'), 0)::int
+                   AS placed_count,
+               coalesce((SELECT count(*) FROM jsonb_array_elements(coalesce(lines, '[]'::jsonb)) e
+                         WHERE (e->>'placed')::boolean IS NOT TRUE AND coalesce(e->>'label', '') <> 'hidden'), 0)::int
+                   AS dropped_count
         FROM retrieval_trace WHERE conversation_id = %s ORDER BY created_at DESC LIMIT %s
         """,
         (conv_id, limit),

@@ -24,6 +24,7 @@ from .config import EMBED_MAX_CHUNKS, RERANK_TIMEOUT_MS, Settings, extra_body_er
 from . import rerank, vertex
 from .llm import ChatModel, Embedder, LLMError, Observer, chat_headers
 from .parsers import RuleSet, compile_rules, load_rules
+from .policies import DEFAULT_POLICY
 from . import state
 
 EDITABLE: dict[str, type] = {
@@ -334,7 +335,8 @@ def public_view(settings: Settings, overrides: dict[str, Any], rules: RuleSet) -
                    "embed_timeout_ms": settings.embed_timeout_ms,
                    "top_k": settings.recall_top_k, "facts_limit": settings.facts_limit,
                    "events_limit": settings.events_limit,
-                   "threads_limit": settings.threads_limit, "pin_at_mentions": settings.pin_at_mentions},
+                   "threads_limit": settings.threads_limit, "pin_at_mentions": settings.pin_at_mentions,
+                   "packet_policy": settings.packet_policy or DEFAULT_POLICY},
         "rerank": {"url": settings.rerank_url, "model": settings.rerank_model,
                    "timeout_ms": settings.rerank_timeout_ms, "format": settings.rerank_format,
                    "key_set": bool(settings.rerank_api_key), "configured": reranker(settings) is not None,
@@ -379,6 +381,99 @@ def test_embeddings(url: str, model: str, api_key: str, observer: Observer | Non
         return {"ok": True, "ms": round((time.perf_counter() - started) * 1000), "dimensions": len(vec)}
     except LLMError as exc:
         return {"ok": False, "ms": round((time.perf_counter() - started) * 1000), "error": str(exc)}
+
+
+def test_rerank(
+    url: str,
+    model: str,
+    api_key: str,
+    timeout_ms: int | None = None,
+    format: str = "standard",  # noqa: A002
+    observer: Observer | None = None,
+) -> dict[str, Any]:
+    """One live non-generative test call against a configured or candidate rerank endpoint (PHASE-77)."""
+    import httpx
+
+    started = time.perf_counter()
+    mono = time.monotonic()
+    clean_url = (url or "").strip()
+    clean_model = (model or "").strip()
+    if not clean_url or not clean_model:
+        return {"ok": False, "ms": 0, "error": "URL and model are required"}
+    if format not in rerank.FORMATS:
+        return {"ok": False, "ms": 0, "error": f"format must be {' or '.join(rerank.FORMATS)}"}
+    eff_ms = rerank.DEFAULT_TIMEOUT_MS if timeout_ms is None else timeout_ms
+    if (
+        isinstance(eff_ms, bool)
+        or not isinstance(eff_ms, int)
+        or not (RERANK_TIMEOUT_MS[0] <= eff_ms <= RERANK_TIMEOUT_MS[1])
+    ):
+        return {
+            "ok": False,
+            "ms": 0,
+            "error": f"timeout_ms must be between {RERANK_TIMEOUT_MS[0]} and {RERANK_TIMEOUT_MS[1]}",
+        }
+    target = rerank.endpoint(clean_url)
+    docs = ["Hana hid the silver key in the lighthouse.", "The rain stopped at noon."]
+    payload = {"model": clean_model, "query": "lighthouse key", "documents": docs, "top_n": len(docs)}
+    timeout_s = eff_ms / 1000.0
+
+    def _obs(outcome: str, *, status: int | None = None, error: Any = None) -> None:
+        if observer is not None:
+            try:
+                observer({
+                    "model": clean_model,
+                    "url": target,
+                    "started": mono,
+                    "outcome": outcome,
+                    "http_status": status,
+                    "error": error,
+                    "api_key": api_key,
+                })
+            except Exception:  # noqa: BLE001
+                pass
+
+    try:
+        res = rerank._bounded(lambda: rerank._post(target, payload, rerank._headers(api_key), timeout_s, None), timeout_s)
+    except rerank._PoolBusy:
+        _obs("transport", error="PoolBusy")
+        return {"ok": False, "ms": round((time.perf_counter() - started) * 1000), "error": "reranker worker pool busy"}
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        _obs("timeout", error=type(exc).__name__)
+        return {
+            "ok": False,
+            "ms": round((time.perf_counter() - started) * 1000),
+            "error": f"reranker timed out after {eff_ms} ms",
+        }
+    except (httpx.HTTPError, ValueError, OSError) as exc:
+        _obs("transport", error=type(exc).__name__)
+        return {
+            "ok": False,
+            "ms": round((time.perf_counter() - started) * 1000),
+            "error": f"{type(exc).__name__}: {rerank._safe_url(clean_url)}",
+        }
+    elapsed = round((time.perf_counter() - started) * 1000)
+    if not (200 <= res.status_code < 300):
+        detail = " ".join((res.text or "").split())[:200]
+        if api_key and len(api_key) >= 4:
+            detail = detail.replace(api_key, "[redacted]")
+        _obs("http", status=res.status_code, error=detail or f"HTTP {res.status_code}")
+        return {"ok": False, "ms": elapsed, "error": f"HTTP {res.status_code}" + (f": {detail}" if detail else "")}
+    try:
+        body = res.json()
+    except ValueError:
+        _obs("bad_reply", error="not JSON")
+        return {"ok": False, "ms": elapsed, "error": "reranker response was not valid JSON"}
+    scores = rerank.parse_scores(body, len(docs))
+    if scores is None:
+        _obs("bad_reply", error="unexpected response shape")
+        return {
+            "ok": False,
+            "ms": elapsed,
+            "error": "unexpected reranker response shape (expected results/data with index & relevance_score)",
+        }
+    _obs("ok")
+    return {"ok": True, "ms": elapsed, "scores": [round(s, 4) for s in scores]}
 
 
 def list_models(url: str, api_key: str, kind: str = "llm") -> dict[str, Any]:

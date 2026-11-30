@@ -19,7 +19,7 @@
 "use strict";
 (() => {
   // src/build.ts
-  var PLUGIN_BUILD = true ? "nmos-build:dfa09e86aa28".replace("nmos-build:", "") : "dev";
+  var PLUGIN_BUILD = true ? "nmos-build:4fa071a15a77".replace("nmos-build:", "") : "dev";
 
   // src/canonical.ts
   function normalizeText(value) {
@@ -453,6 +453,7 @@ ${part}`;
   var DEFAULT_KEEP_RECENT_TURNS = 16;
   var MIN_KEEP_RECENT_TURNS = 4;
   var MAX_KEEP_RECENT_TURNS = 200;
+  var DEFAULT_RERANK_TIMEOUT_MS = 600;
   var MIN_RERANK_TIMEOUT_MS = 50;
   var MAX_RERANK_TIMEOUT_MS = 5e3;
   var SECTIONS = ["conn", "llm", "emb", "rerank", "tune", "trim"];
@@ -557,6 +558,14 @@ ${part}`;
     const w = Number(wait.trim());
     const d = Number(deadline.trim()) || DEFAULT_DEADLINE_MS;
     return wait.trim() !== "" && Number.isFinite(w) && w > d - EMBED_WAIT_MARGIN_MS;
+  }
+  function combinedTimeoutTooLong(embedWait, rerankTimeout, rerankOn, deadline) {
+    const e = Number.isFinite(embedWait) && embedWait > 0 ? embedWait : 0;
+    const r = rerankOn && Number.isFinite(rerankTimeout) && rerankTimeout > 0 ? rerankTimeout : 0;
+    const total = e + r;
+    if (total <= 0) return false;
+    const d = Number.isFinite(deadline) && deadline > 0 ? deadline : DEFAULT_DEADLINE_MS;
+    return total > d - EMBED_WAIT_MARGIN_MS;
   }
   function connArgs(v) {
     return {
@@ -1676,8 +1685,8 @@ ${part}`;
       "Read another chat's memory once now and link it to this chat. Neither chat is modified."
     ],
     "carry.policy_note": [
-      "\uC774\uC5B4\uBC1B\uC740 \uAE30\uC5B5\uC740 \uC0AC\uC774\uB4DC\uCE74\uC5D0\uC11C \uC0C8 \uAE30\uC5B5 \uC815\uCC45(packet-v20)\uC744 \uC120\uD0DD\uD55C \uB3D9\uC548\uC5D0\uB9CC \uB2F5\uC7A5\uC5D0 \uBC18\uC601\uB418\uBA70, \uD328\uB110 \uD654\uBA74\uC5D0\uC11C\uB294 \uC815\uCC45\uACFC \uC0C1\uAD00\uC5C6\uC774 \uC5F0\uACB0\uC774 \uBCF4\uC785\uB2C8\uB2E4.",
-      "Carried memory reaches replies only while the new memory policy (packet-v20) is selected on the sidecar; the panel screens show the link either way."
+      "\uC774\uC5B4\uBC1B\uC740 \uAE30\uC5B5\uC740 \uAE30\uBCF8 \uAE30\uC5B5 \uC815\uCC45(packet-v22, packet-v20 \uC774\uC0C1)\uC5D0\uC11C \uC790\uB3D9\uC73C\uB85C \uB2F5\uC7A5\uC5D0 \uBC18\uC601\uB418\uBA70, \uAD6C\uBC84\uC804 \uC815\uCC45(packet-v19 \uC774\uD558)\uC744 \uC120\uD0DD\uD55C \uACBD\uC6B0\uC5D0\uB9CC \uC0DD\uB7B5\uB429\uB2C8\uB2E4. \uD328\uB110 \uD654\uBA74\uC5D0\uC11C\uB294 \uC815\uCC45\uACFC \uC0C1\uAD00\uC5C6\uC774 \uC5F0\uACB0\uC774 \uBCF4\uC785\uB2C8\uB2E4.",
+      "Carried memory applies to replies by default under packet-v22 (packet-v20+) and is omitted only if an older policy (packet-v19 or earlier) is selected; the panel screens show the link either way."
     ],
     "carry.source": ["\uC6D0\uBCF8 \uCC44\uD305", "Source chat"],
     "carry.no_other": ["\uC774\uC5B4\uBC1B\uC744 \uB2E4\uB978 \uCC44\uD305\uC774 \uC544\uC9C1 \uC5C6\uC2B5\uB2C8\uB2E4.", "No other recorded chats are available to carry from."],
@@ -1890,7 +1899,96 @@ ${part}`;
       "\uC774 \uC0AC\uC774\uB4DC\uCE74 \uBC84\uC804\uC740 \uACE0\uC544 \uB300\uD654 \uC815\uB9AC \uAE30\uB2A5\uC744 \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4. \uC0AC\uC774\uB4DC\uCE74\uB97C \uC5C5\uB370\uC774\uD2B8\uD574 \uC8FC\uC138\uC694.",
       "This sidecar version does not support orphan cleanup. Please update the sidecar."
     ],
-    "orph.unnamed": ["(\uC774\uB984 \uC5C6\uC74C)", "(unnamed)"]
+    "orph.unnamed": ["(\uC774\uB984 \uC5C6\uC74C)", "(unnamed)"],
+    // PHASE-77: Trace X-Ray, Settings 2-tier collapse, Reranker test, combined timeout guard, scope lock, fact_add past-turn
+    "mem.diag_xray": ["X-Ray \uCD94\uC801", "Trace X-Ray"],
+    "xray.title": ["\uAE30\uC5B5 \uCD94\uC801 X-Ray", "Memory Trace X-Ray"],
+    "xray.sub": [
+      "\uCD5C\uADFC \uC694\uCCAD 20\uAC74\uC5D0\uC11C \uC5B4\uB5A4 \uAE30\uC5B5\uC774 \uC804\uB2EC\uB418\uC5C8\uACE0 \uC65C \uC81C\uC678\uB418\uC5C8\uB294\uC9C0 \uD655\uC778\uD558\uACE0, \uBB34\uB8CC \uB9AC\uD50C\uB808\uC774\uB85C \uC815\uCC45 \uCC28\uC774\uB97C \uBE44\uAD50\uD569\uB2C8\uB2E4.",
+      "Inspect what was placed or excluded across the last 20 requests, and compare policies with zero-cost replay."
+    ],
+    "xray.recent": ["\uCD5C\uADFC \uC694\uCCAD (\uCD5C\uB300 20\uAC74)", "Recent requests (last 20)"],
+    "xray.empty": ["\uC774 \uCC44\uD305\uC758 \uAE30\uC5B5 \uAC80\uC0C9 \uAE30\uB85D\uC774 \uC544\uC9C1 \uC5C6\uC2B5\uB2C8\uB2E4.", "No recall traces recorded for this chat yet."],
+    "xray.loading": ["\uCD94\uC801 \uAE30\uB85D\uC744 \uBD88\uB7EC\uC624\uB294 \uC911\u2026", "Loading trace\u2026"],
+    "xray.placed": ["\uC804\uB2EC\uB428", "Placed"],
+    "xray.excluded": ["\uC81C\uC678\uB428", "Excluded"],
+    "xray.filter_all": ["\uC804\uCCB4 ({n})", "All ({n})"],
+    "xray.filter_placed": ["\uC804\uB2EC\uB428 ({n})", "Placed ({n})"],
+    "xray.filter_excluded": ["\uC81C\uC678\uB428 ({n})", "Excluded ({n})"],
+    "xray.ledger_title": ["\uC804\uB2EC\uB428 vs \uC81C\uC678 \uC0AC\uC720", "Placed vs Excluded"],
+    "xray.ledger_empty": ["\uC870\uAC74\uC5D0 \uB9DE\uB294 \uD56D\uBAA9\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.", "No lines match this filter."],
+    "xray.tokens": ["\uD1A0\uD070 {used} / {budget}", "Tokens {used} / {budget}"],
+    "xray.fits_at": ["\uC804\uBD80 \uB2F4\uC73C\uB824\uBA74 \uC57D {n} tok", "Fits all at ~{n} tok"],
+    "xray.intent": ["\uC758\uB3C4: {v}", "Intent: {v}"],
+    "xray.two_hop": ["2-Hop +{n}", "2-Hop +{n}"],
+    "xray.rerank_on": ["\uC7AC\uC815\uB82C \uC801\uC6A9", "Rerank ON"],
+    "xray.rerank_off": ["\uC7AC\uC815\uB82C \uBBF8\uC0AC\uC6A9", "Rerank OFF"],
+    "xray.echoed": ["\uB2F5\uC7A5 \uBC18\uC601\uB428", "Echoed"],
+    "xray.leak": ["\uBE44\uBC00 \uB204\uCD9C \uC758\uC2EC", "Possible leak"],
+    "xray.lat_lexical": ["\uC5B4\uD718 {ms}ms", "Lexical {ms}ms"],
+    "xray.lat_keywords": ["\uD0A4\uC6CC\uB4DC {ms}ms", "Keywords {ms}ms"],
+    "xray.lat_embed": ["\uC784\uBCA0\uB529 {ms}ms", "Embed {ms}ms"],
+    "xray.lat_rerank": ["\uC7AC\uC815\uB82C {ms}ms", "Rerank {ms}ms"],
+    "xray.lat_quote": ["\uC778\uC6A9 {ms}ms", "Quote {ms}ms"],
+    "xray.lat_total": ["\uCD1D {ms}ms", "Total {ms}ms"],
+    "xray.why_placed": ["\uC804\uB2EC\uB428", "Placed"],
+    "xray.why_budget": ["\uC608\uC0B0 \uCD08\uACFC", "Budget cap"],
+    "xray.why_repeats": ["\uC911\uBCF5 \uC0DD\uB7B5", "Duplicate"],
+    "xray.why_restates": ["\uC774\uBBF8 \uD3EC\uD568\uB428", "Restates"],
+    "xray.why_below_floor": ["\uAD00\uB828\uB3C4 \uBBF8\uB2EC", "Below floor"],
+    "xray.why_resting": ["\uBC18\uBCF5 \uD734\uC2DD \uC911", "Resting"],
+    "xray.why_state_cap": ["\uC0C1\uD0DC \uD55C\uB3C4", "State cap"],
+    "xray.why_story_cap": ["\uC774\uC57C\uAE30 \uD55C\uB3C4", "Story cap"],
+    "xray.why_cast_cap": ["\uC778\uBB3C \uD55C\uB3C4", "Cast cap"],
+    "xray.why_gone_cap": ["\uC885\uB8CC \uD55C\uB3C4", "Gone cap"],
+    "xray.why_in_cast": ["\uC778\uBB3C \uCE74\uB4DC \uD3EC\uD568", "In cast"],
+    "xray.why_withheld": ["\uBE44\uBC00/\uBAA8\uB4DC \uBCF4\uB958", "Withheld"],
+    "xray.why_secret": ["\uBE44\uBC00 \uBCF4\uB958", "Secret withheld"],
+    "xray.replay_title": ["\uBB34\uB8CC \uB9AC\uD50C\uB808\uC774 \uBE44\uAD50 (\uBAA8\uB378 \uD638\uCD9C 0\uD68C)", "Zero-cost replay comparison (0 model calls)"],
+    "xray.replay_policy": ["\uBE44\uAD50 \uC815\uCC45", "Policy"],
+    "xray.replay_norm": ["\uC815\uADDC\uD654", "Normalizer"],
+    "xray.replay_budget": ["\uC608\uC0B0 (\uC120\uD0DD)", "Budget (optional)"],
+    "xray.replay_btn": ["\uBB34\uB8CC \uB9AC\uD50C\uB808\uC774 \uBE44\uAD50", "Compare replay"],
+    "xray.replay_running": ["\uB9AC\uD50C\uB808\uC774 \uACC4\uC0B0 \uC911\u2026", "Running replay\u2026"],
+    "xray.replay_same": ["\uC6D0\uBCF8\uACFC \uBE44\uAD50\uD574 \uBCC0\uACBD\uB41C \uC804\uB2EC \uD56D\uBAA9\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.", "No placed-line differences from original."],
+    "xray.replay_summary": [
+      "{pol} \xB7 {tok} tok ({delta}) \xB7 \uCD94\uAC00 +{add} / \uC81C\uAC70 -{del}",
+      "{pol} \xB7 {tok} tok ({delta}) \xB7 +{add} added / -{del} removed"
+    ],
+    "xray.replay_reproduced": ["\uC6D0\uBCF8 \uC7AC\uD604 \uC77C\uCE58", "Exact match"],
+    "xray.replay_not_reproduced": ["\uC6D0\uBCF8\uACFC \uCC28\uC774 \uC788\uC74C", "Differs from original"],
+    "xray.replay_status": ["\uB9AC\uD50C\uB808\uC774 \uBD88\uAC00: {status}", "Replay unavailable: {status}"],
+    "xray.no_query": ["(\uC9C8\uBB38 \uD14D\uC2A4\uD2B8 \uC5C6\uC74C)", "(no query text)"],
+    "set.adv_recall": ["\uACE0\uAE09 \uAC80\uC0C9 \xB7 \uCD94\uCD9C \uC138\uBD80 \uC124\uC815", "Advanced recall & extraction tuning"],
+    "set.adv_llm": ["\uACE0\uAE09 \uC694\uCCAD \uC635\uC158 (\uCD94\uAC00 JSON \xB7 \uCD94\uB860 \uAC15\uB3C4 \xB7 temperature)", "Advanced request options (extra JSON \xB7 reasoning \xB7 temperature)"],
+    "rerank.test": ["\uC5F0\uACB0 \uD14C\uC2A4\uD2B8", "Test"],
+    "rerank.testing": ["\uC7AC\uC815\uB82C \uBAA8\uB378 \uD655\uC778 \uC911\u2026", "Testing reranker\u2026"],
+    "rerank.test_ok": ["\uC5F0\uACB0\uB428 ({ms}ms)", "Connected ({ms}ms)"],
+    "rerank.test_scores": [" \xB7 \uC810\uC218 [{s}]", " \xB7 scores [{s}]"],
+    "rerank.test_failed": ["\uC7AC\uC815\uB82C \uD14C\uC2A4\uD2B8 \uC2E4\uD328: {e}", "Reranker test failed: {e}"],
+    "rerank.need_url_model": ["\uC8FC\uC18C\uC640 \uBAA8\uB378\uC744 \uBAA8\uB450 \uC785\uB825\uD55C \uB4A4 \uD14C\uC2A4\uD2B8\uD574 \uC8FC\uC138\uC694.", "Enter both an address and a model before testing."],
+    "tune.combined_tight": [
+      "\uC784\uBCA0\uB529 \uB300\uAE30({e}ms) + \uC7AC\uC815\uB82C \uB300\uAE30({r}ms) = {sum}ms\uAC00 \uC694\uCCAD \uC81C\uD55C \uC2DC\uAC04({d}ms)\uC5D0 \uBE44\uD574 \uB108\uBB34 \uAE41\uB2C8\uB2E4(\uAD8C\uC7A5 \uD569\uACC4 {max}ms \uC774\uD558). \uC81C\uD55C \uC2DC\uAC04\uC744 \uB298\uB9AC\uAC70\uB098 \uB300\uAE30 \uC2DC\uAC04\uC744 \uC904\uC774\uC138\uC694.",
+      "Embedding wait ({e}ms) + reranker wait ({r}ms) = {sum}ms is too close to the request deadline ({d}ms; keep sum \u2264 {max}ms). Raise the deadline or lower the waits."
+    ],
+    "chat.scope_locked_title": ["\uB2E4\uB978 \uCC44\uD305 \uC124\uC815 \uBCF4\uD638 \uC7A0\uAE08 \uC911: {name}", "Edit lock active for another chat: {name}"],
+    "chat.scope_locked_sub": [
+      "\uD604\uC7AC PocketRisu\uC5D0 \uC5F4\uB9B0 \uCC44\uD305\uC774 \uC544\uB2D9\uB2C8\uB2E4. \uC2E4\uC218\uB85C \uB2E4\uB978 \uCC44\uD305 \uC124\uC815\uC744 \uBC14\uAFB8\uC9C0 \uC54A\uB3C4\uB85D \uBCC0\uACBD \uBC84\uD2BC\uC774 \uC7A0\uACA8 \uC788\uC2B5\uB2C8\uB2E4.",
+      "This is not the chat currently open in PocketRisu. Mutation controls are locked to prevent accidental edits."
+    ],
+    "chat.scope_unlock": ["\uC774 \uCC44\uD305 \uD3B8\uC9D1 \uC7A0\uAE08 \uD574\uC81C", "Unlock edits for this chat"],
+    "chat.scope_relock": ["\uB2E4\uC2DC \uC7A0\uADF8\uAE30", "Lock again"],
+    "chat.scope_unlocked": [
+      "\uC774 \uCC44\uD305({name})\uC758 \uC124\uC815 \uD3B8\uC9D1 \uC7A0\uAE08\uC774 \uD574\uC81C\uB418\uC5C8\uC2B5\uB2C8\uB2E4. \uB2E4\uB978 \uCC44\uD305\uC73C\uB85C \uC774\uB3D9\uD558\uBA74 \uB2E4\uC2DC \uC7A0\uAE41\uB2C8\uB2E4.",
+      "Editing unlocked for {name}. Switching chats will re-lock automatically."
+    ],
+    "home.engine_badge": ["\uD65C\uC131 \uC5D4\uC9C4", "Active engine"],
+    "fa.turn_label": ["\uACFC\uAC70 \uD134 \uC774\uB3D9", "Jump to past turn"],
+    "fa.turn_placeholder": ["\uD134 \uBC88\uD638", "Turn #"],
+    "fa.turn_load": ["\uBD88\uB7EC\uC624\uAE30", "Load"],
+    "fa.turn_empty": ["t{n} \uD134\uC5D0 \uBA54\uC2DC\uC9C0\uAC00 \uC5C6\uC2B5\uB2C8\uB2E4.", "No messages found at turn t{n}."],
+    "fa.turn_loaded": ["t{n} \uD134 \uBA54\uC2DC\uC9C0 {c}\uAC74\uC744 \uBD88\uB7EC\uC654\uC2B5\uB2C8\uB2E4.", "Loaded {c} message(s) from turn t{n}."],
+    "fa.turn_invalid": ["0 \uC774\uC0C1\uC758 \uD134 \uBC88\uD638\uB97C \uC785\uB825\uD574 \uC8FC\uC138\uC694.", "Enter a turn number (0 or more)."]
   };
   function t(lang, key, vars = {}) {
     const text2 = STRINGS[key][lang === "en" ? 1 : 0];
@@ -3972,7 +4070,9 @@ ${GUARD_LINE}` : "";
           version: res.version,
           features: res.features ?? {},
           pluginExpected: res.plugin?.expected ?? null,
-          install: res.install ?? null
+          install: res.install ?? null,
+          ...typeof res.policy === "string" && res.policy ? { policy: res.policy } : {},
+          ...typeof res.normalizer === "string" && res.normalizer ? { normalizer: res.normalizer } : {}
         });
       } catch (error) {
         info.error = error instanceof Error ? error.message : String(error);
@@ -6092,6 +6192,9 @@ ${GUARD_LINE}` : "";
         const on = Boolean(s.features?.[key]);
         pills.append(el("span", { class: on ? "pill on" : "pill", text: `${L(name)} ${on ? L("on") : L("off")}` }));
       }
+      if (s.connected && (s.policy || s.normalizer)) {
+        pills.append(el("span", { class: "pill on engine-badge", text: [s.policy, s.normalizer].filter(Boolean).join(" \xB7 ") }));
+      }
       features.append(s.connected ? pills : el("div", { class: "muted", text: "\u2014" }));
       const lastCard = el("div", { class: "card" }, el("h2", { text: L("status.last") }));
       if (s.last) {
@@ -7090,6 +7193,14 @@ ${GUARD_LINE}` : "";
   function createInspectorHelpers(ctx) {
     const { deps, lang, L, root, inspectorBody, factAddCard, repairs } = ctx;
     let inspectorTabCtrl = null;
+    const exploreState = /* @__PURE__ */ new Map();
+    let exploreSearchTimer = null;
+    const clearExploreTimer = () => {
+      if (exploreSearchTimer !== null) {
+        clearTimeout(exploreSearchTimer);
+        exploreSearchTimer = null;
+      }
+    };
     function place() {
       const open = Array.from(inspectorBody.querySelectorAll("details[id]")).filter((d) => d.open);
       return {
@@ -7173,6 +7284,7 @@ ${GUARD_LINE}` : "";
     }
     function enhance(page) {
       const inspectorPath = ctx.getInspectorPath();
+      clearExploreTimer();
       repairs.resetClosers();
       inspectorTabCtrl = null;
       for (const slot of Array.from(page.querySelectorAll(".v-filter"))) {
@@ -7264,28 +7376,40 @@ ${GUARD_LINE}` : "";
         const sections = Array.from(page.querySelectorAll(".v-sec[data-cat]"));
         if (slot) {
           const CATS = ["facts", "pairs", "threads", "epistemic", "items", "entities", "canon"];
+          const DEBOUNCE_CARD_THRESHOLD = 40;
+          const DEBOUNCE_MS = 140;
+          const convId = inspectorConversation(inspectorPath);
           const whoCounts = /* @__PURE__ */ new Map();
+          const cardHaystack = /* @__PURE__ */ new WeakMap();
+          const cardWho = /* @__PURE__ */ new WeakMap();
           let canonCount = 0;
           let nonCanonStoryCount = 0;
           for (const c of cards) {
+            cardHaystack.set(c, (c.textContent ?? "").toLowerCase());
             const isCanon = c.getAttribute("data-canon") === "1";
             if (isCanon) canonCount += 1;
             else if (["facts", "pairs", "items"].includes(c.getAttribute("data-cat") ?? "")) nonCanonStoryCount += 1;
             const rawWho = c.getAttribute("data-who") ?? "";
+            const whoSet = /* @__PURE__ */ new Set();
             for (const w of rawWho.split("|")) {
               const name2 = w.trim();
-              if (name2) whoCounts.set(name2, (whoCounts.get(name2) ?? 0) + 1);
+              if (name2) {
+                whoSet.add(name2);
+                whoCounts.set(name2, (whoCounts.get(name2) ?? 0) + 1);
+              }
             }
+            cardWho.set(c, whoSet);
           }
-          let activeCat = "all";
-          let includeCanon = canonCount > 0 && nonCanonStoryCount === 0;
+          const presentCats = CATS.filter((k) => cards.some((c) => c.getAttribute("data-cat") === k));
+          const saved = convId ? exploreState.get(convId) : void 0;
+          let activeCat = saved && (saved.activeCat === "all" || presentCats.includes(saved.activeCat)) ? saved.activeCat : "all";
+          let includeCanon = saved ? saved.includeCanon : canonCount > 0 && nonCanonStoryCount === 0;
           const catBtns = /* @__PURE__ */ new Map();
           const chipsRow = el("div", { class: "filter-chips" });
-          const presentCats = CATS.filter((k) => cards.some((c) => c.getAttribute("data-cat") === k));
           for (const k of ["all", ...presentCats]) {
             const btn = el("button", {
               type: "button",
-              class: `filter-chip${k === "all" ? " on" : ""}`,
+              class: `filter-chip${k === activeCat ? " on" : ""}`,
               "data-exp-cat": k,
               text: L(`exp.cat_${k}`)
             });
@@ -7299,6 +7423,7 @@ ${GUARD_LINE}` : "";
             chipsRow.append(btn);
           }
           const searchInput = el("input", { type: "search", placeholder: L("exp.search"), "aria-label": L("exp.search") });
+          if (saved?.query) searchInput.value = saved.query;
           const controls = el("div", { class: "exp-controls" }, searchInput);
           const whoNames = Array.from(whoCounts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([name2]) => name2);
           let whoSelect = null;
@@ -7309,6 +7434,7 @@ ${GUARD_LINE}` : "";
               el("option", { value: "", text: L("exp.who_all") }),
               ...whoNames.map((name2) => el("option", { value: name2, text: name2 }))
             );
+            if (saved?.selectedWho && whoNames.includes(saved.selectedWho)) whoSelect.value = saved.selectedWho;
             whoSelect.addEventListener("change", () => applyExploreFilter());
             controls.append(whoSelect);
           }
@@ -7325,7 +7451,6 @@ ${GUARD_LINE}` : "";
             });
             controls.append(canonBtn);
           }
-          const convId = inspectorConversation(inspectorPath);
           if (convId) {
             const addBtn = el("button", { type: "button", class: "primary mini exp-add", text: L("exp.add_fact") });
             addBtn.addEventListener("click", () => {
@@ -7343,16 +7468,20 @@ ${GUARD_LINE}` : "";
           const toolbar = el("div", { class: "exp-toolbar" }, chipsRow, controls);
           slot.replaceChildren(toolbar, emptyNote);
           const applyExploreFilter = () => {
+            clearExploreTimer();
             const q = searchInput.value.trim().toLowerCase();
             const selectedWho = whoSelect?.value ?? "";
+            if (convId) {
+              exploreState.set(convId, { activeCat, query: searchInput.value, selectedWho, includeCanon });
+            }
             const perCat = /* @__PURE__ */ new Map();
             let totalMatchingAll = 0;
             let visibleTotal = 0;
             for (const card of cards) {
               const cat = card.getAttribute("data-cat") ?? "";
               const isCanon = card.getAttribute("data-canon") === "1";
-              const whoOk = !selectedWho || (card.getAttribute("data-who") ?? "").split("|").includes(selectedWho);
-              const textOk = !q || (card.textContent ?? "").toLowerCase().includes(q);
+              const whoOk = !selectedWho || (cardWho.get(card)?.has(selectedWho) ?? false);
+              const textOk = !q || (cardHaystack.get(card) ?? "").includes(q);
               const canonOkForAll = includeCanon || !isCanon;
               if (whoOk && textOk && (cat === "canon" || canonOkForAll)) {
                 perCat.set(cat, (perCat.get(cat) ?? 0) + 1);
@@ -7380,7 +7509,20 @@ ${GUARD_LINE}` : "";
             }
             emptyNote.style.display = cards.length > 0 && visibleTotal === 0 ? "" : "none";
           };
-          searchInput.addEventListener("input", applyExploreFilter);
+          searchInput.addEventListener("input", () => {
+            if (cards.length < DEBOUNCE_CARD_THRESHOLD || searchInput.value.trim() === "") {
+              applyExploreFilter();
+              return;
+            }
+            clearExploreTimer();
+            exploreSearchTimer = setTimeout(() => {
+              exploreSearchTimer = null;
+              applyExploreFilter();
+            }, DEBOUNCE_MS);
+          });
+          searchInput.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") applyExploreFilter();
+          });
           applyExploreFilter();
         }
       }
@@ -7548,6 +7690,7 @@ ${GUARD_LINE}` : "";
       focusTab: (sectionId) => inspectorTabCtrl?.focus(sectionId) ?? false,
       selectTabSection: (sectionId) => inspectorTabCtrl?.selectSection(sectionId) ?? false,
       resetTabCtrl: () => {
+        clearExploreTimer();
         inspectorTabCtrl = null;
       }
     };
@@ -8698,11 +8841,18 @@ ${GUARD_LINE}` : "";
       }));
       updateBulk();
     }
+    let factAddDlSeq = 0;
     async function buildFactAdd(conversation) {
       factAddCard.replaceChildren(el("b", { text: L("fa.title") }), el("p", { class: "sub", text: L("act.working") }));
       let msgs;
+      let entities = [];
       try {
-        msgs = await deps.api("GET", `/v1/conversations/${conversation}/messages?limit=40`, void 0, 15e3);
+        const [m, e] = await Promise.all([
+          deps.api("GET", `/v1/conversations/${conversation}/messages?limit=40`, void 0, 15e3),
+          deps.api("GET", `/v1/conversations/${conversation}/entities`, void 0, 15e3).catch(() => [])
+        ]);
+        msgs = Array.isArray(m) ? m : [];
+        entities = Array.isArray(e) ? e : [];
       } catch (error) {
         factAddCard.replaceChildren(el("b", { text: L("fa.title") }), el("p", { class: "msg err", text: errorText(lang, error) }));
         return;
@@ -8732,15 +8882,115 @@ ${GUARD_LINE}` : "";
         { pred: "event", subjectTypes: ["character", "place", "item", "group", "concept"], objectTypes: null, needsValue: true },
         { pred: "world_fact", subjectTypes: ["item", "place", "group", "concept"], objectTypes: null, needsValue: true }
       ];
-      const msgSel = el("select", { "aria-label": L("fa.msg") }, ...msgs.map((m) => el("option", { value: m.host_logical_id, text: `t${m.turn} #${m.position} (${m.name || m.role}) ${m.preview.slice(0, 48)}` })));
+      const formatMsgOption = (m) => `t${m.turn} #${m.position} (${m.name || m.role}) ${(m.preview ?? "").slice(0, 48)}`;
+      const seenMsgIds = new Set(msgs.map((m) => m.host_logical_id));
+      const msgSel = el("select", { "aria-label": L("fa.msg") }, ...msgs.map((m) => el("option", { value: m.host_logical_id, text: formatMsgOption(m) })));
+      const turnInput = el("input", {
+        type: "number",
+        min: 0,
+        step: 1,
+        class: "fact-turn-input",
+        placeholder: L("fa.turn_placeholder"),
+        "aria-label": L("fa.turn_label")
+      });
+      const turnLoad = el("button", { type: "button", class: "mini fact-turn-load", text: L("fa.turn_load") });
+      const turnMsg = el("span", { class: "msg" });
+      const loadPastTurn = async () => {
+        const raw = turnInput.value.trim();
+        const n = Number(raw);
+        if (raw === "" || !Number.isInteger(n) || n < 0) {
+          say(turnMsg, L("fa.turn_invalid"), "err");
+          return;
+        }
+        turnLoad.disabled = true;
+        say(turnMsg, L("act.working"));
+        try {
+          const rows = await deps.api(
+            "GET",
+            `/v1/conversations/${conversation}/messages?turn=${n}`,
+            void 0,
+            15e3
+          );
+          if (!Array.isArray(rows) || !rows.length) {
+            say(turnMsg, L("fa.turn_empty", { n }), "warn");
+            return;
+          }
+          const toPrepend = [];
+          for (const m of rows) {
+            if (seenMsgIds.has(m.host_logical_id)) continue;
+            seenMsgIds.add(m.host_logical_id);
+            toPrepend.push(el("option", { value: m.host_logical_id, text: formatMsgOption(m) }));
+          }
+          if (toPrepend.length) msgSel.prepend(...toPrepend);
+          msgSel.value = rows[0].host_logical_id;
+          say(turnMsg, L("fa.turn_loaded", { n, c: rows.length }), "ok");
+        } catch (error) {
+          say(turnMsg, errorText(lang, error), "err");
+        } finally {
+          turnLoad.disabled = false;
+        }
+      };
+      turnLoad.addEventListener("click", () => void loadPastTurn());
+      turnInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          void loadPastTurn();
+        }
+      });
+      const turnRow = el(
+        "div",
+        { class: "fact-turn-row" },
+        el("span", { class: "muted", text: L("fa.turn_label") }),
+        turnInput,
+        turnLoad,
+        turnMsg
+      );
+      const dlBase = `nmos-fa-${++factAddDlSeq}`;
+      const subjList = el("datalist", { id: `${dlBase}-subj` });
+      const objList = el("datalist", { id: `${dlBase}-obj` });
+      const hidList = el("datalist", { id: `${dlBase}-hid` });
+      const entityNamesForType = (type) => {
+        const seen = /* @__PURE__ */ new Set();
+        const out = [];
+        const add = (raw) => {
+          const v = (raw ?? "").trim();
+          if (v && !seen.has(v)) {
+            seen.add(v);
+            out.push(v);
+          }
+        };
+        for (const e of entities) {
+          if (type && e.type !== type) continue;
+          add(e.name);
+          if (Array.isArray(e.names)) for (const n of e.names) add(n);
+          if (Array.isArray(e.aliases)) {
+            for (const a of e.aliases) {
+              add(a.name);
+              add(a.other);
+            }
+          }
+        }
+        return out;
+      };
+      const fillDatalist = (list, names) => {
+        list.replaceChildren(...names.map((n) => el("option", { value: n })));
+      };
+      fillDatalist(hidList, entityNamesForType("character"));
       const predSel = el("select", { "aria-label": L("fa.pred") }, ...preds.map((spec) => el("option", { value: spec.pred, text: L(`fp.${spec.pred}`) })));
       const subjTypeSel = el("select", { "aria-label": L("fa.subj_type") });
       const objTypeSel = el("select", { "aria-label": L("fa.obj_type") });
-      const subj = el("input", { type: "text", placeholder: L("fa.subj"), "aria-label": L("fa.subj") });
-      const obj = el("input", { type: "text", placeholder: L("fa.obj"), "aria-label": L("fa.obj") });
+      const subj = el("input", { type: "text", list: subjList.id, placeholder: L("fa.subj"), "aria-label": L("fa.subj") });
+      const obj = el("input", { type: "text", list: objList.id, placeholder: L("fa.obj"), "aria-label": L("fa.obj") });
       const val = el("input", { type: "text", placeholder: L("fa.val"), "aria-label": L("fa.val") });
-      const hid = el("input", { type: "text", placeholder: L("fa.hidden"), "aria-label": L("fa.hidden") });
+      const hid = el("input", { type: "text", list: hidList.id, placeholder: L("fa.hidden"), "aria-label": L("fa.hidden") });
       const currentSpec = () => preds.find((x) => x.pred === predSel.value) ?? preds[0];
+      const syncEntityLists = () => {
+        const spec = currentSpec();
+        const sType = subjTypeSel.value || spec.subjectTypes[0] || "";
+        fillDatalist(subjList, entityNamesForType(sType));
+        const oType = spec.objectTypes && spec.objectTypes.length ? objTypeSel.value || spec.objectTypes[0] || "" : "";
+        fillDatalist(objList, oType ? entityNamesForType(oType) : []);
+      };
       const syncPredFields = () => {
         const spec = currentSpec();
         const prevSubj = subjTypeSel.value;
@@ -8759,8 +9009,11 @@ ${GUARD_LINE}` : "";
           objTypeSel.style.display = "none";
         }
         val.style.display = spec.needsValue ? "" : "none";
+        syncEntityLists();
       };
       predSel.addEventListener("change", syncPredFields);
+      subjTypeSel.addEventListener("change", syncEntityLists);
+      objTypeSel.addEventListener("change", syncEntityLists);
       syncPredFields();
       const save = el("button", { class: "primary", text: L("save") });
       const cancel = el("button", { text: L("cancel") });
@@ -8804,9 +9057,13 @@ ${GUARD_LINE}` : "";
       factAddCard.replaceChildren(
         el("b", { text: L("fa.title") }),
         el("div", { class: "row" }, msgSel),
+        turnRow,
         el("div", { class: "row" }, predSel, subjTypeSel),
         el("div", { class: "row" }, subj, objTypeSel, obj),
         el("div", { class: "row" }, val, hid),
+        subjList,
+        objList,
+        hidList,
         el("div", { class: "btns" }, save, cancel),
         formMsg
       );
@@ -9494,16 +9751,22 @@ ${GUARD_LINE}` : "";
     );
     const effortRow = el("div", {}, field(L("extra.effort"), effort), el("p", { class: "sub", text: L("extra.effort_sub") }));
     const noTemp = el("input", { type: "checkbox" });
-    const extraBox = el(
-      "div",
-      { style: "display:none" },
-      field(L("extra.body"), extraText),
-      extraErr,
-      el("p", { class: "sub", text: L("extra.body_sub") }),
-      effortRow,
-      el("div", { class: "check" }, noTemp, el("span", { text: L("extra.no_temp") })),
-      el("p", { class: "sub", text: L("extra.no_temp_sub") })
+    const extraFold = el(
+      "details",
+      { class: "adv-fold" },
+      el("summary", { text: L("set.adv_llm") }),
+      el(
+        "div",
+        { class: "adv-fold-body" },
+        field(L("extra.body"), extraText),
+        extraErr,
+        el("p", { class: "sub", text: L("extra.body_sub") }),
+        effortRow,
+        el("div", { class: "check" }, noTemp, el("span", { text: L("extra.no_temp") })),
+        el("p", { class: "sub", text: L("extra.no_temp_sub") })
+      )
     );
+    const extraBox = el("div", { style: "display:none" }, extraFold);
     const writeEffort = () => {
       if (effort.value !== "custom") extraText.value = withEffort(extraText.value, effort.value || null);
     };
@@ -9518,6 +9781,7 @@ ${GUARD_LINE}` : "";
       effort.value = s.state === "value" ? s.effort : s.state === "custom" ? "custom" : "";
       effort.disabled = s.state === "invalid";
       extraErr.style.display = s.state === "invalid" ? "" : "none";
+      if (s.state === "invalid") extraFold.open = true;
     }
     const extraValues = () => extraKnown ? { extra: extraText.value, noTemp: noTemp.checked } : {};
     const llm = modelSection("llm", "llm.title", "llm.sub", LLM_PRESETS, void 0, { nodes: [extraBox], test: () => {
@@ -9535,6 +9799,7 @@ ${GUARD_LINE}` : "";
       }
     );
     let rerankKnown = false;
+    let rerankFormat = "standard";
     const rerankUrl = el("input", { placeholder: "https://\u2026/v1", spellcheck: "false" });
     const rerankModel = el("input", { placeholder: L("rerank.model_placeholder"), spellcheck: "false" });
     const rerankKey = el("input", { type: "password", placeholder: L("model.key_placeholder"), autocomplete: "off" });
@@ -9542,6 +9807,37 @@ ${GUARD_LINE}` : "";
     const rerankDot = el("span", { class: "dot" });
     const rerankStateText = el("span", { text: L("rerank.off") });
     const rerankState = el("div", { class: "line muted" }, rerankDot, rerankStateText);
+    const rerankTimeoutWarn = el("div", { class: "msg warn rerank-timeout-warn", style: "display:none" });
+    const rerankTest = el("button", { type: "button", class: "rerank-test", text: L("rerank.test") });
+    const rerankMsg = el("div", { class: "msg" });
+    rerankTest.addEventListener("click", async () => {
+      const rUrl = rerankUrl.value.trim();
+      const rModel = rerankModel.value.trim();
+      if (!rUrl || !rModel) return say(rerankMsg, L("rerank.need_url_model"), "warn");
+      rerankTest.disabled = true;
+      say(rerankMsg, L("rerank.testing"));
+      try {
+        const parsedTimeout = Number(rerankTimeout.value.trim());
+        const r = await deps.api("POST", "/v1/config/test", {
+          kind: "rerank",
+          rerank_url: rUrl,
+          rerank_model: rModel,
+          rerank_api_key: rerankKey.value.trim() || void 0,
+          rerank_timeout_ms: Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : DEFAULT_RERANK_TIMEOUT_MS,
+          rerank_format: rerankFormat
+        });
+        if (r.ok) {
+          const scoresText = Array.isArray(r.scores) && r.scores.length ? L("rerank.test_scores", { s: r.scores.map((x) => Number(x).toFixed(2)).join(", ") }) : "";
+          say(rerankMsg, L("rerank.test_ok", { ms: r.ms }) + scoresText, "ok");
+        } else {
+          say(rerankMsg, L("rerank.test_failed", { e: r.error ?? "" }), "err");
+        }
+      } catch (error) {
+        say(rerankMsg, errorText(lang, error), "err");
+      } finally {
+        rerankTest.disabled = false;
+      }
+    });
     const rerankCard = el(
       "div",
       { class: "card", style: "display:none" },
@@ -9551,13 +9847,17 @@ ${GUARD_LINE}` : "";
       field(L("rerank.url"), rerankUrl),
       field(L("model.model"), rerankModel),
       field(L("model.key"), rerankKey),
-      field(L("rerank.timeout"), rerankTimeout)
+      field(L("rerank.timeout"), rerankTimeout),
+      rerankTimeoutWarn,
+      el("div", { class: "btns" }, rerankTest),
+      rerankMsg
     );
     settingsView.append(rerankCard);
     const rerank = {
       values: () => ({ url: rerankUrl.value, model: rerankModel.value, key: rerankKey.value, timeout: rerankTimeout.value }),
       fill(cfg) {
         rerankKnown = Boolean(cfg);
+        rerankFormat = cfg?.format || "standard";
         if (cfg) {
           rerankUrl.value = cfg.url;
           rerankModel.value = cfg.model;
@@ -9612,30 +9912,37 @@ ${GUARD_LINE}` : "";
     };
     embedChunks.addEventListener("input", showEmbedChunks);
     showEmbedChunks();
+    const tuneTimeoutWarn = el("div", { class: "msg warn tune-timeout-warn", style: "display:none" });
+    const recallAdvFold = el(
+      "details",
+      { class: "adv-fold" },
+      el("summary", { text: L("set.adv_recall") }),
+      el(
+        "div",
+        { class: "adv-fold-body" },
+        el("div", { class: "row" }, field(L("tune.threshold"), threshold), field(L("tune.min_sim"), minSim)),
+        el("div", { class: "row" }, field(L("tune.embed_chunks"), embedChunks)),
+        embedChunksHint,
+        el("div", { class: "row" }, field(L("tune.top_k"), topK), field(L("tune.facts"), factsLimit), field(L("tune.backfill"), backfill)),
+        el("div", { class: "check" }, pinAt, el("span", { text: L("tune.pin_at") })),
+        el("p", { class: "sub", text: L("tune.pin_at_hint") })
+      )
+    );
     settingsView.append(el(
       "div",
       { class: "card" },
       el("h2", { text: L("tune.title") }),
       el("p", { class: "sub", text: L("tune.sub") }),
-      el(
-        "div",
-        { class: "row" },
-        field(L("tune.threshold"), threshold),
-        field(L("tune.min_sim"), minSim),
-        field(L("tune.embed_wait"), embedWait)
-      ),
+      el("div", { class: "row" }, field(L("tune.embed_wait"), embedWait)),
       el("p", { class: "sub", text: L("tune.embed_wait_hint") }),
-      el("div", { class: "row" }, field(L("tune.embed_chunks"), embedChunks)),
-      embedChunksHint,
-      el("div", { class: "row" }, field(L("tune.top_k"), topK), field(L("tune.facts"), factsLimit), field(L("tune.backfill"), backfill)),
+      tuneTimeoutWarn,
       el("div", { class: "check" }, summaries, el("span", { text: L("tune.summaries") })),
       el("p", { class: "sub", text: L("tune.summaries_hint") }),
       el("div", { class: "check" }, canonFacts, el("span", { text: L("tune.canon_facts") })),
       el("p", { class: "sub", text: L("tune.canon_facts_hint") }),
       el("div", { class: "check" }, extractOnOutput, el("span", { text: L("tune.extract_on_output") })),
       el("p", { class: "sub", text: L("tune.extract_on_output_hint") }),
-      el("div", { class: "check" }, pinAt, el("span", { text: L("tune.pin_at") })),
-      el("p", { class: "sub", text: L("tune.pin_at_hint") })
+      recallAdvFold
     ));
     const trimOn = el("input", { type: "checkbox" });
     const trimKeep = el("input", { type: "number", min: MIN_KEEP_RECENT_TURNS, max: MAX_KEEP_RECENT_TURNS, step: 1 });
@@ -9873,10 +10180,40 @@ ${GUARD_LINE}` : "";
       parserMessage
     ));
     updateParser();
+    function timeoutWarning(v) {
+      const ew = Number(v.tune.embedWait.trim());
+      const ewNum = v.tune.embedWait.trim() !== "" && Number.isFinite(ew) && ew > 0 ? ew : 0;
+      const rrOn = rerankKnown && Boolean(v.rerank.url.trim() && v.rerank.model.trim());
+      const rw = Number(v.rerank.timeout.trim());
+      const rwNum = v.rerank.timeout.trim() !== "" && Number.isFinite(rw) && rw > 0 ? rw : 0;
+      const dlRaw = Number(v.conn.deadline.trim());
+      const dl = Number.isFinite(dlRaw) && dlRaw > 0 ? dlRaw : DEFAULT_DEADLINE_MS;
+      if (rrOn && combinedTimeoutTooLong(ewNum, rwNum, true, dl)) {
+        return {
+          text: L("tune.combined_tight", { e: ewNum, r: rwNum, sum: ewNum + rwNum, d: dl, max: Math.max(0, dl - EMBED_WAIT_MARGIN_MS) }),
+          combined: true
+        };
+      }
+      if (embedWaitTooLong(v.tune.embedWait, v.conn.deadline)) {
+        return {
+          text: L("tune.embed_wait_tight", { w: v.tune.embedWait.trim(), d: v.conn.deadline.trim() || String(DEFAULT_DEADLINE_MS) }),
+          combined: false
+        };
+      }
+      return { text: "", combined: false };
+    }
+    function syncTimeoutWarn() {
+      const warn = timeoutWarning(values());
+      tuneTimeoutWarn.textContent = warn.text;
+      tuneTimeoutWarn.style.display = warn.text ? "" : "none";
+      rerankTimeoutWarn.textContent = warn.combined ? warn.text : "";
+      rerankTimeoutWarn.style.display = warn.combined ? "" : "none";
+    }
     function update(message) {
       const d = dirty();
       syncTrimWarn();
       syncExtra();
+      syncTimeoutWarn();
       syncDirtyDots();
       save.disabled = d.length === 0;
       revert.disabled = d.length === 0;
@@ -10031,7 +10368,8 @@ ${GUARD_LINE}` : "";
           embedChunks: embedChunksKnown,
           extractOnOutput: extractOnOutputKnown
         }, baseline);
-        const tight = (d.includes("tune") || d.includes("conn")) && embedWaitTooLong(v.tune.embedWait, v.conn.deadline) ? ` ${L("tune.embed_wait_tight", { w: v.tune.embedWait.trim(), d: v.conn.deadline.trim() || String(DEFAULT_DEADLINE_MS) })}` : "";
+        const tightMsg = d.includes("tune") || d.includes("rerank") || d.includes("conn") ? timeoutWarning(v).text : "";
+        const tight = tightMsg ? ` ${tightMsg}` : "";
         if (!Object.keys(body).length) {
           fillServer(await deps.api("GET", "/v1/config", void 0, 5e3));
           baseline = values();
@@ -10465,6 +10803,65 @@ html,body{margin:0;background:${PALETTE.bg}}
 .nmos .exp-controls select.exp-who{flex:0 1 170px;min-width:120px;width:auto;padding:7px 10px;font-size:13.5px}
 .nmos .exp-add{margin-left:auto;white-space:nowrap}
 .nmos .exp-empty{margin:10px 0;padding:22px 14px;text-align:center;color:var(--c-text-muted);font-size:14px;border:1px dashed var(--c-line-strong);border-radius:11px;background:var(--c-sunken)}
+/* PHASE-77: Trace X-Ray, replay diff, Settings 2-tier fold, scope lock, engine badge, fact_add past-turn */
+.nmos .xray-shell{display:flex;flex-direction:column;gap:12px}
+.nmos .xray-recent-label{font-size:12.5px;font-weight:600;margin:4px 0 6px}
+.nmos .xray-recent-list{display:flex;flex-direction:column;gap:5px;max-height:210px;overflow:auto;padding-right:2px}
+.nmos .xray-row{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;text-align:left;padding:8px 11px;border-radius:9px;background:var(--c-sunken);border:1px solid var(--c-line);color:var(--c-text)}
+.nmos .xray-row:hover:not(:disabled){background:var(--c-raised);border-color:var(--c-line-hover)}
+.nmos .xray-row.on{background:${alpha("accent", 0.16)};border-color:${alpha("accent", 0.52)};color:var(--c-text-strong)}
+.nmos .xray-row-main{display:flex;align-items:center;gap:8px;min-width:0;flex:1 1 220px}
+.nmos .xray-row-time{font-size:11.5px;color:var(--c-text-muted);white-space:nowrap;flex:none}
+.nmos .xray-row-q{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.nmos .xray-row-badges{display:flex;align-items:center;gap:5px;flex-wrap:wrap;flex:none}
+.nmos .xray-badges{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px}
+.nmos .xray-query{padding:8px 10px;border-radius:8px;background:var(--c-sunken);border:1px solid var(--c-line);font-size:13px;color:var(--c-text-soft);margin-bottom:10px;white-space:pre-wrap;word-break:break-word}
+.nmos .xray-tok-bar{display:flex;flex-direction:column;gap:5px;margin-bottom:10px}
+.nmos .xray-tok-meta{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12.5px;color:var(--c-text-soft)}
+.nmos .xray-bar-track{height:7px;border-radius:999px;background:var(--c-sunken);border:1px solid var(--c-line);overflow:hidden}
+.nmos .xray-bar-fill{height:100%;background:var(--c-accent);border-radius:999px;transition:width .2s ease}
+.nmos .xray-bar-fill.high{background:var(--c-warn)}
+.nmos .xray-lat-pills{display:flex;gap:6px;flex-wrap:wrap}
+.nmos .xray-sec-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+.nmos .xray-sec-head .filter-chips{margin:0}
+.nmos .xray-ledger-list{display:flex;flex-direction:column;gap:6px;max-height:420px;overflow:auto}
+.nmos .xray-line{padding:8px 11px;border-radius:9px;background:var(--c-sunken);border:1px solid var(--c-line);border-left:3px solid var(--c-line-strong)}
+.nmos .xray-line.placed{border-left-color:var(--c-ok)}
+.nmos .xray-line.excluded{border-left-color:var(--c-warn);opacity:.9}
+.nmos .xray-line-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px}
+.nmos .xray-tok{font-family:ui-monospace,monospace;font-size:11.5px;color:var(--c-text-muted)}
+.nmos .xray-line-text{font-size:13px;line-height:1.5;color:var(--c-text-soft);word-break:break-word}
+.nmos .xray-replay-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px}
+.nmos .xray-replay-bar select{width:auto;min-width:120px;padding:6px 10px;font-size:13px}
+.nmos .xray-replay-bar input.xray-replay-budget{width:130px;padding:6px 10px;font-size:13px}
+.nmos .xray-diff-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:10px 0 8px}
+.nmos .xray-diff-summary{font-size:13px;font-weight:600;color:var(--c-text-strong)}
+.nmos .xray-diff-list{display:flex;flex-direction:column;gap:5px;max-height:320px;overflow:auto}
+.nmos .xray-diff-row{display:flex;align-items:flex-start;gap:7px;padding:7px 10px;border-radius:8px;font-size:13px;line-height:1.45}
+.nmos .xray-diff-sign{font-family:ui-monospace,monospace;font-weight:700;flex:none;width:14px;text-align:center}
+.nmos .diff-add{background:${alpha("ok", 0.1)};border:1px solid ${alpha("ok", 0.36)};color:var(--c-text)}
+.nmos .diff-add .xray-diff-sign{color:var(--c-ok)}
+.nmos .diff-del{background:${alpha("err", 0.1)};border:1px solid ${alpha("err", 0.36)};color:var(--c-text)}
+.nmos .diff-del .xray-diff-sign{color:var(--c-err)}
+.nmos details.adv-fold{margin-top:12px;border:1px solid var(--c-line);border-radius:10px;background:var(--c-sunken);padding:2px 12px}
+.nmos details.adv-fold>summary{cursor:pointer;padding:9px 2px;font-size:13.5px;font-weight:600;color:var(--c-text-soft);list-style:none;display:flex;align-items:center;gap:6px}
+.nmos details.adv-fold>summary::-webkit-details-marker{display:none}
+.nmos details.adv-fold>summary::before{content:"\u25B8";color:var(--c-text-muted);font-size:12px}
+.nmos details.adv-fold[open]>summary::before{content:"\u25BE"}
+.nmos details.adv-fold>summary:hover{color:var(--c-text-strong)}
+.nmos .adv-fold-body{padding:4px 0 12px;border-top:1px solid var(--c-line)}
+.nmos .scope-lock{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:11px 14px;border-radius:11px;margin-bottom:12px}
+.nmos .scope-lock.locked{border:1px solid ${alpha("warn", 0.45)};background:linear-gradient(90deg,${alpha("warn", 0.12)},var(--c-surface) 60%)}
+.nmos .scope-lock.unlocked{border:1px solid ${alpha("ok", 0.38)};background:${alpha("ok", 0.08)}}
+.nmos .scope-lock-body{flex:1;min-width:180px}
+.nmos .scope-lock-title{display:inline-flex;align-items:center;gap:6px;font-size:13.5px;color:var(--c-warn)}
+.nmos .chat-cards-wrap.scope-locked{opacity:.58;filter:saturate(.75);transition:opacity .15s ease}
+.nmos .engine-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.nmos .engine-badge{display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font-family:ui-monospace,monospace;font-size:12px;font-weight:600;background:${alpha("accent", 0.14)};border:1px solid ${alpha("accent", 0.38)};color:var(--c-text-strong)}
+.nmos .fact-turn-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:8px 0}
+.nmos .fact-turn-row .fact-turn-input{width:110px;padding:5px 9px;font-size:13.5px}
+.nmos .fact-turn-row .msg{margin-top:0;font-size:12.5px}
+.nmos .v-trunc{margin-left:6px;font-family:ui-monospace,monospace;font-size:11.5px;vertical-align:middle}
 @media (min-width: 721px){
   .nmos.shell-on .exp-toolbar{position:sticky;top:54px;z-index:16;background:${alpha("surface", 0.95)};backdrop-filter:blur(12px);box-shadow:0 6px 18px rgba(0,0,0,0.28)}
   .nmos.shell-on .insp .toc.insp-tabs{position:sticky;top:54px;z-index:15;background:${alpha("surface", 0.95)};backdrop-filter:blur(12px);box-shadow:0 6px 18px rgba(0,0,0,0.28)}
@@ -10487,6 +10884,422 @@ html,body{margin:0;background:${PALETTE.bg}}
   .nmos.shell-on .nmos-toast{bottom:calc(74px + env(safe-area-inset-bottom))}
 }
 `;
+
+  // src/ui-traces.ts
+  var REPLAY_POLICIES = ["packet-v22", "packet-v21", "packet-v20", "packet-v19", "packet-v18", "packet-v16"];
+  var REPLAY_NORMALIZERS = ["clean-v4", "clean-v3"];
+  var WHY_MAP = {
+    placed: { key: "xray.why_placed", tone: "b-free" },
+    budget: { key: "xray.why_budget", tone: "b-warn" },
+    repeats: { key: "xray.why_repeats", tone: "" },
+    restates: { key: "xray.why_restates", tone: "" },
+    below_floor: { key: "xray.why_below_floor", tone: "b-warn" },
+    resting: { key: "xray.why_resting", tone: "b-info" },
+    state_cap: { key: "xray.why_state_cap", tone: "b-warn" },
+    story_cap: { key: "xray.why_story_cap", tone: "b-warn" },
+    cast_cap: { key: "xray.why_cast_cap", tone: "b-warn" },
+    gone_cap: { key: "xray.why_gone_cap", tone: "" },
+    in_cast: { key: "xray.why_in_cast", tone: "" },
+    withheld: { key: "xray.why_withheld", tone: "b-danger" },
+    secret: { key: "xray.why_secret", tone: "b-danger" }
+  };
+  function num4(v) {
+    return typeof v === "number" && Number.isFinite(v) ? v : null;
+  }
+  function str2(v) {
+    return typeof v === "string" ? v : "";
+  }
+  function lineText(line) {
+    return str2(line.text) || str2(line.content);
+  }
+  function lineKey(line) {
+    const kind = str2(line.kind) || "line";
+    if (line.ref && typeof line.ref === "object") {
+      const entries = Object.entries(line.ref).sort(([a], [b]) => a.localeCompare(b));
+      if (entries.length) return `${kind}:${JSON.stringify(entries)}`;
+    }
+    return `${kind}:${line.turn ?? ""}:${lineText(line).trim()}`;
+  }
+  function formatMsShort(ms) {
+    return ms >= 100 ? String(Math.round(ms)) : String(Math.round(ms * 10) / 10);
+  }
+  function formatDelta(delta) {
+    return delta > 0 ? `+${delta}` : String(delta);
+  }
+  function reasonBadge(L, line) {
+    const rawWhy = line.placed ? "placed" : line.label === "hidden" ? "secret" : str2(line.why) || "withheld";
+    const mapped = WHY_MAP[rawWhy];
+    const label = mapped ? L(mapped.key) : rawWhy;
+    const cls = mapped?.tone ? `badge xray-why ${mapped.tone}` : "badge xray-why";
+    return el("span", { class: cls, "data-why": rawWhy, text: label });
+  }
+  function createTracesController(ctx) {
+    const { deps, lang, L, container } = ctx;
+    let listRound = 0;
+    let detailRound = 0;
+    let replayRound = 0;
+    function cancel() {
+      listRound += 1;
+      detailRound += 1;
+      replayRound += 1;
+    }
+    function renderDiff(spot, origLines, origTokens, replay) {
+      if (replay.status !== "ok") {
+        spot.replaceChildren(el("div", { class: "msg warn", text: L("xray.replay_status", { status: replay.status }) }));
+        return;
+      }
+      const origPlaced = origLines.filter((l) => Boolean(l.placed));
+      const repPlaced = (Array.isArray(replay.lines) ? replay.lines : []).filter((l) => Boolean(l.placed));
+      const origKeys = new Set(origPlaced.map(lineKey));
+      const repKeys = new Set(repPlaced.map(lineKey));
+      const added2 = repPlaced.filter((l) => !origKeys.has(lineKey(l)));
+      const removed = origPlaced.filter((l) => !repKeys.has(lineKey(l)));
+      const repTokens = num4(replay.tokens) ?? 0;
+      const delta = repTokens - origTokens;
+      const headPills = [
+        el("span", {
+          class: "xray-diff-summary",
+          text: L("xray.replay_summary", {
+            pol: replay.policy ?? "\u2014",
+            tok: repTokens,
+            delta: formatDelta(delta),
+            add: added2.length,
+            del: removed.length
+          })
+        })
+      ];
+      if (typeof replay.reproduced === "boolean") {
+        headPills.push(el("span", {
+          class: `badge ${replay.reproduced ? "b-free" : "b-warn"}`,
+          text: L(replay.reproduced ? "xray.replay_reproduced" : "xray.replay_not_reproduced")
+        }));
+      }
+      if (replay.vectors) {
+        headPills.push(el("span", { class: "badge b-info", text: `vec:${replay.vectors}` }));
+      }
+      const notes = Array.isArray(replay.notes) ? replay.notes.filter((n) => typeof n === "string" && n.trim()) : [];
+      for (const note of notes) {
+        headPills.push(el("span", { class: "badge", text: note }));
+      }
+      const diffList = el("div", { class: "xray-diff-list" });
+      if (!added2.length && !removed.length) {
+        diffList.append(el("div", { class: "muted", text: L("xray.replay_same") }));
+      } else {
+        for (const line of added2) {
+          const tok = num4(line.tok);
+          diffList.append(el(
+            "div",
+            { class: "xray-diff-row diff-add" },
+            el("span", { class: "xray-diff-sign", text: "+" }),
+            el("span", { class: "badge xray-kind", text: str2(line.kind) || "line" }),
+            ...tok !== null ? [el("span", { class: "xray-tok", text: `${tok}t` })] : [],
+            el("span", { class: "xray-line-text", text: lineText(line) })
+          ));
+        }
+        for (const line of removed) {
+          const tok = num4(line.tok);
+          diffList.append(el(
+            "div",
+            { class: "xray-diff-row diff-del" },
+            el("span", { class: "xray-diff-sign", text: "\u2212" }),
+            el("span", { class: "badge xray-kind", text: str2(line.kind) || "line" }),
+            ...tok !== null ? [el("span", { class: "xray-tok", text: `${tok}t` })] : [],
+            el("span", { class: "xray-line-text", text: lineText(line) })
+          ));
+        }
+      }
+      spot.replaceChildren(el("div", { class: "xray-diff-head" }, ...headPills), diffList);
+    }
+    async function loadDetail(detailHost, summary) {
+      const myRound = ++detailRound;
+      replayRound += 1;
+      detailHost.replaceChildren(el("div", { class: "card muted", text: L("xray.loading") }));
+      let detail;
+      let auditData = null;
+      try {
+        const tid = encodeURIComponent(summary.id);
+        const [det, aud] = await Promise.all([
+          deps.api("GET", `/v1/trace/${tid}`, void 0, 15e3),
+          deps.api("GET", `/v1/trace/${tid}/audit`, void 0, 15e3).catch(() => null)
+        ]);
+        detail = det;
+        auditData = aud;
+      } catch (error) {
+        if (myRound !== detailRound) return;
+        detailHost.replaceChildren(el("div", { class: "card err", text: errorText(lang, error) }));
+        return;
+      }
+      if (myRound !== detailRound || !detailHost.isConnected) return;
+      const opts = detail.recall_options ?? summary.recall_options ?? {};
+      const lat = detail.latency_ms ?? summary.latency_ms ?? {};
+      const lines = Array.isArray(auditData?.lines) && auditData.lines.length ? auditData.lines : Array.isArray(detail.lines) ? detail.lines : [];
+      const policy = str2(detail.policy) || str2(summary.policy) || "\u2014";
+      const normalizer = str2(opts.normalizer) || "clean-v3";
+      const intent = str2(opts.intent);
+      const twoHop = num4(opts.two_hop_added) ?? 0;
+      const hasRerank = "rerank_used" in opts;
+      const rerankUsed = Boolean(opts.rerank_used);
+      const usedTok = num4(detail.token_estimate) ?? num4(auditData?.tokens) ?? num4(summary.token_estimate) ?? 0;
+      const budgetTok = num4(detail.budget_tokens) ?? num4(auditData?.budget_tokens) ?? num4(summary.budget_tokens) ?? 0;
+      const fitsAt = num4(lat.fits_at);
+      const pct = budgetTok > 0 ? Math.min(100, Math.max(0, Math.round(usedTok / budgetTok * 100))) : 0;
+      const metaBadges = [
+        el("span", { class: "badge b-llm", text: policy }),
+        el("span", { class: "badge b-info", text: normalizer })
+      ];
+      if (intent) metaBadges.push(el("span", { class: "badge", text: L("xray.intent", { v: intent }) }));
+      if (twoHop > 0) metaBadges.push(el("span", { class: "badge b-free", text: L("xray.two_hop", { n: twoHop }) }));
+      if (hasRerank) {
+        metaBadges.push(el("span", {
+          class: `badge ${rerankUsed ? "b-free" : ""}`,
+          text: L(rerankUsed ? "xray.rerank_on" : "xray.rerank_off")
+        }));
+      }
+      const barFill = el("div", { class: `xray-bar-fill${pct >= 95 ? " high" : ""}` });
+      barFill.style.width = `${pct}%`;
+      const tokMeta = [
+        el("span", { text: L("xray.tokens", { used: usedTok, budget: budgetTok || "\u2014" }) })
+      ];
+      if (fitsAt !== null && fitsAt > budgetTok) {
+        tokMeta.push(el("span", { class: "warn", text: L("xray.fits_at", { n: fitsAt }) }));
+      }
+      const tokBar = el(
+        "div",
+        { class: "xray-tok-bar" },
+        el("div", { class: "xray-tok-meta" }, ...tokMeta),
+        el("div", { class: "xray-bar-track" }, barFill)
+      );
+      const latSpecs = [
+        ["xray.lat_lexical", num4(lat.lexical)],
+        ["xray.lat_keywords", num4(lat.keywords)],
+        ["xray.lat_embed", num4(lat.embed_wait) ?? num4(lat.embed)],
+        ["xray.lat_rerank", num4(lat.rerank) ?? num4(opts.rerank_ms)],
+        ["xray.lat_quote", num4(lat.quote_route)],
+        ["xray.lat_total", num4(lat.sidecar_total)]
+      ];
+      const latPills = el(
+        "div",
+        { class: "xray-lat-pills" },
+        ...latSpecs.filter(([, v]) => v !== null).map(([k, v]) => el("span", { class: "pill", text: L(k, { ms: formatMsShort(v) }) }))
+      );
+      const queryText = str2(detail.query) || str2(summary.query);
+      const summaryCard = el(
+        "div",
+        { class: "card xray-summary" },
+        el("div", { class: "xray-badges" }, ...metaBadges),
+        ...queryText ? [el("div", { class: "xray-query", text: queryText })] : [],
+        tokBar,
+        ...latPills.childElementCount ? [latPills] : []
+      );
+      const placedCount = lines.filter((l) => Boolean(l.placed)).length;
+      const excludedCount = lines.length - placedCount;
+      let activeFilter = "all";
+      const btnAll = el("button", { type: "button", class: "filter-chip on", "data-xray-filter": "all", text: L("xray.filter_all", { n: lines.length }) });
+      const btnPlaced = el("button", { type: "button", class: "filter-chip", "data-xray-filter": "placed", text: L("xray.filter_placed", { n: placedCount }) });
+      const btnExcluded = el("button", { type: "button", class: "filter-chip", "data-xray-filter": "excluded", text: L("xray.filter_excluded", { n: excludedCount }) });
+      const filterBtns = [btnAll, btnPlaced, btnExcluded];
+      const ledgerList = el("div", { class: "xray-ledger-list" });
+      const renderLedger = () => {
+        for (const b of filterBtns) b.classList.toggle("on", b.dataset.xrayFilter === activeFilter);
+        const visible = lines.filter((l) => activeFilter === "all" ? true : activeFilter === "placed" ? Boolean(l.placed) : !l.placed);
+        if (!visible.length) {
+          ledgerList.replaceChildren(el("div", { class: "muted", text: L("xray.ledger_empty") }));
+          return;
+        }
+        ledgerList.replaceChildren(...visible.map((line) => {
+          const tok = num4(line.tok);
+          const turn = num4(line.turn);
+          const chips = [
+            el("span", { class: "badge xray-kind", text: str2(line.kind) || "line" }),
+            reasonBadge(L, line)
+          ];
+          if (turn !== null) chips.push(el("span", { class: "xray-tok", text: `t${turn}` }));
+          if (tok !== null) chips.push(el("span", { class: "xray-tok", text: `${tok} tok` }));
+          if (line.echoed) chips.push(el("span", { class: "badge b-free", text: L("xray.echoed") }));
+          if (line.possible_leak) chips.push(el("span", { class: "badge b-danger", text: L("xray.leak") }));
+          return el(
+            "div",
+            { class: `xray-line${line.placed ? " placed" : " excluded"}` },
+            el("div", { class: "xray-line-meta" }, ...chips),
+            el("div", { class: "xray-line-text", text: lineText(line) })
+          );
+        }));
+      };
+      btnAll.addEventListener("click", () => {
+        activeFilter = "all";
+        renderLedger();
+      });
+      btnPlaced.addEventListener("click", () => {
+        activeFilter = "placed";
+        renderLedger();
+      });
+      btnExcluded.addEventListener("click", () => {
+        activeFilter = "excluded";
+        renderLedger();
+      });
+      renderLedger();
+      const ledgerCard = el(
+        "div",
+        { class: "card xray-ledger" },
+        el(
+          "div",
+          { class: "xray-sec-head" },
+          el("h2", { text: L("xray.ledger_title") }),
+          el("div", { class: "filter-chips" }, btnAll, btnPlaced, btnExcluded)
+        ),
+        ledgerList
+      );
+      const polSel = el(
+        "select",
+        { class: "xray-replay-policy", "aria-label": L("xray.replay_policy") },
+        ...REPLAY_POLICIES.map((p) => el("option", { value: p, text: p }))
+      );
+      polSel.value = REPLAY_POLICIES.includes(policy) ? policy : "packet-v22";
+      const normSel = el(
+        "select",
+        { class: "xray-replay-norm", "aria-label": L("xray.replay_norm") },
+        ...REPLAY_NORMALIZERS.map((n) => el("option", { value: n, text: n }))
+      );
+      normSel.value = REPLAY_NORMALIZERS.includes(normalizer) ? normalizer : "clean-v4";
+      const budgetIn = el("input", {
+        type: "number",
+        min: 0,
+        max: 2e4,
+        step: 100,
+        class: "xray-replay-budget",
+        placeholder: budgetTok ? String(budgetTok) : L("xray.replay_budget"),
+        "aria-label": L("xray.replay_budget")
+      });
+      const runBtn = el("button", { type: "button", class: "primary mini xray-replay-btn", text: L("xray.replay_btn") });
+      const replayMsg = el("div", { class: "msg" });
+      const diffSpot = el("div", { class: "xray-diff-spot" });
+      runBtn.addEventListener("click", async () => {
+        const rRound = ++replayRound;
+        runBtn.disabled = true;
+        say(replayMsg, L("xray.replay_running"));
+        diffSpot.replaceChildren();
+        const params = [`policy=${encodeURIComponent(polSel.value)}`, `normalizer=${encodeURIComponent(normSel.value)}`];
+        const rawBudget = budgetIn.value.trim();
+        if (rawBudget !== "") {
+          const b = Number(rawBudget);
+          if (Number.isInteger(b) && b >= 0 && b <= 2e4) params.push(`budget=${b}`);
+        }
+        try {
+          const res = await deps.api(
+            "GET",
+            `/v1/trace/${encodeURIComponent(summary.id)}/replay?${params.join("&")}`,
+            void 0,
+            15e3
+          );
+          if (rRound !== replayRound || !diffSpot.isConnected) return;
+          say(replayMsg, "");
+          renderDiff(diffSpot, lines, usedTok, res);
+        } catch (error) {
+          if (rRound !== replayRound || !diffSpot.isConnected) return;
+          say(replayMsg, errorText(lang, error), "err");
+        } finally {
+          if (rRound === replayRound) runBtn.disabled = false;
+        }
+      });
+      const replayCard = el(
+        "div",
+        { class: "card xray-replay" },
+        el("h2", { text: L("xray.replay_title") }),
+        el("div", { class: "xray-replay-bar" }, polSel, normSel, budgetIn, runBtn),
+        replayMsg,
+        diffSpot
+      );
+      detailHost.replaceChildren(summaryCard, ledgerCard, replayCard);
+    }
+    async function show(conversationId) {
+      const myRound = ++listRound;
+      detailRound += 1;
+      replayRound += 1;
+      container.replaceChildren(el("div", { class: "card muted", text: L("xray.loading") }));
+      let rows;
+      try {
+        const res = await deps.api(
+          "GET",
+          `/v1/conversations/${encodeURIComponent(conversationId)}/traces?limit=20`,
+          void 0,
+          15e3
+        );
+        rows = Array.isArray(res) ? res : [];
+      } catch (error) {
+        if (myRound !== listRound) return;
+        container.replaceChildren(el("div", { class: "card err", text: errorText(lang, error) }));
+        return;
+      }
+      if (myRound !== listRound || !container.isConnected) return;
+      if (!rows.length) {
+        container.replaceChildren(el("div", { class: "card muted", text: L("xray.empty") }));
+        return;
+      }
+      const detailHost = el("div", { class: "xray-detail" });
+      const rowBtns = [];
+      const selectTrace = (idx) => {
+        for (let i = 0; i < rowBtns.length; i += 1) {
+          rowBtns[i].classList.toggle("on", i === idx);
+          rowBtns[i].setAttribute("aria-pressed", i === idx ? "true" : "false");
+        }
+        const chosen = rows[idx];
+        if (chosen) void loadDetail(detailHost, chosen);
+      };
+      const listEl = el("div", { class: "xray-recent-list" });
+      rows.forEach((tr, idx) => {
+        const opts = tr.recall_options ?? {};
+        const lat = tr.latency_ms ?? {};
+        const when = tr.created_at ? localTime(tr.created_at, lang)?.text ?? "" : "";
+        const q = (str2(tr.query) || L("xray.no_query")).replace(/\s+/g, " ").trim();
+        const snippet = q.length > 68 ? `${q.slice(0, 68)}\u2026` : q;
+        const vecMode = str2(lat.vector_mode);
+        const intent = str2(opts.intent);
+        const twoHop = num4(opts.two_hop_added) ?? 0;
+        const tokText = `${num4(tr.token_estimate) ?? 0}/${num4(tr.budget_tokens) ?? "\u2014"}t`;
+        const badges = [];
+        if (tr.policy) badges.push(el("span", { class: "badge b-llm", text: tr.policy }));
+        badges.push(el("span", { class: "badge", text: tokText }));
+        if (vecMode) {
+          badges.push(el("span", {
+            class: `badge ${vecMode === "on" ? "b-free" : vecMode.startsWith("fallback") ? "b-warn" : ""}`,
+            text: `vec:${vecMode}`
+          }));
+        }
+        if (intent && intent !== "default") badges.push(el("span", { class: "badge b-info", text: intent }));
+        if (twoHop > 0) badges.push(el("span", { class: "badge b-free", text: L("xray.two_hop", { n: twoHop }) }));
+        const btn = el(
+          "button",
+          {
+            type: "button",
+            class: `xray-row${idx === 0 ? " on" : ""}`,
+            "data-trace-id": tr.id,
+            "aria-pressed": idx === 0 ? "true" : "false"
+          },
+          el(
+            "div",
+            { class: "xray-row-main" },
+            ...when ? [el("span", { class: "xray-row-time", text: when })] : [],
+            el("span", { class: "xray-row-q", text: snippet })
+          ),
+          el("div", { class: "xray-row-badges" }, ...badges)
+        );
+        btn.addEventListener("click", () => selectTrace(idx));
+        rowBtns.push(btn);
+        listEl.append(btn);
+      });
+      const pickerCard = el(
+        "div",
+        { class: "card xray-picker" },
+        el("h2", { text: L("xray.title") }),
+        el("p", { class: "sub", text: L("xray.sub") }),
+        el("div", { class: "xray-recent-label muted", text: L("xray.recent") }),
+        listEl
+      );
+      container.replaceChildren(el("div", { class: "xray-shell" }, pickerCard, detailHost));
+      selectTrace(0);
+    }
+    return { show, cancel };
+  }
 
   // src/ui.ts
   var current = null;
@@ -10538,8 +11351,10 @@ html,body{margin:0;background:${PALETTE.bg}}
     let hubConversation = null;
     let activePrimary = "home";
     let activeMemSub = "story";
+    let activeDiagMode = "working";
     let activeChatId = null;
     let hostConversationId = null;
+    let unlockedChatId = null;
     let activeChatName = "";
     let attentionCount = 0;
     let lastMeta = null;
@@ -10586,6 +11401,7 @@ html,body{margin:0;background:${PALETTE.bg}}
     const memSubBar = el("div", { class: "mem-subbar", style: "display:none" });
     const chatPage = el("div", { "data-group": "chat", style: "display:none" });
     const notes = createNotesController({ deps, lang, L, notesCard });
+    const traces = createTracesController({ deps, lang, L, container: inspectorBody });
     const repairs = createRepairsController({
       deps,
       lang,
@@ -10708,10 +11524,12 @@ html,body{margin:0;background:${PALETTE.bg}}
           if (activeChatId && removed.has(activeChatId)) {
             activeChatId = null;
             activeChatName = "";
+            unlockedChatId = null;
             updateChatLabel();
           }
           if (hubConversation && removed.has(hubConversation)) hubConversation = null;
           if (hostConversationId && removed.has(hostConversationId)) hostConversationId = null;
+          if (unlockedChatId && removed.has(unlockedChatId)) unlockedChatId = null;
           visited.length = 0;
         }
       })
@@ -10726,6 +11544,7 @@ html,body{margin:0;background:${PALETTE.bg}}
       void showInspector(path);
     }
     async function showInspector(path = inspectorPath, at) {
+      traces.cancel();
       const load = ++loads;
       const again = path === shownPath;
       const keep = at ?? (again ? inspector.place() : void 0);
@@ -10734,6 +11553,7 @@ html,body{margin:0;background:${PALETTE.bg}}
       const conversation = inspectorConversation(path);
       if (conversation) {
         hubConversation = conversation;
+        if (conversation !== activeChatId) unlockedChatId = null;
         activeChatId = conversation;
       }
       if (conversation !== actionConversation) {
@@ -10890,6 +11710,7 @@ html,body{margin:0;background:${PALETTE.bg}}
     let onDocClick = null;
     let onDocKey = null;
     function cleanupPanel() {
+      traces.cancel();
       chatCards.cleanup();
       notes.clearTimer();
       settings.clearModalCancel();
@@ -10899,6 +11720,7 @@ html,body{margin:0;background:${PALETTE.bg}}
       inspector.resetTabCtrl();
       knownChats = [];
       lastMeta = null;
+      unlockedChatId = null;
     }
     function shut() {
       cleanupPanel();
@@ -11007,6 +11829,7 @@ html,body{margin:0;background:${PALETTE.bg}}
       if (!meta) return;
       lastMeta = meta;
       if (meta.conv) {
+        if (meta.conv.id !== activeChatId) unlockedChatId = null;
         activeChatId = meta.conv.id;
         activeChatName = meta.conv.name;
         updateChatLabel();
@@ -11074,6 +11897,7 @@ html,body{margin:0;background:${PALETTE.bg}}
       }
     }
     async function switchActiveChat(chat) {
+      if (chat.id !== activeChatId) unlockedChatId = null;
       activeChatId = chat.id;
       hubConversation = chat.id;
       activeChatName = chat.name;
@@ -11084,7 +11908,8 @@ html,body{margin:0;background:${PALETTE.bg}}
         inspectorPath = base;
         void showInspector(base);
       } else if (activePrimary === "memory") {
-        openMemorySub(activeMemSub, false);
+        if (activeMemSub === "diag" && activeDiagMode === "traces") openDiag("traces");
+        else openMemorySub(activeMemSub, false);
       } else if (activePrimary === "notes") {
         notes.resetFor();
         openNotesStudio(chat.id);
@@ -11096,6 +11921,7 @@ html,body{margin:0;background:${PALETTE.bg}}
       if (!hostConversationId || !activeChatId || activeChatId === hostConversationId) return null;
       const back = el("button", { class: "primary mini", text: L("home.back_host") });
       back.addEventListener("click", () => {
+        unlockedChatId = null;
         activeChatId = hostConversationId;
         hubConversation = hostConversationId;
         const found = knownChats.find((c) => c.id === hostConversationId);
@@ -11118,6 +11944,8 @@ html,body{margin:0;background:${PALETTE.bg}}
     }
     function openDiag(mode) {
       const cid = activeChatId ?? hubConversation;
+      activeDiagMode = mode;
+      traces.cancel();
       notesStudioView.style.display = "none";
       settingsView.style.display = "none";
       statusView.style.display = "none";
@@ -11137,6 +11965,23 @@ html,body{margin:0;background:${PALETTE.bg}}
       if (!cid) {
         inspbar.style.display = "none";
         inspectorBody.replaceChildren(el("div", { class: "card muted", text: L("mem.no_chat") }));
+        return;
+      }
+      if (mode === "traces") {
+        loads += 1;
+        shownPath = null;
+        inspectorPath = `/v1/conversations/${cid}/traces`;
+        inspbar.style.display = "none";
+        chatCards.actions.style.display = "none";
+        factAddCard.style.display = "none";
+        notesCard.style.display = "none";
+        linkCard.style.display = "none";
+        noteCard.style.display = "none";
+        pinCard.style.display = "none";
+        modeCard.style.display = "none";
+        statusCard.style.display = "none";
+        inspectorAddress.textContent = "";
+        void traces.show(cid);
         return;
       }
       go(mode === "raw" ? `/v1/inspector/c/${cid}` : `/v1/views/c/${cid}/working`);
@@ -11207,6 +12052,45 @@ html,body{margin:0;background:${PALETTE.bg}}
       if (s) {
         if (s.insecure) {
           items.unshift(el("div", { class: "adv-card err" }, el("div", {}, el("b", { class: "err", text: L("status.insecure") }))));
+        }
+        if (s.connected && s.pluginExpected && s.pluginExpected !== PLUGIN_BUILD) {
+          const get = el("button", { type: "button", class: "mini primary", text: L("status.plugin_file") });
+          const got = el("div", { class: "msg" });
+          get.addEventListener("click", async () => {
+            get.disabled = true;
+            try {
+              await deps.download("/v1/plugin/nmos-pocketrisu.js", "nmos-pocketrisu.js");
+              say(got, L("status.plugin_saved", { name: "nmos-pocketrisu.js" }), "ok");
+            } catch (error) {
+              say(got, errorText(lang, error), "err");
+            } finally {
+              get.disabled = false;
+            }
+          });
+          items.unshift(el(
+            "div",
+            { class: "adv-card plugin-mismatch" },
+            el(
+              "div",
+              {},
+              el("b", { class: "warn", text: L("status.plugin_mismatch", { mine: PLUGIN_BUILD, theirs: s.pluginExpected }) }),
+              got
+            ),
+            get
+          ));
+        }
+        if (s.connected && (s.policy || s.normalizer)) {
+          const engineText = [s.policy, s.normalizer].filter(Boolean).join(" \xB7 ");
+          items.push(el(
+            "div",
+            { class: "engine-row" },
+            el(
+              "span",
+              { class: "engine-badge", title: L("home.engine_badge") },
+              icon("cpu", 13),
+              el("span", { text: engineText })
+            )
+          ));
         }
         const advice = deadlineAdvice(s.last);
         if (advice) {
@@ -11282,6 +12166,7 @@ html,body{margin:0;background:${PALETTE.bg}}
     }
     function renderMemSubBar(sub, diagMode = "working") {
       activeMemSub = sub;
+      if (sub === "diag") activeDiagMode = diagMode;
       const defs = [
         { key: "story", label: "mem.story", ic: "book" },
         { key: "explore", label: "mem.explore", ic: "search" },
@@ -11312,17 +12197,19 @@ html,body{margin:0;background:${PALETTE.bg}}
       );
       if (sub === "diag") {
         const cid = activeChatId ?? hubConversation;
-        const bWork = el("button", { class: diagMode === "working" ? "on" : "", text: L("mem.diag_working") });
-        const bCalls = el("button", { class: diagMode === "calls" ? "on" : "", text: L("mem.diag_calls") });
-        const bRaw = el("button", { class: diagMode === "raw" ? "on" : "", text: L("mem.diag_raw") });
+        const bXray = el("button", { class: diagMode === "traces" ? "on" : "", "data-diag": "traces", text: L("mem.diag_xray") });
+        const bWork = el("button", { class: diagMode === "working" ? "on" : "", "data-diag": "working", text: L("mem.diag_working") });
+        const bCalls = el("button", { class: diagMode === "calls" ? "on" : "", "data-diag": "calls", text: L("mem.diag_calls") });
+        const bRaw = el("button", { class: diagMode === "raw" ? "on" : "", "data-diag": "raw", text: L("mem.diag_raw") });
+        bXray.addEventListener("click", () => openDiag("traces"));
         bWork.addEventListener("click", () => {
-          if (cid) go(`/v1/views/c/${cid}/working`);
+          if (cid) openDiag("working");
         });
-        bCalls.addEventListener("click", () => go("/v1/inspector/calls"));
+        bCalls.addEventListener("click", () => openDiag("calls"));
         bRaw.addEventListener("click", () => {
-          if (cid) go(`/v1/inspector/c/${cid}`);
+          if (cid) openDiag("raw");
         });
-        subHead.append(el("div", { class: "diag-toggle" }, bWork, bCalls, bRaw));
+        subHead.append(el("div", { class: "diag-toggle" }, bXray, bWork, bCalls, bRaw));
       }
       memSubBar.replaceChildren(tabsRow, subHead);
     }
@@ -11354,6 +12241,7 @@ html,body{margin:0;background:${PALETTE.bg}}
       }
     }
     function openNotesStudio(conversation) {
+      traces.cancel();
       const cid = conversation ?? activeChatId ?? hubConversation;
       inspectorView.style.display = "none";
       settingsView.style.display = "none";
@@ -11570,6 +12458,7 @@ html,body{margin:0;background:${PALETTE.bg}}
       document.addEventListener("keydown", onDocKey);
     }
     function select(next) {
+      if (next !== "inspector") traces.cancel();
       shown = next;
       notesStudioView.style.display = "none";
       if (viewsOn && next === "settings") {
@@ -11629,6 +12518,7 @@ html,body{margin:0;background:${PALETTE.bg}}
       actionConversation = cid;
       chatCards.disarm();
       const other = otherChatBanner();
+      const isOther = Boolean(other);
       const switchSlot = el("div");
       if (!other) {
         void deps.status().then((s) => chatCards.chatCard(s.enabled, s.connected, () => {
@@ -11641,11 +12531,87 @@ html,body{margin:0;background:${PALETTE.bg}}
       const maintCard = chatCards.buildMaintenanceCard(cid);
       const pinsCard = el("div", { class: "card" }, el("h2", { text: L("pins.title") }), el("p", { class: "sub", text: L("pin.sub") }));
       const carryCard = el("div", { class: "card", style: "display:none" });
-      chatPage.replaceChildren(...other ? [other] : [switchSlot], modeCard, statusCard, pinsCard, carryCard, maintCard);
-      void carryPins.showPins(cid, pinsCard);
-      void carryPins.showCarry(cid, carryCard);
-      void chatCards.showMode(cid, loads);
-      void chatCards.showStatusWindows(cid, loads);
+      const cardsWrap = el("div", { class: "chat-cards-wrap" }, modeCard, statusCard, pinsCard, carryCard, maintCard);
+      const applyScopeLock = (locked) => {
+        cardsWrap.classList.toggle("scope-locked", locked);
+        if (locked) cardsWrap.setAttribute("inert", "");
+        else cardsWrap.removeAttribute("inert");
+        const ctrls = cardsWrap.querySelectorAll("button, input, select, textarea");
+        for (const ctrl of Array.from(ctrls)) {
+          if (locked) {
+            if (!ctrl.disabled) {
+              ctrl.disabled = true;
+              ctrl.dataset.scopeDisabled = "1";
+            }
+          } else if (ctrl.dataset.scopeDisabled === "1") {
+            ctrl.disabled = false;
+            delete ctrl.dataset.scopeDisabled;
+          }
+        }
+      };
+      const blockWhenLocked = (e) => {
+        if (!cardsWrap.classList.contains("scope-locked")) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      };
+      for (const ev of ["click", "change", "input", "submit"]) {
+        cardsWrap.addEventListener(ev, blockWhenLocked, true);
+      }
+      const headerNodes = [];
+      if (other) {
+        headerNodes.push(other);
+        const chatLabel = activeChatName || cid.slice(0, 8);
+        const lockNotice = el("div", { class: "scope-lock" });
+        const renderLockBanner = () => {
+          const locked = unlockedChatId !== cid;
+          lockNotice.className = `scope-lock ${locked ? "locked" : "unlocked"}`;
+          const toggleBtn = el("button", {
+            type: "button",
+            class: locked ? "mini primary scope-lock-btn" : "mini scope-lock-btn",
+            text: L(locked ? "chat.scope_unlock" : "chat.scope_relock")
+          });
+          toggleBtn.addEventListener("click", () => {
+            unlockedChatId = locked ? cid : null;
+            renderLockBanner();
+          });
+          if (locked) {
+            lockNotice.replaceChildren(
+              el(
+                "div",
+                { class: "scope-lock-body" },
+                el("div", { class: "scope-lock-title" }, icon("lock", 14), el("b", { text: L("chat.scope_locked_title", { name: chatLabel }) })),
+                el("div", { class: "chat-strip-sub", text: L("chat.scope_locked_sub") })
+              ),
+              toggleBtn
+            );
+          } else {
+            lockNotice.replaceChildren(
+              el(
+                "div",
+                { class: "scope-lock-body" },
+                el("div", { class: "chat-strip-sub", text: L("chat.scope_unlocked", { name: chatLabel }) })
+              ),
+              toggleBtn
+            );
+          }
+          applyScopeLock(locked);
+        };
+        renderLockBanner();
+        headerNodes.push(lockNotice);
+      } else {
+        applyScopeLock(false);
+        headerNodes.push(switchSlot);
+      }
+      chatPage.replaceChildren(...headerNodes, cardsWrap);
+      const syncLateLock = () => {
+        if (isOther && cardsWrap.isConnected && actionConversation === cid) {
+          applyScopeLock(unlockedChatId !== cid);
+        }
+      };
+      void carryPins.showPins(cid, pinsCard).finally(syncLateLock);
+      void carryPins.showCarry(cid, carryCard).finally(syncLateLock);
+      void chatCards.showMode(cid, loads).finally(syncLateLock);
+      void chatCards.showStatusWindows(cid, loads).finally(syncLateLock);
     }
     async function hubPath(explicitConversation) {
       let chat = null;

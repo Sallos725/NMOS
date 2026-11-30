@@ -258,6 +258,10 @@ export interface StatusInfo {
   insecure?: boolean;
   /** How the sidecar was installed (`bundle`), when it says. */
   install?: string | null;
+  /** Active recall packet policy reported by `/v1/health` (e.g. `packet-v22`), when present. */
+  policy?: string | null;
+  /** Active text normalizer reported by `/v1/health` (e.g. `clean-v4`), when present. */
+  normalizer?: string | null;
 }
 
 const NAME_TTL_MS = 10 * 60_000;
@@ -1681,9 +1685,11 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
       connected: false, last, insecure: !secureContext() };
     try {
       const res = await call<{ version: string; features: Record<string, boolean>; plugin?: { expected: string | null };
-        install?: string | null }>(settings, '/v1/health', undefined, host.now() + 3000);
+        install?: string | null; policy?: string | null; normalizer?: string | null }>(settings, '/v1/health', undefined, host.now() + 3000);
       Object.assign(info, { connected: true, version: res.version, features: res.features ?? {},
-        pluginExpected: res.plugin?.expected ?? null, install: res.install ?? null });
+        pluginExpected: res.plugin?.expected ?? null, install: res.install ?? null,
+        ...(typeof res.policy === 'string' && res.policy ? { policy: res.policy } : {}),
+        ...(typeof res.normalizer === 'string' && res.normalizer ? { normalizer: res.normalizer } : {}) });
     } catch (error) {
       info.error = error instanceof Error ? error.message : String(error);
     }

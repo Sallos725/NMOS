@@ -310,6 +310,9 @@ export function createChatCards(ctx: ChatCardsContext): ChatCardsController {
       const on = Boolean(s.features?.[key]);
       pills.append(el('span', { class: on ? 'pill on' : 'pill', text: `${L(name)} ${on ? L('on') : L('off')}` }));
     }
+    if (s.connected && (s.policy || s.normalizer)) {
+      pills.append(el('span', { class: 'pill on engine-badge', text: [s.policy, s.normalizer].filter(Boolean).join(' · ') }));
+    }
     features.append(s.connected ? pills : el('div', { class: 'muted', text: '—' }));
 
     const lastCard = el('div', { class: 'card' }, el('h2', { text: L('status.last') }));

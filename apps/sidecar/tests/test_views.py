@@ -83,7 +83,7 @@ def test_the_hub_endpoint_and_the_feature(migrated):
         unknown = c.get("/v1/views/hub", params={"chat": "no-such-chat"}).json()
         assert unknown["conversation"] is None and "다른 채팅" in unknown["html"] and ">기억<" not in unknown["html"]
         page = c.get("/views/hub", params={"chat": chat.id})
-        assert page.status_code == 200 and '<div class="nmos">' in page.text and "<style>" in page.text
+        assert page.status_code == 200 and '<div class="nmos">' in page.text and '<style nonce="' in page.text
 
 
 
