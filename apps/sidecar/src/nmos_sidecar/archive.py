@@ -373,6 +373,10 @@ def _bundled() -> list[tuple[str, str]]:
 
 MANIFEST_MAX = 4 * 1024 * 1024  # a manifest is a few kilobytes; more is not one NMOS wrote
 SHA256 = frozenset("0123456789abcdef")
+# Phase 73 W0-5: decompression and DoS bounds (valid archives hold manifest.json + <= len(TABLES) table files).
+MAX_MEMBERS = len(TABLES) + 1
+MAX_UNCOMPRESSED_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB total uncompressed across all table files
+MAX_LINE_BYTES = 64 * 1024 * 1024  # 64 MiB per JSONL row (headroom for 10k+ host_observation rows)
 
 
 def _entries(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -384,7 +388,8 @@ def _entries(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
     for f in listed:
         table = f.get("table") if isinstance(f, dict) else None
         if (table not in KNOWN or f.get("path") != f"tables/{table}.jsonl" or table in files
-                or not isinstance(f.get("rows"), int) or not isinstance(f.get("bytes"), int)
+                or not isinstance(f.get("rows"), int) or isinstance(f.get("rows"), bool)
+                or not isinstance(f.get("bytes"), int) or isinstance(f.get("bytes"), bool)
                 or f["rows"] < 0 or f["bytes"] < 0 or not isinstance(f.get("sha256"), str)
                 or len(f["sha256"]) != 64 or not set(f["sha256"]) <= SHA256):
             raise ArchiveError(f"the manifest lists an unexpected file: {f!r:.120}")
@@ -405,6 +410,8 @@ def check_archive(path: str) -> Checked:
         raise ArchiveError(f"not a readable archive: {error}") from None
     with zf:
         infos = zf.infolist()
+        if len(infos) > MAX_MEMBERS:
+            raise ArchiveError(f"the archive holds too many files ({len(infos)}) to be NMOS's")
         names = [i.filename for i in infos]
         if len(names) != len(set(names)):
             raise ArchiveError("the archive holds a file twice")
@@ -415,7 +422,13 @@ def check_archive(path: str) -> Checked:
         if zf.getinfo("manifest.json").file_size > MANIFEST_MAX:
             raise ArchiveError("the archive's manifest is too large to be NMOS's")
         try:
-            manifest = json.loads(zf.read("manifest.json"))
+            with zf.open("manifest.json") as mf:
+                raw_manifest = mf.read(MANIFEST_MAX + 1)
+            if len(raw_manifest) > MANIFEST_MAX:
+                raise ArchiveError("the archive's manifest is too large to be NMOS's")
+            manifest = json.loads(raw_manifest)
+        except ArchiveError:
+            raise
         except (ValueError, zipfile.BadZipFile, EOFError, OSError) as error:
             raise ArchiveError(f"the archive's manifest cannot be read: {error}") from None
         if not isinstance(manifest, dict) or manifest.get("format") != FORMAT:
@@ -429,11 +442,16 @@ def check_archive(path: str) -> Checked:
             extra = sorted(set(names) - {f["path"] for f in files.values()} - {"manifest.json"})
             missing = sorted({f["path"] for f in files.values()} - set(names))
             raise ArchiveError(f"the archive's files differ from its manifest (extra {extra}, missing {missing})")
+        total_declared = sum(f["bytes"] for f in files.values())
+        if total_declared > MAX_UNCOMPRESSED_BYTES:
+            raise ArchiveError("the archive's uncompressed size exceeds NMOS's safety limit")
+        total_read = 0
         for f in files.values():
             if zf.getinfo(f["path"]).file_size != f["bytes"]:
                 raise ArchiveError(f"{f['path']} is {zf.getinfo(f['path']).file_size} bytes; the manifest says {f['bytes']}")
-            for _ in _rows(zf, f):
+            for _ in _rows(zf, f, budget_left=MAX_UNCOMPRESSED_BYTES - total_read):
                 pass
+            total_read += f["bytes"]
     schema = manifest.get("schema") if isinstance(manifest.get("schema"), dict) else {}
     raw = schema.get("migrations") if isinstance(schema.get("migrations"), list) else []
     migrations = [(m.get("version"), m.get("checksum")) if isinstance(m, dict) else (None, None) for m in raw]
@@ -451,17 +469,23 @@ def check_archive(path: str) -> Checked:
     return Checked(path=path, manifest=manifest, files=files)
 
 
-def _rows(zf: zipfile.ZipFile, entry: dict[str, Any]) -> Iterable[list[str]]:
+def _rows(zf: zipfile.ZipFile, entry: dict[str, Any], *, budget_left: int | None = None) -> Iterable[list[str]]:
     """A file's rows in batches, its size, row count and SHA-256 checked against the manifest as it is read: the
     archive's last batch is given only once the whole file matched (so a file replaced after the check is refused
     too, with the transaction)."""
     batch: list[str] = []
     digest, rows, size = hashlib.sha256(), 0, 0
+    cap = min(entry["bytes"], MAX_UNCOMPRESSED_BYTES if budget_left is None else budget_left)
     try:
         with zf.open(entry["path"]) as fh:
-            for line in fh:
+            while True:
+                line = fh.readline(MAX_LINE_BYTES + 1)
+                if not line:
+                    break
+                if len(line) > MAX_LINE_BYTES:
+                    raise ArchiveError(f"{entry['path']} holds a line longer than NMOS's safety limit")
                 size += len(line)
-                if size > entry["bytes"]:
+                if size > cap:
                     raise ArchiveError(f"{entry['path']} is longer than the manifest says")
                 digest.update(line)
                 rows += 1
@@ -469,6 +493,8 @@ def _rows(zf: zipfile.ZipFile, entry: dict[str, Any]) -> Iterable[list[str]]:
                 if len(batch) >= BATCH:
                     yield batch
                     batch = []
+    except ArchiveError:
+        raise
     except (zipfile.BadZipFile, EOFError, OSError, UnicodeDecodeError, ValueError) as error:
         raise ArchiveError(f"{entry['path']} cannot be read: {error}") from None
     if digest.hexdigest() != entry["sha256"] or rows != entry["rows"] or size != entry["bytes"]:

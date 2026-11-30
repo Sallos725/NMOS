@@ -149,6 +149,7 @@ class RetrieveRequest(BaseModel):
     previous_ai: Text | None = Field(default=None, max_length=200_000)
     in_context_ids: list[str] = Field(default_factory=list, max_length=20000)
     budget_tokens: int = Field(ge=0, le=20000)
+    budget_ms: int | None = Field(default=None, ge=50, le=30000)  # optional remaining client deadline (Phase 73 W0-2)
     client_timings_ms: dict[str, float] = Field(default_factory=dict)
     canon_manifest_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")  # the canon this prompt was built with
     canon_held: list[str] = Field(default_factory=list, max_length=5000)  # canon keys this prompt holds (ADR 0045)

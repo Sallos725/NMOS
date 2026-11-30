@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import quote
 
 from . import tokens
 from .facts import earlier, symmetric
@@ -128,7 +129,7 @@ STYLE = """
 .nmos .g-n{fill:var(--c-text-faint)} .nmos .g-n.lead{fill:var(--c-text-strong)}
 .nmos .g-n.group,.nmos .g-n.place{fill:var(--c-bg);stroke:var(--c-text-muted);stroke-width:2}
 .nmos .g-t{fill:var(--c-text-soft);font-size:16px} .nmos .g-t.lead{fill:var(--c-text-strong);font-weight:600}
-.nmos svg.g-panel{display:block;width:100%;height:min(62vh,480px);touch-action:none;user-select:none;-webkit-user-select:none;background:var(--c-sunken);border:1px solid var(--c-line);border-radius:14px}
+.nmos svg.g-panel{display:block;width:100%;height:min(62vh,480px);touch-action:pan-y;user-select:none;-webkit-user-select:none;background:var(--c-sunken);border:1px solid var(--c-line);border-radius:14px}
 .nmos svg.g-panel .g-e.on{stroke-width:2.5}
 .nmos svg.g-panel.sel .g-e:not(.on){opacity:.12} .nmos svg.g-panel.sel .g-node:not(.on){opacity:.3}
 .nmos .v-graph-btns{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0 0}
@@ -471,9 +472,33 @@ PLACE = ("document.querySelectorAll('[data-l]').forEach(function(m){var l=Number
          "apply();})();")
 
 
-def full_page(title: str, body: str, lang: str = "ko", active: str = "hub") -> str:
+_BROWSER_HREF = re.compile(r'href="((?:/views/|/inspector)(?:[^"#?]*))(\?[^"#]*)?(#[^"]*)?"')
+
+
+def _with_browser_params(body: str, lang: str, token: str | None) -> str:
+    """Propagate standalone browser `token` and non-default `lang` onto internal `/views/*` & `/inspector/*` links."""
+    if not token and lang == "ko":
+        return body
+
+    def repl(m: re.Match[str]) -> str:
+        path, qs, frag = m.group(1), m.group(2) or "", m.group(3) or ""
+        raw_qs = qs[1:].replace("&amp;", "&") if qs else ""
+        parts = [p for p in raw_qs.split("&") if p]
+        keys = {p.split("=", 1)[0] for p in parts}
+        if token and "token" not in keys:
+            parts.append(f"token={quote(token, safe='')}")
+        if lang != "ko" and "lang" not in keys:
+            parts.append(f"lang={quote(lang, safe='')}")
+        new_qs = ("?" + "&amp;".join(parts)) if parts else ""
+        return f'href="{path}{new_qs}{frag}"'
+
+    return _BROWSER_HREF.sub(repl, body)
+
+
+def full_page(title: str, body: str, lang: str = "ko", active: str = "hub", token: str | None = None) -> str:
     """A screen as a page of its own, for the browser: the panel's root class, favicon, and unified top chrome."""
     from .inspector import FAVICON
+    body = _with_browser_params(body, lang, token)
     all_cat = "전체" if lang == "ko" else "All"
     search_ph = ("사실, 인물, 약속, 비밀, 로어북 검색…" if lang == "ko"
                  else "Search facts, people, promises, secrets, lorebook…")
@@ -505,7 +530,7 @@ def full_page(title: str, body: str, lang: str = "ko", active: str = "hub") -> s
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         f'<title>{_v(title)}</title><link rel="icon" type="image/svg+xml" href="{_v(FAVICON)}">'
         f'<style>{root}{STYLE}</style></head>'
-        f'<body><div class="nmos">{tokens.browser_bar(active, lang)}'
+        f'<body><div class="nmos">{tokens.browser_bar(active, lang, token)}'
         f'<main class="vb-main" data-all-cat="{_v(all_cat)}" data-search="{_v(search_ph)}">{body}</main>'
         f'{tokens.browser_top_button(lang)}</div><script>{PLACE}</script></body></html>'
     )
@@ -1128,10 +1153,11 @@ def overview(spans: list[dict[str, Any]], first: int, last: int, lang: str) -> s
             f'<div class="v-ends"><span>t{first}</span><span>{_v(t(lang, "now_turn", t=last))}</span></div>')
 
 
-def person(d: dict[str, Any], lang: str, rich: bool = False) -> str:
+def person(d: dict[str, Any], lang: str, rich: bool = False, *, embed: bool = True) -> str:
     """A person's sheet (PHASE-52 D3, PHASE-69 S3): now, relationships, promises and goals, what they know and do not,
     the timeline. With `rich=False` (default), renders byte-identical to the Phase 60 baseline; `rich=True` adds
-    editable facts about them, held items, disguises, status badges, and a character switcher."""
+    editable facts about them, held items, disguises, status badges, and a character switcher. With `embed=False`
+    (standalone browser read-only page), empty repair drawers and panel-only markers are omitted."""
     conv, e, ents = d["conv"], d["entity"], d.get("entities") or {}
     cid = conv["id"]
     nm = lambda name: name_link(cid, ents, name)  # noqa: E731
@@ -1144,11 +1170,11 @@ def person(d: dict[str, Any], lang: str, rich: bool = False) -> str:
     for p in d.get("pairs") or []:
         other = [n for i, n in p["names"].items() if str(i) != str(e["id"])]
         rel = [str(_slotted(f, lang)) for f in p["relationship"] if f.get("value")]
-        pair_edit = _edit_drawer(_pair_edit_rows(p, lang), lang) if rich else ""
+        pair_edit = _edit_drawer(_pair_edit_rows(p, lang), lang, embed=embed) if rich else ""
         rels.append(line(" · ".join([nm(o) for o in other] + [_v(r) for r in rel]), " · ".join(_pair_bits(p, lang)), pair_edit))
     threads = [line(f"{_v(th['text'])}" + (f" → {nm(th['to'])}" if th.get("to") and th.get("by") == e.get("name") else ""),
                     _thread_meta(th, lang),
-                    _close_own(th)) for th in d.get("threads") or []]
+                    _close_own(th) if embed else "") for th in d.get("threads") or []]
     knows = [line(_v(content(s)), _v(t(lang, "knows") + f" · t{s.get('turn')}")) for s in d.get("knows") or []]
     knows += [line(_v(content(s)), _v(t(lang, "unaware", who=", ".join(s.get("holders") or [])) + f" · t{s.get('turn')}"))
               for s in d.get("kept") or []]
@@ -1159,12 +1185,12 @@ def person(d: dict[str, Any], lang: str, rich: bool = False) -> str:
     if rich:
         if p_facts := d.get("facts") or []:
             grouped, under = _guise_grouped(p_facts[:120])
-            cards = [_fact_card(f, cid, ents, lang, under=id(f) in under, with_cat=False) for f in grouped]
+            cards = [_fact_card(f, cid, ents, lang, under=id(f) in under, with_cat=False, embed=embed) for f in grouped]
             extra_facts = (f'<div class="v-sec" id="s-facts"><h2 class="v-h2">{_v(t(lang, "ps_facts"))}'
                            f'<span class="v-n">{len(p_facts)}</span></h2>'
                            f'<div class="v-exp-list">{more(cards, lang, 8)}</div></div>')
         if p_held := d.get("held") or []:
-            h_cards = [_fact_card(f, cid, ents, lang, with_cat=False) for f in p_held[:60]]
+            h_cards = [_fact_card(f, cid, ents, lang, with_cat=False, embed=embed) for f in p_held[:60]]
             extra_held = section("s-held", lang, f'<div class="v-exp-list">{more(h_cards, lang, 6)}</div>', len(p_held))
         if p_disguises := d.get("disguises") or []:
             d_cards = [_disguise_card(dg, cid, ents, lang, with_cat=False) for dg in p_disguises[:30]]
@@ -1182,8 +1208,10 @@ def person(d: dict[str, Any], lang: str, rich: bool = False) -> str:
     cap = t(lang, "aka", names=", ".join(aka)) if aka else ""
     if not e.get("persona"):  # PHASE-47 S6: the button, behind a tap like every repair here
         not_char_key = "ps_is_not_char" if rich else "is_not_char"
-        body += (f'<p class="v-note">{_v(t(lang, not_char_key))}</p>' if e.get("excluded")
-                 else line(_v(t(lang, "not_char")), "", _act("entity_exclude", e["id"], e.get("name"))))
+        if e.get("excluded"):
+            body += f'<p class="v-note">{_v(t(lang, not_char_key))}</p>'
+        elif embed:
+            body += line(_v(t(lang, "not_char")), "", _act("entity_exclude", e["id"], e.get("name")))
     who_picker = ""
     badges = ""
     if rich:
@@ -1631,9 +1659,9 @@ def _who_attr(names: Any) -> str:
     return f' data-who="{_v("|".join(seen))}"' if seen else ""
 
 
-def _edit_drawer(acts_html: str, lang: str) -> str:
-    """Tidy collapsible edit drawer wrapping existing repair markers (`span.rp`)."""
-    if not acts_html:
+def _edit_drawer(acts_html: str, lang: str, *, embed: bool = True) -> str:
+    """Tidy collapsible edit drawer wrapping existing repair markers (`span.rp`). Omitted when `embed=False`."""
+    if not embed or not acts_html:
         return ""
     return (f'<details class="v-edit"><summary>{_v(t(lang, "ex_edit"))}</summary>'
             f'<div class="v-edit-body">{acts_html}</div></details>')
@@ -1710,7 +1738,7 @@ def _turn_badge(row: dict[str, Any], lang: str) -> str:
 
 
 def _fact_card(f: dict[str, Any], cid: str, ents: dict[str, str], lang: str, *, under: bool = False,
-               with_cat: bool = True) -> str:
+               with_cat: bool = True, embed: bool = True) -> str:
     """One fact as a responsive card with source badges, turn link, and collapsible repair drawer."""
     pred = str(f.get("predicate") or "")
     badges = [f'<span class="v-tag">{_v(word(pred, lang))}</span>']
@@ -1777,7 +1805,7 @@ def _fact_card(f: dict[str, Any], cid: str, ents: dict[str, str], lang: str, *, 
             f'<span class="v-card-turn">{_turn_badge(f, lang)}</span></div>'
             f'<div class="v-card-main">{main}</div>'
             + (f'<div class="v-card-sub">{" · ".join(sub_bits)}</div>' if sub_bits else "")
-            + _edit_drawer(acts, lang) + "</div>")
+            + _edit_drawer(acts, lang, embed=embed) + "</div>")
 
 
 def _disguise_card(dg: dict[str, Any], cid: str, ents: dict[str, str], lang: str, *, with_cat: bool = True) -> str:
@@ -1848,7 +1876,7 @@ def _inspector_keys() -> dict[str, Any]:
     return _insp.T
 
 
-def explore(d: dict[str, Any], lang: str) -> str:
+def explore(d: dict[str, Any], lang: str, *, embed: bool = True) -> str:
     """PHASE-69 S1: Card-based Memory Explorer promoting all reading & editing power of `자세히` with zero tables."""
     conv, ents = d["conv"], d.get("entities_map") or {}
     cid = conv["id"]
@@ -1865,7 +1893,7 @@ def explore(d: dict[str, Any], lang: str) -> str:
         for e in d.get("entities") or [] if e.get("type") == "item" and e.get("id")
     }
     grouped_facts, under = _guise_grouped(raw_facts)
-    fact_cards = [_fact_card(f, cid, ents, lang, under=id(f) in under) for f in grouped_facts]
+    fact_cards = [_fact_card(f, cid, ents, lang, under=id(f) in under, embed=embed) for f in grouped_facts]
 
     # 2. Pairs (relationships, roles, feelings, addresses)
     pair_cards = []
@@ -1898,7 +1926,7 @@ def explore(d: dict[str, Any], lang: str) -> str:
             + f'<div class="v-card-main">{head}</div>'
             + (f'<div class="v-card-sub">{"<br>".join(bits)}</div>' if bits else "")
             + (f'<div class="v-card-sub">{_v(" · ".join(hist_notes[:4]))}</div>' if hist_notes else "")
-            + _edit_drawer(acts, lang) + "</div>"
+            + _edit_drawer(acts, lang, embed=embed) + "</div>"
         )
 
     # 3. Threads (promises, goals, questions, threats, debts — open first, then closed)
@@ -1936,7 +1964,7 @@ def explore(d: dict[str, Any], lang: str) -> str:
             f'<span class="v-card-turn">{_turn_badge(th, lang)}</span></div>'
             f'<div class="v-card-main">{main}</div>'
             + (f'<div class="v-card-sub">{" · ".join(subs)}</div>' if subs else "")
-            + _edit_drawer(acts, lang) + "</div>"
+            + _edit_drawer(acts, lang, embed=embed) + "</div>"
         )
 
     # 4. Epistemic (secrets, beliefs, forgotten, disguises, told chains)
@@ -1950,7 +1978,8 @@ def explore(d: dict[str, Any], lang: str) -> str:
         if holders:
             subs.append(_v(t(lang, "by", who=", ".join(holders))))
         if s.get("kept_from"):
-            subs.append(_secret_status(s, lang))
+            st = _secret_status(s, lang)
+            subs.append(re.sub(r'\s*<span class="rp"[^>]*></span>', "", st) if not embed else st)
         elif s.get("open"):
             subs.append(_v(t(lang, "kept", who=", ".join(s["open"]))))
         if h := happened_text(s, lang):
@@ -1963,7 +1992,7 @@ def explore(d: dict[str, Any], lang: str) -> str:
             f'<span class="v-card-turn">{_turn_badge(s, lang)}</span></div>'
             f'<div class="v-card-main">{_v(content(s))}</div>'
             + (f'<div class="v-card-sub">{"<br>".join(subs)}</div>' if subs else "")
-            + _edit_drawer(s_acts, lang) + "</div>"
+            + _edit_drawer(s_acts, lang, embed=embed) + "</div>"
         )
     for b in (d.get("beliefs") or [])[:100]:
         subj = _named(b, "subject")
@@ -1977,7 +2006,7 @@ def explore(d: dict[str, Any], lang: str) -> str:
             f'<div class="v-card-top"><div class="v-card-badges">{"".join(badges)}</div>'
             f'<span class="v-card-turn">{_turn_badge(b, lang)}</span></div>'
             f'<div class="v-card-main">{nm(subj)}: {_v(b.get("value") or "")}</div>'
-            + _edit_drawer(_epistemic_acts(b), lang) + "</div>"
+            + _edit_drawer(_epistemic_acts(b), lang, embed=embed) + "</div>"
         )
     for g in (d.get("forgotten") or [])[:100]:
         who = str(g.get("who") or g.get("subject") or "")
@@ -1990,7 +2019,7 @@ def explore(d: dict[str, Any], lang: str) -> str:
             f'<span class="v-card-turn">{_turn_badge(g, lang)}</span></div>'
             f'<div class="v-card-main">{nm(who)}: {_v(_forgot_what(g, lang))}</div>'
             + (f'<div class="v-card-sub">{sub_txt}</div>' if sub_txt else "")
-            + _edit_drawer(_epistemic_acts(g), lang) + "</div>"
+            + _edit_drawer(_epistemic_acts(g), lang, embed=embed) + "</div>"
         )
     for dg in (d.get("disguises") or [])[:50]:
         ep_cards.append(_disguise_card(dg, cid, ents, lang))
@@ -2010,7 +2039,7 @@ def explore(d: dict[str, Any], lang: str) -> str:
                 f'<span class="v-card-turn">{" → ".join(turns)}</span></div>'
                 f'<div class="v-card-main">{who_html}: {_v(chain[0]["what"])}</div>'
                 + (f'<div class="v-card-sub">{_v(t(lang, "told_about", who=", ".join(about)))}</div>' if about else "")
-                + _edit_drawer(acts, lang) + "</div>"
+                + _edit_drawer(acts, lang, embed=embed) + "</div>"
             )
 
     # 5. Items
@@ -2050,7 +2079,7 @@ def explore(d: dict[str, Any], lang: str) -> str:
             + (f'<div class="v-card-main">{cur_html}</div>' if cur_html else "")
             + _entity_note_box(ent_note, lang)
             + hist_fold
-            + _edit_drawer("".join(edit_rows), lang) + "</div>"
+            + _edit_drawer("".join(edit_rows), lang, embed=embed) + "</div>"
         )
 
     # 6. Entities
@@ -2086,7 +2115,7 @@ def explore(d: dict[str, Any], lang: str) -> str:
             + (f'<div class="v-card-sub">{_v(t(lang, "aka", names=", ".join(aka)))}</div>' if aka else "")
             + _entity_note_box(ent_note, lang)
             + (f'<div class="v-dash-links">{sheet_link}</div>' if sheet_link else "")
-            + _edit_drawer(note_acts, lang) + "</div>"
+            + _edit_drawer(note_acts, lang, embed=embed) + "</div>"
         )
 
     # 7. Canon (card / lorebook / persona / author's note)
@@ -2135,7 +2164,7 @@ def explore(d: dict[str, Any], lang: str) -> str:
             f'{"".join(sec_html)}{foot}</div>')
 
 
-def attention(d: dict[str, Any], lang: str) -> str:
+def attention(d: dict[str, Any], lang: str, *, embed: bool = True) -> str:
     """PHASE-69 S2: Dedicated 3-section Attention & Repairs triage screen (zero tables, full Phase 57 bulk support)."""
     conv = d["conv"]
     cid = conv["id"]
@@ -2144,8 +2173,8 @@ def attention(d: dict[str, Any], lang: str) -> str:
     queue = d.get("queue") or []
     attn_cards = []
     for issue_html, text_html, turn_html, acts_html in queue:
-        rqs = "".join(_RQ_MARK.findall(acts_html))
-        rps = _RQ_MARK.sub("", acts_html).strip()
+        rqs = "".join(_RQ_MARK.findall(acts_html)) if embed else ""
+        rps = _RQ_MARK.sub("", acts_html).strip() if embed else ""
         check_html = f'<span class="v-card-check">{rqs}</span>' if rqs else ""
         turn_str = str(turn_html or "")
         turn_disp = turn_link(int(turn_str), f"t{turn_str}") if turn_str.isdigit() else turn_str
@@ -2170,15 +2199,16 @@ def attention(d: dict[str, Any], lang: str) -> str:
         against = c.get("against") or {}
         fields = _corrections(against) if against.get("predicate") else []
         acts = ""
-        if ckind == "canon" and against.get("id") is not None:
-            acts = (_act("fact_lock", against["id"]) + _act("fact_retract", against["id"])
-                    + _fix(against["id"], fields, lock=True) + _fix(c["fact"], fields))
-        elif ckind != "locked":
-            mine = c.get("fact") in owned
-            acts = (_act("undo", owned[c["fact"]]) if mine
-                    else _act("fact_retract", c["fact"]) + _fix(c["fact"], fields))
-            if against.get("id") is not None:
-                acts += _fix(against["id"], fields)
+        if embed:
+            if ckind == "canon" and against.get("id") is not None:
+                acts = (_act("fact_lock", against["id"]) + _act("fact_retract", against["id"])
+                        + _fix(against["id"], fields, lock=True) + _fix(c["fact"], fields))
+            elif ckind != "locked":
+                mine = c.get("fact") in owned
+                acts = (_act("undo", owned[c["fact"]]) if mine
+                        else _act("fact_retract", c["fact"]) + _fix(c["fact"], fields))
+                if against.get("id") is not None:
+                    acts += _fix(against["id"], fields)
         conflict_cards.append(
             f'<div class="v-card v-card-warn">'
             f'<div class="v-card-top"><div class="v-card-badges">'
@@ -2204,7 +2234,7 @@ def attention(d: dict[str, Any], lang: str) -> str:
     batch_html = "".join(
         f'<div class="v-card"><div class="v-card-main">{_v(_it(lang, "rs.batch").format(n=len(reps)))} '
         f'{timestamp(reps[-1]["created_at"])}</div>'
-        f'<div class="v-card-acts">{_act("undo_batch", batch)}</div></div>'
+        + (f'<div class="v-card-acts">{_act("undo_batch", batch)}</div>' if embed else "") + '</div>'
         for batch, reps in batches.items()
     )
     repair_cards = []
@@ -2216,13 +2246,13 @@ def attention(d: dict[str, Any], lang: str) -> str:
             acts = ""
         elif rep.get("via"):
             st_badge = f'<span class="v-tag k-warn">{_v(_it(lang, "rs.via").format(names=", ".join(rep["via"])))}</span>'
-            acts = _undo(rep)
+            acts = _undo(rep) if embed else ""
         elif rep.get("applied"):
             st_badge = f'<span class="v-tag k-owner">{_v(_it(lang, "rs.applied"))}</span>'
-            acts = _undo(rep)
+            acts = _undo(rep) if embed else ""
         else:
             st_badge = f'<span class="v-tag k-warn">{_v(_it(lang, "rs.unmatched"))}</span>'
-            acts = _undo(rep)
+            acts = _undo(rep) if embed else ""
         val_html = _repair_value(rep, lang)
         repair_cards.append(
             f'<div class="v-card">'

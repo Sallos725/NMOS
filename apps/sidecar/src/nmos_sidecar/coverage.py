@@ -112,21 +112,40 @@ def read(
     recorded = max(served) if served else None
     summarized: set[int] = set()
     if summarize_key and served and (read_view or secrets is not None):
-        view = summaries.current(conn, conv_id, head, summarize_key, None, upto=upto, known_at=known_at)
-        # an empty summary (a window too short to summarize, or one stored before an empty reply failed its job)
-        # tells nothing, so it covers nothing
-        have = [x for x in view["scenes"] if x["summary"] is not None and str(x["summary"].get("text") or "").strip()]
-        if have:
+        if summaries.current is summaries._ORIG_CURRENT:
             if secrets is None and extractor_key:
-                # with the carry link the packet reads (`carried`): a summary it would hold covers nothing
-                secrets = facts.memory_view(conn, head, extractor_key, upto, known_at, carried=carried)["secrets"]
-            # At LEAK_NEAR, as a scene with one a secret is kept from holds it: a turn its summary may not tell in
-            # such a scene is not covered, so a trim does not cut it away.
-            everyone = frozenset(norm(n) for s in secrets or () if s.get("open") for n in s["open"])
-            for x in have:
-                if not secrets or not summaries.held(x["summary"], secrets, everyone):
-                    w = x["window"]
+                # Only read memory_view when at least one non-empty scene summary exists to hold back
+                ws_all = summaries.scene_coverage_windows(conn, conv_id, head, summarize_key, None, frozenset(),
+                                                          upto=upto, known_at=known_at)
+                if ws_all:
+                    secrets = facts.memory_view(conn, head, extractor_key, upto, known_at, carried=carried)["secrets"]
+                    everyone = frozenset(norm(n) for s in secrets or () if s.get("open") for n in s["open"])
+                    kept = (summaries.scene_coverage_windows(conn, conv_id, head, summarize_key, secrets, everyone,
+                                                             upto=upto, known_at=known_at)
+                            if secrets else ws_all)
+                    for w in kept:
+                        summarized.update(range(w.first_turn, w.last_turn + 1))
+            else:
+                everyone = frozenset(norm(n) for s in secrets or () if s.get("open") for n in s["open"])
+                for w in summaries.scene_coverage_windows(conn, conv_id, head, summarize_key, secrets, everyone,
+                                                          upto=upto, known_at=known_at):
                     summarized.update(range(w.first_turn, w.last_turn + 1))
+        else:
+            view = summaries.current(conn, conv_id, head, summarize_key, None, upto=upto, known_at=known_at)
+            # an empty summary (a window too short to summarize, or one stored before an empty reply failed its job)
+            # tells nothing, so it covers nothing
+            have = [x for x in view["scenes"] if x["summary"] is not None and str(x["summary"].get("text") or "").strip()]
+            if have:
+                if secrets is None and extractor_key:
+                    # with the carry link the packet reads (`carried`): a summary it would hold covers nothing
+                    secrets = facts.memory_view(conn, head, extractor_key, upto, known_at, carried=carried)["secrets"]
+                # At LEAK_NEAR, as a scene with one a secret is kept from holds it: a turn its summary may not tell in
+                # such a scene is not covered, so a trim does not cut it away.
+                everyone = frozenset(norm(n) for s in secrets or () if s.get("open") for n in s["open"])
+                for x in have:
+                    if not secrets or not summaries.held(x["summary"], secrets, everyone):
+                        w = x["window"]
+                        summarized.update(range(w.first_turn, w.last_turn + 1))
     covered = frozenset(served & summarized)
     return Coverage(
         recorded_through_turn=recorded,

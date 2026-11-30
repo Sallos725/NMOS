@@ -419,19 +419,21 @@ def test_parallel_workers_extract_each_chat_in_story_order(migrated, db):
 
     def worker() -> None:
         with psycopg.connect(migrated, row_factory=dict_row, autocommit=True) as conn:
-            idle = 0
-            while idle < 20:
+            while True:
                 job = claim(conn, handled)
                 if job is None:
-                    idle += 1
-                    time.sleep(0.01)
+                    rem = conn.execute(
+                        "SELECT EXISTS(SELECT 1 FROM job WHERE kind = 'extract' AND status <> 'done') AS more"
+                    ).fetchone()["more"]
+                    if not rem:
+                        return
+                    time.sleep(0.005)
                     continue
-                idle = 0
                 with lock:
                     if job["conversation_id"] in running:
                         overlap.append((job["conversation_id"], running[job["conversation_id"]], job["id"]))
                     running[job["conversation_id"]] = job["id"]
-                time.sleep(0.01)
+                time.sleep(0.005)
                 with lock:
                     del running[job["conversation_id"]]
                 finish(conn, job["id"], "done", job["locked_at"])

@@ -19,6 +19,8 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -227,7 +229,7 @@ def _story(conn: psycopg.Connection, conv: UUID, key: str, have: list[UUID],
 def current(conn: psycopg.Connection, conv: UUID, head: UUID, key: str | None,
             secrets: list[dict[str, Any]] | None = None, upto: int | None = None,
             known_at: datetime | None = None, present: frozenset[str] = frozenset(),
-            fallback: bool = True) -> dict[str, Any]:
+            fallback: bool = True, *, include_story: bool = True) -> dict[str, Any]:
     """What the head's summaries are: each due window with its current summary (or None), and the newest story made
     only from current scene summaries (it may not cover the newest windows yet). With the head's `secrets`
     (facts.memory_view), each summary that repeats one still kept from someone is marked `held`: no packet may use
@@ -237,12 +239,118 @@ def current(conn: psycopg.Connection, conv: UUID, head: UUID, key: str | None,
     by_key = _scenes(conn, conv, key, ws, known_at, fallback) if key else {}
     scenes = [{"window": w, "summary": by_key.get(w.key)} for w in ws]
     ids = [s["summary"]["id"] for s in scenes if s["summary"]]
-    story = _story(conn, conv, key, ids, known_at, fallback) if ids else None
+    story = _story(conn, conv, key, ids, known_at, fallback) if (ids and include_story) else None
     for x in scenes:
         x["held"] = held(x["summary"], secrets, present) if x["summary"] and secrets else []
     return {"scenes": scenes, "story": story, "due": len(ws), "done": len(ids),
             "story_current": bool(story) and len(story["members"]) == len(ids) == len(ws),
             "story_held": held(story, secrets, present) if story and secrets else []}
+
+
+_HELD_LOCK = threading.Lock()
+_HELD_CACHE: OrderedDict[tuple[str, str], bool] = OrderedDict()
+_HELD_CACHE_MAX = 8192
+
+
+def _secrets_fp(secrets: list[dict[str, Any]], present: frozenset[str]) -> str:
+    """Deterministic fingerprint of the active open secrets and present names for held-summary caching."""
+    items = sorted(
+        (
+            str(s.get("id") or ""),
+            s.get("turn"),
+            s.get("position"),
+            str(s.get("subject") or ""),
+            str(s.get("predicate") or ""),
+            str(s.get("text") or ""),
+            tuple(sorted(str(x) for x in (s.get("holders") or ()))),
+            tuple(sorted(str(x) for x in (s.get("open") or ()))),
+        )
+        for s in secrets
+        if s.get("open")
+    )
+    h = hashlib.sha256()
+    for it in items:
+        h.update(repr(it).encode())
+        h.update(b"\x00")
+    h.update(b"|")
+    for name in sorted(present):
+        h.update(name.encode())
+        h.update(b"\x00")
+    return h.hexdigest()[:32]
+
+
+def scene_coverage_windows(
+    conn: psycopg.Connection,
+    conv: UUID,
+    head: UUID,
+    key: str,
+    secrets: list[dict[str, Any]] | None,
+    present: frozenset[str],
+    *,
+    upto: int | None = None,
+    known_at: datetime | None = None,
+    fallback: bool = True,
+) -> list[Window]:
+    """Current non-empty, not-held scene windows for `coverage.read()` (Phase 73 W0-1).
+
+    Skips `_story()`, avoids fetching summary `text`/`coverage` for cache hits, and caches immutable
+    `(summary_id, secrets_fingerprint) -> bool` held results.
+    """
+    ws = windows(conn, head, upto=upto) if key else []
+    if not ws:
+        return []
+    rows = conn.execute(
+        "SELECT DISTINCT ON (s.window_key) s.id, s.window_key, s.last_turn,"
+        " (btrim(coalesce(s.text, '')) <> '') AS has_text FROM summary s"
+        " JOIN projection_generation g ON g.key = s.generation"
+        " WHERE s.conversation_id = %(conv)s AND s.level = 'scene' AND s.window_key = ANY(%(keys)s) AND " + _SERVES
+        + " AND " + _AS_OF_Q.replace("%s", "%(at)s") + " ORDER BY s.window_key, " + _PREFER
+        + ", s.created_at DESC, s.id DESC",
+        {"conv": conv, "keys": [w.key for w in ws], "key": key, "fallback": fallback, "at": known_at},
+    ).fetchall()
+    by_key = {r["window_key"]: r for r in rows if r["has_text"]}
+    if not by_key:
+        return []
+    if not secrets:
+        return [w for w in ws if w.key in by_key]
+
+    fp = _secrets_fp(secrets, present)
+    use_cache = held is _ORIG_HELD
+    resolved: dict[str, bool] = {}
+    missing_ids: list[UUID] = []
+    if use_cache:
+        with _HELD_LOCK:
+            for r in by_key.values():
+                ck = (str(r["id"]), fp)
+                hit = _HELD_CACHE.get(ck)
+                if hit is not None:
+                    _HELD_CACHE.move_to_end(ck)
+                    resolved[str(r["id"])] = hit
+                else:
+                    missing_ids.append(r["id"])
+    else:
+        missing_ids = [r["id"] for r in by_key.values()]
+
+    if missing_ids:
+        fetched = conn.execute(
+            "SELECT id, last_turn, text, coverage FROM summary WHERE id = ANY(%s::uuid[])",
+            (missing_ids,),
+        ).fetchall()
+        computed: dict[str, bool] = {}
+        for row in fetched:
+            sid = str(row["id"])
+            computed[sid] = bool(held(row, secrets, present))
+        if use_cache:
+            with _HELD_LOCK:
+                for sid, is_held in computed.items():
+                    ck = (sid, fp)
+                    _HELD_CACHE[ck] = is_held
+                    _HELD_CACHE.move_to_end(ck)
+                    while len(_HELD_CACHE) > _HELD_CACHE_MAX:
+                        _HELD_CACHE.popitem(last=False)
+        resolved.update(computed)
+
+    return [w for w in ws if (r := by_key.get(w.key)) is not None and not resolved.get(str(r["id"]), True)]
 
 
 def inspect(conn: psycopg.Connection, conv: UUID, head: UUID, key: str,
@@ -641,6 +749,10 @@ def unlisted(row: dict[str, Any], secrets: list[dict[str, Any]]) -> list[dict[st
 def held(row: dict[str, Any], secrets: list[dict[str, Any]], present: frozenset[str] = frozenset()) -> list[dict[str, Any]]:
     """Why a summary may not be used: the secrets it repeats (`leaks`) or was not told about (`unlisted`)."""
     return leaks(row["text"], secrets, present) + unlisted(row, secrets)
+
+
+_ORIG_HELD = held
+_ORIG_CURRENT = current
 
 
 def unnamed(text: str, names: list[str]) -> str:

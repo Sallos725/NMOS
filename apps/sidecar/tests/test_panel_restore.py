@@ -69,7 +69,7 @@ def wait(c, upload_id: str, *states: str, seconds: float = 120) -> dict:
         view = c.get(f"/v1/archive/uploads/{upload_id}").json()
         if view["state"] in states:
             return view
-        time.sleep(0.05)
+        time.sleep(0.01)
     raise AssertionError(f"upload {upload_id} never reached {states}: {view}")
 
 
@@ -139,9 +139,12 @@ def test_while_a_restore_runs_reads_go_on_and_writes_that_draw_an_id_wait(migrat
         own.user(f"Mina is in the tower {i}.")
         own.reply("Noted.")
     slow = archive._make_room
+    entered = threading.Event()
+    release = threading.Event()
 
     def held(conn, scratch, out):  # the sequences are held from here to the commit
-        time.sleep(2.0)
+        entered.set()
+        assert release.wait(15), "restore gate was never released"
         slow(conn, scratch, out)
 
     monkeypatch.setattr(archive, "_make_room", held)
@@ -150,17 +153,46 @@ def test_while_a_restore_runs_reads_go_on_and_writes_that_draw_an_id_wait(migrat
         uid = upload(c, data)
         assert check(c, uid)["state"] == "checked"
         assert c.post(f"/v1/archive/uploads/{uid}/restore").status_code == 202
-        time.sleep(0.5)
-        t0 = time.monotonic()
-        assert recall(c, own, "tower", budget=1000)["packet"]  # a read that records the request
-        read_s = time.monotonic() - t0
-        own.user("Mina moved to the harbor.")
-        t0 = time.monotonic()
-        assert sync(c, own)["status"] != "noop"  # draws a commit number: waits for the restore
-        write_s = time.monotonic() - t0
+        try:
+            assert entered.wait(10), "restore never reached the sequence-lock phase"
+            t0 = time.monotonic()
+            assert recall(c, own, "tower", budget=1000)["packet"]  # a read that records the request
+            read_s = time.monotonic() - t0
+            own.user("Mina moved to the harbor.")
+            sync_out: list[dict] = []
+            sync_err: list[BaseException] = []
+
+            def run_sync() -> None:
+                try:
+                    sync_out.append(sync(c, own))
+                except BaseException as exc:  # noqa: BLE001
+                    sync_err.append(exc)
+
+            writer = threading.Thread(target=run_sync, daemon=True)
+            writer.start()
+            # Wait deterministically until Postgres reports the sync transaction blocked on a lock.
+            blocked = False
+            deadline = time.monotonic() + 10
+            with psycopg.connect(target, autocommit=True) as obs:
+                while time.monotonic() < deadline:
+                    row = obs.execute(
+                        "SELECT 1 FROM pg_stat_activity WHERE datname = current_database()"
+                        " AND cardinality(pg_blocking_pids(pid)) > 0 LIMIT 1"
+                    ).fetchone()
+                    if row is not None:
+                        blocked = True
+                        break
+                    if not writer.is_alive():
+                        break
+                    time.sleep(0.01)
+            assert blocked and writer.is_alive(), "write drawing a commit id did not block on the restore"
+        finally:
+            release.set()
+        writer.join(15)
+        assert not writer.is_alive() and not sync_err, sync_err
+        assert sync_out and sync_out[0]["status"] != "noop"  # draws a commit number after the restore
         assert wait(c, uid, "restored", "failed")["state"] == "restored"
     assert read_s < 1.0, read_s
-    assert write_s > 0.8, write_s
     with psycopg.connect(target) as conn:
         for table, col in archive.SEQUENCED.items():
             seq = conn.execute("SELECT pg_get_serial_sequence(%s, %s)", (table, col)).fetchone()[0]

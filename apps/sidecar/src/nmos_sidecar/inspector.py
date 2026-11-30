@@ -886,7 +886,7 @@ def index(conversations: list[dict[str, Any]], token: str | None, jobs: dict[str
         + f'<button type="submit">{_t(lang, "refresh")}</button></form>')
     ver = f"<span class=\"muted\">{_t(lang, 'version')} {_v(version)}</span>" if version else ""
     # the panel's new screens (PHASE-52 D9), in the browser too; the panel opens them from its hub
-    views_link = "" if embed else f"<p><a href=\"/views/chats{q_lang(lang)}\">{_t(lang, 'new_views')}</a></p>"
+    views_link = "" if embed else f"<p><a href=\"/views/chats{q}\">{_t(lang, 'new_views')}</a></p>"
     # PHASE-61 S6: the log of model calls, a page of its own (the browser's; the panel has its Status card)
     views_link += "" if embed else f"<p><a href=\"/inspector/calls{q}\">{_t(lang, 'calls.link')}</a></p>"
     body = (f"<div class=\"top\"><h1>{_t(lang, 'title')}</h1>{ver}{refresh}{switch}</div>"

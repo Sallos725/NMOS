@@ -166,6 +166,20 @@ class Uploads:
                 raise UploadError(404, "no such upload (it expired, or another replaced it)")
             return up
 
+    def view(self, upload_id: str) -> dict[str, Any]:
+        with self.lock:
+            if self._closed:
+                raise UploadError(404, "the upload spool is closed")
+            self._expire()
+            up = self.items.get(upload_id)
+            if up is None:
+                raise UploadError(404, "no such upload (it expired, or another replaced it)")
+            return up.view()
+
+    def snapshot(self, up: Upload) -> dict[str, Any]:
+        with self.lock:
+            return up.view()
+
     def chunk(self, upload_id: str, index: int, data: bytes, sha256: str) -> Upload:
         up = self.get(upload_id)
         with self.lock:

@@ -4,6 +4,7 @@ takes it instead of asking again."""
 from __future__ import annotations
 
 import gc
+import threading
 import time
 import weakref
 
@@ -22,11 +23,19 @@ class Counting(StubEmbedder):
     def __init__(self):
         self.texts: list[str] = []
         self.timeouts: list[float] = []
+        self._cond = threading.Condition()
 
     def embed(self, texts, timeout_s):
-        self.texts += texts
-        self.timeouts.append(timeout_s)
-        return super().embed(texts, timeout_s)
+        out = super().embed(texts, timeout_s)
+        with self._cond:
+            self.texts += texts
+            self.timeouts.append(timeout_s)
+            self._cond.notify_all()
+        return out
+
+    def wait_calls(self, count: int, timeout: float = 2.0) -> bool:
+        with self._cond:
+            return self._cond.wait_for(lambda: len(self.texts) >= count, timeout=timeout)
 
 
 def settle(pending: QueryEmbedding) -> None:
@@ -41,7 +50,7 @@ def test_a_sync_with_a_new_user_message_starts_its_embedding_and_the_retrieve_ta
         question = "혹시 그 반짝이는 은빛 물건은 어디 숨겼지?"
         chat.user(question)
         sync(client, chat)  # the bodies carry the question: its embedding is asked for now
-        time.sleep(0.05)
+        assert emb.wait_calls(before + 1)
         assert len(emb.texts) == before + 1 and emb.texts[-1].endswith(question)
         assert emb.timeouts[-1] == max(EMBED_CALL_FACTOR * 0.3, PREFETCH_CALL_MIN_MS / 1000)  # the prefetched call's cap
         out = recall(client, chat, question, in_context=[m["chatId"] for m in chat.messages[-2:]], budget=600)
@@ -61,7 +70,6 @@ def test_another_question_or_a_reply_last_is_not_prefetched(migrated):
         before = len(emb.texts)
         chat.reply("Another reply.")
         sync(client, chat)
-        time.sleep(0.05)
         assert len(emb.texts) == before  # the newest message is the character's: nothing to ask for
         out = ask(client, chat, "하나는 지도를 가지고 있어?")  # ask() syncs the message, then retrieves the same text
         assert out["vectors"] == "on" and len(emb.texts) == before + 1
@@ -82,9 +90,10 @@ def test_a_replay_leaves_the_prefetched_embedding_to_the_live_request(migrated):
         chat = story(client, migrated, vectors=True)
         out = ask(client, chat, "혹시 그 반짝이는 은빛 물건은 어디 숨겼지?")
         trace = client.get(f"/v1/trace/{out['trace_id']}").json()
+        before_rep = len(emb.texts)
         chat.user("혹시 그 반짝이는 은빛 물건은 어디 숨겼지?")
         sync(client, chat)  # prefetched again for the same text
-        time.sleep(0.05)
+        assert emb.wait_calls(before_rep + 1)
         with db(migrated) as conn:
             audit.replay(conn, out["trace_id"], RecallOptions(embedder=emb, embed_projection=trace["embed_projection"]))
         assert retrieval.prefetched.take(emb, trace["embed_projection"], retrieval.query_prefix("fake-embed", "auto")
@@ -160,7 +169,7 @@ def test_a_settings_save_between_the_sync_and_its_retrieve_leaves_the_prefetched
         question = "혹시 그 반짝이는 은빛 물건은 어디 숨겼지?"
         chat.user(question)
         sync(client, chat)
-        time.sleep(0.05)
+        assert first.wait_calls(1)
         assert len(first.texts) == 1 and first.texts[0].endswith(question)
         assert client.put("/v1/config", json={"embed_url": "http://stub-embed-two/v1"}).status_code == 200
         second = made[-1]
@@ -172,7 +181,7 @@ def test_a_settings_save_between_the_sync_and_its_retrieve_leaves_the_prefetched
         # the same projection with a rebuilt object (a save that touched nothing of the embedding): not served either
         chat.user(question)
         sync(client, chat)
-        time.sleep(0.05)
+        assert second.wait_calls(2)
         assert len(second.texts) == 2
         assert client.put("/v1/config", json={"recall_threshold": 0.5}).status_code == 200
         third = made[-1]
@@ -206,8 +215,10 @@ def test_a_request_whose_prefetch_failed_asks_again_and_has_vectors(migrated):
 
         def embed(self, texts, timeout_s):
             if self.fail_next:
-                self.fail_next = False
-                self.texts += texts
+                with self._cond:
+                    self.fail_next = False
+                    self.texts += texts
+                    self._cond.notify_all()
                 raise LLMError("embedding request failed: connection refused")
             return super().embed(texts, timeout_s)
 
@@ -219,7 +230,7 @@ def test_a_request_whose_prefetch_failed_asks_again_and_has_vectors(migrated):
         chat.user(question)
         emb.fail_next = True
         sync(client, chat)  # the prefetched call fails
-        time.sleep(0.05)
+        assert emb.wait_calls(before + 1)
         assert len(emb.texts) == before + 1 and not emb.fail_next
         out = recall(client, chat, question, in_context=[m["chatId"] for m in chat.messages[-2:]], budget=600)
         timings = client.get(f"/v1/trace/{out['trace_id']}").json()["latency_ms"]

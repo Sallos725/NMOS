@@ -19,7 +19,7 @@
 "use strict";
 (() => {
   // src/build.ts
-  var PLUGIN_BUILD = true ? "nmos-build:4c4e6fe3c78a".replace("nmos-build:", "") : "dev";
+  var PLUGIN_BUILD = true ? "nmos-build:ee18b12c221c".replace("nmos-build:", "") : "dev";
 
   // src/canonical.ts
   function normalizeText(value) {
@@ -67,6 +67,12 @@
       box.focus();
       box.select();
       box.setSelectionRange(0, box.value.length);
+      try {
+        if (typeof document !== "undefined" && typeof document.execCommand === "function" && document.execCommand("copy")) {
+          return true;
+        }
+      } catch {
+      }
       return false;
     }
   }
@@ -3117,7 +3123,12 @@ ${GUARD_LINE}` : "";
           previous_ai: previousAi,
           in_context_ids: inContext,
           budget_tokens: budget,
-          client_timings_ms: { manifest: manifestMs, sync: syncMs, before_retrieve: t2 - started },
+          client_timings_ms: {
+            manifest: manifestMs,
+            sync: syncMs,
+            before_retrieve: t2 - started,
+            deadline_ms: settings.deadlineMs
+          },
           canon_manifest_id: canon?.snapshot?.id ?? null,
           canon_held: canon?.held ?? [],
           // Only when the owner turned trimming on and the prompt can take a cut: otherwise the request is the one sent
@@ -4261,6 +4272,8 @@ ${GUARD_LINE}` : "";
     "H2",
     "SPAN",
     "B",
+    "STRONG",
+    "PRE",
     "BR",
     "A",
     "TABLE",
@@ -4274,7 +4287,7 @@ ${GUARD_LINE}` : "";
   ]);
   var UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
   var TURN = "/t/(?:0|[1-9][0-9]{0,6})";
-  var SECTION = /^s-[a-z]{1,20}$/;
+  var SECTION = /^s-[a-z_]{1,24}$/;
   var MAP = `map(?:\\?focus=${UUID})?`;
   var ACTS = /* @__PURE__ */ new Set(["notes", "settings", "backup", "retry"]);
   function inspectorApiPath(href) {
@@ -4407,6 +4420,8 @@ ${GUARD_LINE}` : "";
         return value.length <= 240 && !/[\u0000-\u001f\u007f]/.test(value);
       case "data-canon":
         return value === "1";
+      case "aria-hidden":
+        return value === "true";
       default:
         return MARK_TEXT.has(name) && value.length <= MARK_TEXT_MAX;
     }
@@ -4921,12 +4936,15 @@ ${GUARD_LINE}` : "";
     };
     const limits = () => [scaleOf(fit) * 0.8, Math.max(scaleOf(fit) * 8, 3)];
     svg2.addEventListener("pointerdown", (ev) => {
-      pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      const touch = ev.pointerType === "touch";
+      pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY, touch });
       if (pointers.size === 1) {
         moved = 0;
         downOn = ev.target instanceof Element ? ev.target : null;
       }
-      svg2.setPointerCapture?.(ev.pointerId);
+      if (!touch || pointers.size >= 2) {
+        svg2.setPointerCapture?.(ev.pointerId);
+      }
     });
     svg2.addEventListener("pointermove", (ev) => {
       const last = pointers.get(ev.pointerId);
@@ -4934,6 +4952,10 @@ ${GUARD_LINE}` : "";
       const s = scaleOf(view2);
       if (pointers.size === 1) {
         moved += Math.abs(ev.clientX - last.x) + Math.abs(ev.clientY - last.y);
+        if (last.touch) {
+          pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY, touch: true });
+          return;
+        }
         view2 = { ...view2, x: view2.x - (ev.clientX - last.x) / s, y: view2.y - (ev.clientY - last.y) / s };
       } else if (pointers.size === 2) {
         const [p, q] = [...pointers.entries()].map(([id, at]) => id === ev.pointerId ? { x: ev.clientX, y: ev.clientY } : at);
@@ -4941,9 +4963,13 @@ ${GUARD_LINE}` : "";
         const before = Math.hypot(p0.x - q0.x, p0.y - q0.y), after = Math.hypot(p.x - q.x, p.y - q.y);
         const mid = unit((p.x + q.x) / 2, (p.y + q.y) / 2);
         if (before > 0) view2 = zoomAt(view2, after / before, mid.x, mid.y, size().w, ...limits());
+        const dx = (p.x + q.x - (p0.x + q0.x)) / 2;
+        const dy = (p.y + q.y - (p0.y + q0.y)) / 2;
+        const s2 = scaleOf(view2);
+        view2 = { ...view2, x: view2.x - dx / s2, y: view2.y - dy / s2 };
         moved += 99;
       }
-      pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY, touch: last.touch });
       apply();
     });
     const up = (ev) => {
@@ -5565,8 +5591,10 @@ html,body{margin:0;background:${PALETTE.bg}}
   .nmos .nmos-bottomnav button{flex-direction:column;gap:3px;padding:6px 4px;border:0;background:transparent;color:var(--c-text-muted);font-size:11px;font-weight:550;border-radius:8px;position:relative}
   .nmos .nmos-bottomnav button.on{color:var(--c-accent-hover);background:${alpha("accent", 0.12)}}
   .nmos .nmos-bottomnav .nav-badge{position:absolute;top:2px;right:calc(50% - 22px);min-width:16px;height:16px;font-size:10px}
-  .nmos.shell-on .bar{bottom:58px;padding:10px 12px}
+  .nmos.shell-on .bar{bottom:calc(68px + env(safe-area-inset-bottom));padding:10px 12px}
   .nmos .nmos-top-btn{right:14px;bottom:calc(70px + env(safe-area-inset-bottom));padding:7px 11px}
+  .nmos.shell-on.has-bar .nmos-top-btn{bottom:calc(126px + env(safe-area-inset-bottom))}
+  .nmos.shell-on .nmos-toast{bottom:calc(74px + env(safe-area-inset-bottom))}
 }
 `;
   function el(tag, attrs = {}, ...children) {
@@ -5954,7 +5982,7 @@ html,body{margin:0;background:${PALETTE.bg}}
       }
       return card;
     }
-    async function chatCard(enabled2, connected) {
+    async function chatCard(enabled2, connected, onChanged) {
       const card = el("div", { class: "card" }, el("h2", { text: L("chat.title") }));
       let state;
       try {
@@ -5976,6 +6004,7 @@ html,body{margin:0;background:${PALETTE.bg}}
         try {
           await deps.chat.set(id, !off);
           await refreshStatus();
+          onChanged?.();
         } catch (error) {
           flip.disabled = false;
           say(msg, errorText(lang, error), "err");
@@ -8292,9 +8321,26 @@ html,body{margin:0;background:${PALETTE.bg}}
               sec.title
             );
             sb.addEventListener("click", async () => {
-              const temp = el("textarea", { readonly: true });
+              const temp = el("textarea", {
+                readonly: true,
+                "aria-hidden": "true",
+                style: "position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none"
+              });
               temp.value = sec.body;
-              const copied = await copyText(temp, navigator.clipboard);
+              document.body.append(temp);
+              let copied = false;
+              try {
+                copied = await copyText(temp, navigator.clipboard);
+              } finally {
+                temp.remove();
+              }
+              if (!copied) {
+                const at = box.value.indexOf(sec.body);
+                if (at >= 0) {
+                  box.focus();
+                  box.setSelectionRange(at, at + sec.body.length);
+                }
+              }
               say(msg, copied ? L("notes.section_copied", { title: sec.title }) : L("notes.copy_hint"), copied ? "ok" : "warn");
             });
             secButtons.push(sb);
@@ -10203,9 +10249,13 @@ html,body{margin:0;background:${PALETTE.bg}}
           closeChatPop();
           return;
         }
-        const rpCancel = inspectorBody.querySelector(".rp-form button:not(.primary)");
+        const rpCancel = inspectorBody.querySelector(".rpform button:not(.primary), .rp-note-form button:not(.primary)");
         if (rpCancel) {
           rpCancel.click();
+          return;
+        }
+        if (factAddCard.style.display !== "none") {
+          factAddCard.style.display = "none";
           return;
         }
         if (closing) {
@@ -10234,6 +10284,7 @@ html,body{margin:0;background:${PALETTE.bg}}
         button.className = name === next ? "on" : "";
       }
       bar.style.display = next === "settings" ? "" : "none";
+      root.classList.toggle("has-bar", next === "settings");
       root.classList.toggle("wide", viewsOn || next === "inspector");
       updateTopBtn();
       if (next === "status") void refreshStatus();
@@ -10283,7 +10334,7 @@ html,body{margin:0;background:${PALETTE.bg}}
     const chatPage = el("div", { "data-group": "chat", style: "display:none" });
     const legacyActionBtns = actions.firstElementChild;
     function restoreLegacyActions() {
-      if (historyButton.parentElement !== legacyActionBtns) {
+      if (historyButton.parentElement !== legacyActionBtns || factAddButton.parentElement !== legacyActionBtns) {
         legacyActionBtns.replaceChildren(
           retryButton,
           historyButton,
@@ -10292,6 +10343,7 @@ html,body{margin:0;background:${PALETTE.bg}}
           rebuildButton,
           exportButton,
           notesButton,
+          factAddButton,
           deleteButton
         );
       }
@@ -10363,11 +10415,16 @@ html,body{margin:0;background:${PALETTE.bg}}
       }
       actionConversation = cid;
       disarm();
+      const other = otherChatBanner();
       const switchSlot = el("div");
-      void deps.status().then((s) => chatCard(s.enabled, s.connected)).then((card) => {
-        if (switchSlot.isConnected) switchSlot.replaceChildren(card);
-      }).catch(() => {
-      });
+      if (!other) {
+        void deps.status().then((s) => chatCard(s.enabled, s.connected, () => {
+          if (shown === "settings" && currentGroup === "chat" && actionConversation === cid) showChatPage();
+        })).then((card) => {
+          if (switchSlot.isConnected && actionConversation === cid) switchSlot.replaceChildren(card);
+        }).catch(() => {
+        });
+      }
       const maintRow = (titleText, desc, badgeKey, badgeCls, btn, danger = false) => el(
         "div",
         { class: `maint-row${danger ? " danger-row" : ""}` },
@@ -10417,8 +10474,7 @@ html,body{margin:0;background:${PALETTE.bg}}
       );
       const pinsCard = el("div", { class: "card" }, el("h2", { text: L("pins.title") }), el("p", { class: "sub", text: L("pin.sub") }));
       const carryCard = el("div", { class: "card", style: "display:none" });
-      const other = otherChatBanner();
-      chatPage.replaceChildren(...other ? [other] : [], switchSlot, modeCard, statusCard, pinsCard, carryCard, maintCard);
+      chatPage.replaceChildren(...other ? [other] : [switchSlot], modeCard, statusCard, pinsCard, carryCard, maintCard);
       void showPins(cid, pinsCard);
       void showCarry(cid, carryCard);
       void showMode(cid, loads);

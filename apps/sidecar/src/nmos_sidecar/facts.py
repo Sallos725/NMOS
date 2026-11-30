@@ -1571,7 +1571,7 @@ def _grams(text: str) -> set[str]:
     return {padded[i: i + 3] for i in range(len(padded) - 2)}
 
 
-def fact_text(f: dict[str, Any]) -> str:
+def fact_text(f: dict[str, Any], *, strip_valueless: bool = False) -> str:
     parts = [f["subject"], f["predicate"].replace("_", " ")]
     if f.get("object"):
         parts.append(f["object"])
@@ -1581,7 +1581,10 @@ def fact_text(f: dict[str, Any]) -> str:
                                      if isinstance(cond, Mapping) and slotted(f.get("predicate"))
                                      and f.get("predicate") != "addresses" else None):
         text = f"{text} [{label}]"  # PHASE-64; PHASE-66: a conditioned fact names its condition the same way
-    return f"{text}: {f['value']}" if f.get("value") else text
+    val = f.get("value")
+    if strip_valueless and val and not takes_value(f.get("predicate"), READ_REGISTRY):
+        return text
+    return f"{text}: {val}" if val else text
 
 
 SITUATIONAL_ADDRESS_MAX = 3  # max situational `addresses` lines per direction in one packet (PHASE-64, ADR 0091)
@@ -1982,7 +1985,8 @@ def happened_attr(a: dict[str, Any]) -> str:
 
 
 def fact_line(f: dict[str, Any], before: bool = False, cause: bool = False, marks: bool = False,
-              gone: bool = False, happened: bool = False, body: str | None = None) -> str:
+              gone: bool = False, happened: bool = False, body: str | None = None,
+              strip_valueless: bool = False) -> str:
     """One <Fact> with its knowledge marks exactly as stored (D19): knowledge="public", or known_by /
     hidden_from for limited facts, or no mark at all when who knows is unknown. A negated fact is
     explicitly not (or no longer) true (ADR 0013). A disputed fact carries what contradicts it in the same
@@ -2007,16 +2011,16 @@ def fact_line(f: dict[str, Any], before: bool = False, cause: bool = False, mark
     if f.get("epistemic") == "implied":
         attrs += ' certainty="implied"'
     attrs += _knowledge_attrs(f)
-    text = fact_text(f) if body is None else body
+    text = fact_text(f, strip_valueless=strip_valueless) if body is None else body
     if against := f.get("disputed_by"):
         when = against["turn"] if against.get("turn") is not None else against["position"]
-        text += f"; but turn {when}: {fact_text(against)}"
+        text += f"; but turn {when}: {fact_text(against, strip_valueless=strip_valueless)}"
     if cause and f.get("because"):
         text += f"; because: {f['because']}"
     if before and (was := earlier(f, marks)):
-        text += f"; before, {_when(was)}: {fact_text(was)}"
+        text += f"; before, {_when(was)}: {fact_text(was, strip_valueless=strip_valueless)}"
         if start := first(f, marks):
-            text += f"; first, {_when(start)}: {fact_text(start)}"
+            text += f"; first, {_when(start)}: {fact_text(start, strip_valueless=strip_valueless)}"
     return f"    <Fact{attrs}>{escape(text)}</Fact>"
 
 
@@ -2078,7 +2082,8 @@ def settled_line(t: dict[str, Any], happened: bool = False) -> str:
     return f"    <Thread{attrs}>{escape(t.get('text') or '')}</Thread>"
 
 
-def claim_line(c: dict[str, Any], marked: bool = False, cause: bool = False) -> str:
+def claim_line(c: dict[str, Any], marked: bool = False, cause: bool = False,
+               strip_valueless: bool = False) -> str:
     """What a character said (ADR 0013): never a fact, whatever the narration says. `marked` adds who
     knows it (the Private section, ADR 0035); `cause` the cause they give (packet-v6, ADR 0040)."""
     turn = c["turn"] if c.get("turn") is not None else c["position"]
@@ -2087,7 +2092,7 @@ def claim_line(c: dict[str, Any], marked: bool = False, cause: bool = False) -> 
         attrs += ' negated="true"'
     if marked:
         attrs += _knowledge_attrs(c)
-    text = fact_text(c) + (f"; because: {c['because']}" if cause and c.get("because") else "")
+    text = fact_text(c, strip_valueless=strip_valueless) + (f"; because: {c['because']}" if cause and c.get("because") else "")
     return f"    <Claim{attrs}>{escape(text)}</Claim>"
 
 
@@ -2098,15 +2103,19 @@ def _marks(f: dict[str, Any]) -> dict[str, Any]:
 
 
 def fact_entry(f: dict[str, Any], private: bool = False, before: bool = False, cause: bool = False,
-               marks: bool = False, gone: bool = False, happened: bool = False) -> Line:
+               marks: bool = False, gone: bool = False, happened: bool = False,
+               strip_valueless: bool = False) -> Line:
     """A fact as a packet line with its provenance (ADR 0027): the assertion, and the words a reply can
     echo (its value, else its object). `private`: only some characters in the scene know it (ADR 0034).
     `before`: name the version a standing fact replaced (packet-v5, ADR 0038); `cause`: the stated cause (ADR 0040);
     `marks`: only versions the line's knowledge marks cover (ADR 0038 amendment 1); `gone`: a gone character's status
     line (packet-v20), marked in its XML and its ledger marks; `happened`: when it happened, in its XML only (packet-v20,
     PHASE-60 S7)."""
-    return Line("fact", fact_line(f, before, cause, marks, gone, happened), _ref(f), f.get("turn"), fact_text(f),
-                f.get("value") or f.get("object") or "", {**_marks(f), "gone": True} if gone else _marks(f), private)
+    content = (f.get("object") or "") if (strip_valueless and not takes_value(f.get("predicate"), READ_REGISTRY)) else (
+        f.get("value") or f.get("object") or "")
+    return Line("fact", fact_line(f, before, cause, marks, gone, happened, strip_valueless=strip_valueless),
+                _ref(f), f.get("turn"), fact_text(f, strip_valueless=strip_valueless), content,
+                {**_marks(f), "gone": True} if gone else _marks(f), private)
 
 
 def told_text(t: dict[str, Any]) -> str:
@@ -2123,13 +2132,16 @@ def told_entry(t: dict[str, Any], private: bool = False, happened: bool = False)
                 t.get("value") or "", _marks(t), private)
 
 
-def claim_entry(c: dict[str, Any], private: bool = False, cause: bool = False) -> Line:
+def claim_entry(c: dict[str, Any], private: bool = False, cause: bool = False,
+                strip_valueless: bool = False) -> Line:
     """A claim as a packet line. It shows no knowledge marks (ADR 0013), except in the Private section
     (packet-v3), where who knows it is the point (ADR 0035). `cause`: the cause they give (packet-v6, ADR 0040)."""
     marks = {"by": c["asserted_by"]} if c.get("asserted_by") else {}
-    return Line("claim", claim_line(c, cause=cause), _ref(c), c.get("turn"), fact_text(c),
-                c.get("value") or c.get("object") or "", {**marks, **_marks(c)}, private,
-                claim_line(c, marked=True, cause=cause) if private else "")
+    content = (c.get("object") or "") if (strip_valueless and not takes_value(c.get("predicate"), READ_REGISTRY)) else (
+        c.get("value") or c.get("object") or "")
+    return Line("claim", claim_line(c, cause=cause, strip_valueless=strip_valueless), _ref(c), c.get("turn"),
+                fact_text(c, strip_valueless=strip_valueless), content, {**marks, **_marks(c)}, private,
+                claim_line(c, marked=True, cause=cause, strip_valueless=strip_valueless) if private else "")
 
 
 def _ref(a: dict[str, Any]) -> dict[str, Any]:

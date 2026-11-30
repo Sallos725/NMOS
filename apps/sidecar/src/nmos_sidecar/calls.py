@@ -7,9 +7,12 @@ request go on without the log. `/v1/retrieve` writes none: its embedding and rer
 
 from __future__ import annotations
 
+import atexit
 import logging
 import re
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from typing import Any
@@ -156,16 +159,113 @@ def session_options(dsn: str) -> str:
     return f"{own} -c statement_timeout={ms} -c lock_timeout={ms}".strip()
 
 
+_ORIG_CONNECT = psycopg.connect
+_POOLS_LOCK = threading.Lock()
+# Per-DSN LIFO idle autocommit connections: `(conn, returned_at)`. Avoids background connect threads so an
+# unreachable DSN fails immediately with OperationalError (D91) while healthy DSNs reuse TCP/PG sessions.
+_IDLE: OrderedDict[str, list[tuple[psycopg.Connection, float]]] = OrderedDict()
+_POOLS_MAX = 16
+_PER_DSN_MAX = 4
+_IDLE_TTL_S = 60.0
+
+
+def _close_quiet(conn: psycopg.Connection) -> None:
+    try:
+        conn.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _borrow(dsn: str) -> tuple[psycopg.Connection, bool]:
+    """Return `(conn, reused)` from idle cache, or open a fresh bounded autocommit connection."""
+    now = time.monotonic()
+    stale: list[psycopg.Connection] = []
+    reused_conn: psycopg.Connection | None = None
+    with _POOLS_LOCK:
+        bucket = _IDLE.get(dsn)
+        if bucket:
+            _IDLE.move_to_end(dsn)
+            while bucket:
+                c, ts = bucket.pop()
+                if c.closed or (now - ts) > _IDLE_TTL_S:
+                    stale.append(c)
+                else:
+                    reused_conn = c
+                    break
+            if not bucket:
+                _IDLE.pop(dsn, None)
+    for c in stale:
+        _close_quiet(c)
+    if reused_conn is not None:
+        return reused_conn, True
+    conn = psycopg.connect(dsn, autocommit=True, connect_timeout=TIMEOUT_S, options=session_options(dsn))
+    return conn, False
+
+
+def _release(dsn: str, conn: psycopg.Connection) -> None:
+    if conn.closed:
+        return
+    evicted: list[psycopg.Connection] = []
+    with _POOLS_LOCK:
+        bucket = _IDLE.get(dsn)
+        if bucket is None:
+            bucket = []
+            _IDLE[dsn] = bucket
+        else:
+            _IDLE.move_to_end(dsn)
+        if len(bucket) >= _PER_DSN_MAX:
+            evicted.append(conn)
+        else:
+            bucket.append((conn, time.monotonic()))
+        while len(_IDLE) > _POOLS_MAX:
+            _, old_bucket = _IDLE.popitem(last=False)
+            evicted.extend(c for c, _ in old_bucket)
+    for c in evicted:
+        _close_quiet(c)
+
+
+def close_pools() -> None:
+    """Close all idle pooled model-call log connections cleanly."""
+    with _POOLS_LOCK:
+        conns = [c for bucket in _IDLE.values() for c, _ in bucket]
+        _IDLE.clear()
+    for c in conns:
+        _close_quiet(c)
+
+
+atexit.register(close_pools)
+
+
 def write(dsn: str, row: dict[str, Any]) -> bool:
     """Write one row in a connection of its own (autocommit), never a job's: it survives the job's rollback and takes
-    none of its locks. Bounded (TIMEOUT_S to connect, to wait for a lock and to write) and fail open: any failure is
-    one warning naming the exception's type, and False."""
+    none of its locks. Pooled per DSN (Phase 73 W0-2), bounded (TIMEOUT_S to connect, to wait for a lock and to write),
+    and fail open: any failure is one warning naming the exception's type, and False."""
     try:
         values = {k: v.replace("\x00", "") if isinstance(v, str) else v for k, v in row.items()}
-        with psycopg.connect(dsn, autocommit=True, connect_timeout=TIMEOUT_S,
-                             options=session_options(dsn)) as conn:
-            conn.execute(_INSERT, {**values, "usage": None if row.get("usage") is None else Jsonb(row["usage"])})
-        return True
+        params = {**values, "usage": None if row.get("usage") is None else Jsonb(row["usage"])}
+        if psycopg.connect is not _ORIG_CONNECT:
+            with psycopg.connect(dsn, autocommit=True, connect_timeout=TIMEOUT_S,
+                                 options=session_options(dsn)) as conn:
+                conn.execute(_INSERT, params)
+            return True
+        for attempt in range(2):
+            conn, reused = _borrow(dsn)
+            try:
+                conn.execute(_INSERT, params)
+            except psycopg.OperationalError:
+                _close_quiet(conn)
+                if reused and attempt == 0:
+                    continue
+                raise
+            except Exception:
+                if conn.closed:
+                    _close_quiet(conn)
+                else:
+                    _release(dsn, conn)
+                raise
+            _release(dsn, conn)
+            return True
+        return False
     except Exception as exc:  # noqa: BLE001 - the log never breaks a call, a job or a request
         log.warning("model call not logged: %s", type(exc).__name__)
         return False

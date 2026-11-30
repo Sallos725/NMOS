@@ -893,7 +893,8 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
         previous_ai: previousAi,
         in_context_ids: inContext,
         budget_tokens: budget,
-        client_timings_ms: { manifest: manifestMs, sync: syncMs, before_retrieve: t2 - started },
+        client_timings_ms: { manifest: manifestMs, sync: syncMs, before_retrieve: t2 - started,
+          deadline_ms: settings!.deadlineMs },
         canon_manifest_id: canon?.snapshot?.id ?? null,
         canon_held: canon?.held ?? [],
         // Only when the owner turned trimming on and the prompt can take a cut: otherwise the request is the one sent

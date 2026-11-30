@@ -3,13 +3,13 @@
 
 import type { Lang, StringKey } from './i18n';
 
-const TAGS = new Set(['DIV', 'P', 'H1', 'H2', 'SPAN', 'B', 'BR', 'A', 'TABLE', 'THEAD', 'TBODY', 'TR', 'TH', 'TD',
-  'DETAILS', 'SUMMARY']);
+const TAGS = new Set(['DIV', 'P', 'H1', 'H2', 'SPAN', 'B', 'STRONG', 'PRE', 'BR', 'A', 'TABLE', 'THEAD', 'TBODY',
+  'TR', 'TH', 'TD', 'DETAILS', 'SUMMARY']);
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 // A source-turn page (PHASE-33 Q7): a turn index.
 const TURN = '/t/(?:0|[1-9][0-9]{0,6})';
-// Section folds and the contents that links to them (`s-facts`, `#s-facts`).
-const SECTION = /^s-[a-z]{1,20}$/;
+// Section folds and the contents that links to them (`s-facts`, `s-takes_part`, `#s-facts`).
+const SECTION = /^s-[a-z_]{1,24}$/;
 // The memory map (PHASE-55), whole or around one person.
 const MAP = `map(?:\\?focus=${UUID})?`;
 // What a page of the sidecar's may ask the plugin to do itself (PHASE-52): nothing else survives in `data-act`.
@@ -188,6 +188,7 @@ export function keepAttribute(name: string, value: string): boolean {
     case 'data-cat': return /^[a-z]{1,20}$/.test(value);
     case 'data-who': return value.length <= 240 && !/[\u0000-\u001f\u007f]/.test(value);
     case 'data-canon': return value === '1';
+    case 'aria-hidden': return value === 'true';
     default: return MARK_TEXT.has(name) && value.length <= MARK_TEXT_MAX;
   }
 }

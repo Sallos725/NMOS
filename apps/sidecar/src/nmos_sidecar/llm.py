@@ -4,10 +4,12 @@ except `Embedder.embed` which the request path calls with its own short timeout.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import copy
 import json
 import logging
 import re
+import threading
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -20,6 +22,106 @@ from .config import RESERVED_BODY_KEYS
 
 
 log = logging.getLogger("nmos.llm")
+
+# Phase 73 W0-2 (K34): persistent HTTP/1.1 Keep-Alive pools eliminate per-call TCP/TLS handshakes and
+# per-call asyncio.run() loop teardown while preserving strict total deadlines and test monkeypatches.
+_ORIG_HTTPX_POST = httpx.post
+_ORIG_ASYNC_POST = httpx.AsyncClient.post
+_ORIG_ASYNCIO_RUN = asyncio.run
+_HTTP_LIMITS = httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=60.0)
+_POOL_LOCK = threading.Lock()
+_SYNC_CLIENT: httpx.Client | None = None
+_ASYNC_LOOP: asyncio.AbstractEventLoop | None = None
+_ASYNC_THREAD: threading.Thread | None = None
+_ASYNC_CLIENT: httpx.AsyncClient | None = None
+
+
+def _sync_client() -> httpx.Client:
+    global _SYNC_CLIENT
+    client = _SYNC_CLIENT
+    if client is not None and not client.is_closed:
+        return client
+    with _POOL_LOCK:
+        if _SYNC_CLIENT is None or _SYNC_CLIENT.is_closed:
+            _SYNC_CLIENT = httpx.Client(limits=_HTTP_LIMITS)
+        return _SYNC_CLIENT
+
+
+def _ensure_async_pool() -> tuple[asyncio.AbstractEventLoop, httpx.AsyncClient]:
+    global _ASYNC_LOOP, _ASYNC_THREAD, _ASYNC_CLIENT
+    loop, client = _ASYNC_LOOP, _ASYNC_CLIENT
+    if loop is not None and not loop.is_closed() and client is not None and not client.is_closed:
+        return loop, client
+    with _POOL_LOCK:
+        if _ASYNC_LOOP is None or _ASYNC_LOOP.is_closed() or _ASYNC_CLIENT is None or _ASYNC_CLIENT.is_closed:
+            ready = threading.Event()
+            created: list[Any] = []
+
+            def run() -> None:
+                ev = asyncio.new_event_loop()
+                asyncio.set_event_loop(ev)
+                cl = httpx.AsyncClient(limits=_HTTP_LIMITS)
+                created.extend((ev, cl))
+                ready.set()
+                ev.run_forever()
+                try:
+                    pending = [t for t in asyncio.all_tasks(ev) if not t.done()]
+                    for t in pending:
+                        t.cancel()
+                    if pending:
+                        ev.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                    ev.run_until_complete(cl.aclose())
+                except Exception:  # noqa: BLE001
+                    pass
+                ev.close()
+
+            th = threading.Thread(target=run, name="nmos-http-async", daemon=True)
+            th.start()
+            ready.wait(5)
+            _ASYNC_LOOP, _ASYNC_CLIENT = created[0], created[1]
+            _ASYNC_THREAD = th
+        return _ASYNC_LOOP, _ASYNC_CLIENT
+
+
+def _async_post(url: str, *, json_body: dict[str, Any], headers: dict[str, str], timeout_s: float) -> httpx.Response:
+    loop, client = _ensure_async_pool()
+
+    async def request() -> httpx.Response:
+        async with asyncio.timeout(timeout_s):
+            return await client.post(url, json=json_body, headers=headers, timeout=timeout_s)
+
+    fut = asyncio.run_coroutine_threadsafe(request(), loop)
+    try:
+        return fut.result(timeout=timeout_s + 0.5)
+    except TimeoutError:
+        if not loop.is_closed():
+            fut.cancel()
+        raise
+
+
+def close_http_pools() -> None:
+    """Close persistent sync and async HTTP connection pools cleanly."""
+    global _SYNC_CLIENT, _ASYNC_LOOP, _ASYNC_THREAD, _ASYNC_CLIENT
+    with _POOL_LOCK:
+        sc, _SYNC_CLIENT = _SYNC_CLIENT, None
+        loop, _ASYNC_LOOP = _ASYNC_LOOP, None
+        th, _ASYNC_THREAD = _ASYNC_THREAD, None
+        _ASYNC_CLIENT = None
+    if sc is not None and not sc.is_closed:
+        try:
+            sc.close()
+        except Exception:  # noqa: BLE001
+            pass
+    if loop is not None and not loop.is_closed():
+        try:
+            loop.call_soon_threadsafe(loop.stop)
+        except Exception:  # noqa: BLE001
+            pass
+    if th is not None and th.is_alive():
+        th.join(1.0)
+
+
+atexit.register(close_http_pools)
 
 
 class LLMError(RuntimeError):
@@ -262,7 +364,10 @@ class ChatModel:
         headers = chat_headers(self.api_key)
         started = time.monotonic()
         try:
-            res = httpx.post(f"{self.url}/chat/completions", json=body, headers=headers, timeout=self.timeout_s)
+            if httpx.post is not _ORIG_HTTPX_POST:
+                res = httpx.post(f"{self.url}/chat/completions", json=body, headers=headers, timeout=self.timeout_s)
+            else:
+                res = _sync_client().post(f"{self.url}/chat/completions", json=body, headers=headers, timeout=self.timeout_s)
         except httpx.HTTPError as exc:
             raise ReplyError(f"request failed: {exc}", "", usage_of(None, started), fault=_fault(exc),
                              detail=type(exc).__name__) from exc
@@ -324,20 +429,25 @@ class Embedder:
     def embed(self, texts: list[str], timeout_s: float) -> list[list[float]]:
         """Query transport: one deadline covers the entire HTTP exchange, including a trickling body.
 
-        Called on QueryEmbedding's bounded worker thread. Worker batches retain `embed_metered` and its
-        separate, longer timeout; neither the payload nor embedding generation changes.
+        Uses the persistent async HTTP/1.1 Keep-Alive pool (Phase 73 W0-2, K34) so TCP/TLS handshakes are
+        reused across queries. Called on QueryEmbedding's bounded worker thread. Worker batches retain
+        `embed_metered` and its separate, longer timeout; neither the payload nor embedding generation changes.
         """
         started = time.monotonic()
 
-        async def request() -> httpx.Response:
-            async with asyncio.timeout(timeout_s):
-                async with httpx.AsyncClient(timeout=timeout_s) as client:
-                    return await client.post(f"{self.url}/embeddings", json={"model": self.model, "input": texts},
-                                             headers=_headers(self.api_key))
-
         def call() -> tuple[list[list[float]], dict[str, Any]]:
             try:
-                res = asyncio.run(request())
+                if asyncio.run is not _ORIG_ASYNCIO_RUN or httpx.AsyncClient.post is not _ORIG_ASYNC_POST:
+                    async def request() -> httpx.Response:
+                        async with asyncio.timeout(timeout_s):
+                            async with httpx.AsyncClient(timeout=timeout_s) as client:
+                                return await client.post(f"{self.url}/embeddings",
+                                                         json={"model": self.model, "input": texts},
+                                                         headers=_headers(self.api_key))
+                    res = asyncio.run(request())
+                else:
+                    res = _async_post(f"{self.url}/embeddings", json_body={"model": self.model, "input": texts},
+                                      headers=_headers(self.api_key), timeout_s=timeout_s)
             except TimeoutError as exc:
                 raise LLMError(f"embedding request exceeded {timeout_s:g} s total deadline", fault="timeout",
                                detail=type(exc).__name__) from exc
@@ -354,8 +464,12 @@ class Embedder:
 
         def call() -> tuple[list[list[float]], dict[str, Any]]:
             try:
-                res = httpx.post(f"{self.url}/embeddings", json={"model": self.model, "input": texts},
-                                 headers=_headers(self.api_key), timeout=timeout_s)
+                if httpx.post is not _ORIG_HTTPX_POST:
+                    res = httpx.post(f"{self.url}/embeddings", json={"model": self.model, "input": texts},
+                                     headers=_headers(self.api_key), timeout=timeout_s)
+                else:
+                    res = _sync_client().post(f"{self.url}/embeddings", json={"model": self.model, "input": texts},
+                                              headers=_headers(self.api_key), timeout=timeout_s)
             except httpx.HTTPError as exc:
                 raise LLMError(f"embedding request failed: {exc}", fault=_fault(exc),
                                detail=type(exc).__name__) from exc

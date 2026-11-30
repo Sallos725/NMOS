@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections import OrderedDict
+from collections.abc import Mapping
 import hmac
 import logging
 import os
@@ -117,14 +119,50 @@ class RedactToken(logging.Filter):
         return True
 
 
+_HOST_CHARS = re.compile(r"^[a-z0-9._-]+$")
+_MAX_REFUSED_HOSTS = 1000
+_MAX_HELD_SEEN = 1000
+# TODO(security): standalone browser pages (/views/*, /inspector/*) currently emit static inline
+# <style> and <script> literals (no user input); Phase 77 will migrate to per-request CSP nonces.
+_HTML_CSP = (
+    "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+    "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+)
+_API_CSP = "default-src 'none'; frame-ancestors 'none'"
+
+
+def _valid_port(port: str) -> bool:
+    return port.isascii() and port.isdigit() and 1 <= int(port) <= 65535
+
+
 def host_allowed(header: str, allowed: tuple[str, ...]) -> bool:
     """Whether a tokenless sidecar answers a request for this Host (ADR 0030). A DNS-rebinding page can
     only send its own domain name, so addresses, `localhost` and single-label names are safe."""
     host = header.strip().lower()
-    if host.startswith("["):  # IPv6 literal, with or without a port
-        return host.find("]") > 1
-    host = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
-    if not host:
+    if not host or any(c.isspace() for c in host):
+        return False
+    if host.startswith("["):  # IPv6 literal, with or without a numeric port
+        end = host.find("]")
+        if end <= 1:
+            return False
+        literal = host[1:end]
+        if "%" in literal:
+            return False
+        rest = host[end + 1:]
+        if rest and (not rest.startswith(":") or not _valid_port(rest[1:])):
+            return False
+        try:
+            ipaddress.IPv6Address(literal)
+        except ValueError:
+            return False
+        return True
+    if host.count(":") == 1:
+        host, port = host.rsplit(":", 1)
+        if not _valid_port(port):
+            return False
+    elif ":" in host:
+        return False
+    if not host or not _HOST_CHARS.match(host):
         return False
     try:
         ipaddress.ip_address(host)
@@ -136,39 +174,119 @@ def host_allowed(header: str, allowed: tuple[str, ...]) -> bool:
     return any(host == a or (a.startswith("*.") and host.endswith(a[1:])) for a in allowed)
 
 
+@dataclasses.dataclass(frozen=True)
+class RuntimeSnapshot:
+    """Immutable snapshot of runtime-editable configuration published atomically on save/startup."""
+
+    settings: Settings
+    rules: Any
+    overrides: dict[str, Any]
+    extractor: Any
+    projection: Any
+    summarizer: Any
+    canon: Any
+    reveal: Any
+    recall: RecallOptions
+    active_extractor: str | None = None
+    active_summarizer: str | None = None
+    active_canon: str | None = None
+
+    def __getitem__(self, key: str) -> Any:
+        try:
+            return getattr(self, key)
+        except AttributeError as exc:
+            raise KeyError(key) from exc
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return getattr(self, key, default)
+
+
+class _RuntimeProxy:
+    """Read-only proxy over the latest published RuntimeSnapshot."""
+
+    def __init__(self, get_snap) -> None:
+        self._get = get_snap
+
+    def __getitem__(self, key: str) -> Any:
+        return self._get()[key]
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self._get().get(key, default)
+
+
 def create_app(settings: Settings | None = None, pool: ConnectionPool | None = None,
                embedder: Embedder | None = None) -> FastAPI:
     settings = settings or Settings()
     normtext.use(settings.normalizer)  # before any generation key is made (PHASE-66 part 3)
 
-    # Runtime-editable part (plugin settings UI): effective settings, parser rules, recall options.
-    rt: dict[str, Any] = {}
+    # Runtime-editable part (plugin settings UI): immutable snapshot swapped atomically on commit.
+    _snap_box: list[RuntimeSnapshot] = []
     config_lock = threading.RLock()
+    held_lock = threading.Lock()
+    held_seen: OrderedDict[tuple[UUID, str | None], frozenset[str]] = OrderedDict()  # canon keys a prompt held
 
-    def configuration(overrides: dict[str, Any]) -> dict[str, Any]:
+    def _snap() -> RuntimeSnapshot:
+        return _snap_box[0]
+
+    def _make_snapshot(data: Mapping[str, Any], prev: RuntimeSnapshot | None = None) -> RuntimeSnapshot:
+        active_ex = data["active_extractor"] if "active_extractor" in data else (prev.active_extractor if prev else None)
+        active_sm = data["active_summarizer"] if "active_summarizer" in data else (prev.active_summarizer if prev else None)
+        active_cg = data["active_canon"] if "active_canon" in data else (prev.active_canon if prev else None)
+        return RuntimeSnapshot(
+            settings=data["settings"],
+            rules=data["rules"],
+            overrides=dict(data["overrides"]),
+            extractor=data["extractor"],
+            projection=data["projection"],
+            summarizer=data["summarizer"],
+            canon=data["canon"],
+            reveal=data["reveal"],
+            recall=data["recall"],
+            active_extractor=active_ex,
+            active_summarizer=active_sm,
+            active_canon=active_cg,
+        )
+
+    def _publish(data: Mapping[str, Any] | RuntimeSnapshot) -> RuntimeSnapshot:
+        prev = _snap_box[0] if _snap_box else None
+        snap = data if isinstance(data, RuntimeSnapshot) else _make_snapshot(data, prev)
+        if _snap_box:
+            _snap_box[0] = snap
+        else:
+            _snap_box.append(snap)
+        if prev is not None and prev.active_canon != snap.active_canon:
+            with held_lock:
+                held_seen.clear()
+        return snap
+
+    rt = _RuntimeProxy(_snap)
+
+    def configuration(overrides: dict[str, Any], base: RuntimeSnapshot | None = None) -> dict[str, Any]:
+        prev = base if base is not None else (_snap_box[0] if _snap_box else None)
         cur = runtime.effective(settings, overrides)
         rules = runtime.ruleset(settings, overrides)
         emb = embedder or (Embedder(cur.embed_url, cur.embed_model, cur.embed_api_key)
                            if cur.embed_url and cur.embed_model else None)
         pj = vectors.projection(cur)
         sm = summaries.summarizer(cur)
-        return dict(settings=cur, rules=rules, overrides=overrides, extractor=extraction.extractor(cur), projection=pj,
+        active_ex = prev.active_extractor if prev else None
+        active_sm = prev.active_summarizer if prev else None
+        active_cg = prev.active_canon if prev else None
+        return dict(settings=cur, rules=rules, overrides=dict(overrides), extractor=extraction.extractor(cur), projection=pj,
                   summarizer=sm, canon=canonfacts.generation(cur), reveal=reveals.generation(cur),
+                  active_extractor=active_ex, active_summarizer=active_sm, active_canon=active_cg,
                   recall=RecallOptions(
             top_k=cur.recall_top_k, threshold=cur.recall_threshold, rules_version=rules.version,
             facts_limit=cur.facts_limit, events_limit=cur.events_limit,
             threads_limit=cur.threads_limit, embedder=emb if pj else None, embed_projection=pj.key if pj else "",
-            extractor_key=rt.get("active_extractor"), embed_timeout_ms=cur.embed_timeout_ms,
+            extractor_key=active_ex, embed_timeout_ms=cur.embed_timeout_ms,
             lexical_timeout_ms=cur.lexical_timeout_ms, rest_after=cur.rest_after,
             vector_min_sim=cur.vector_min_sim, query_prefix=query_prefix(cur.embed_model, cur.embed_query_instruction),
             policy=cur.packet_policy if cur.packet_policy in POLICIES else DEFAULT_POLICY,
-            summarize_key=sm.key if sm else None, canon_key=rt.get("active_canon") if cur.canon_facts else None,
+            summarize_key=sm.key if sm else None, canon_key=active_cg if cur.canon_facts else None,
             pins_by_card=runtime.pins_by_card(overrides), pin_at_mentions=cur.pin_at_mentions,
             reranker=runtime.reranker(cur),
         ))
-
-    def rebuild(overrides: dict[str, Any]) -> None:
-        rt.update(configuration(overrides))
 
     def activate(conn, before_extractor: str | None, before_projection: str | None,
                  before_summarizer: str | None = None, before_canon: str | None = None,
@@ -184,10 +302,12 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         database records as active (PHASE-57 A3, `generations.classify`): unchanged or new, only what no generation
         serves; a model change, the owner's `choice` (carry on unless it says `recent`; canon read again only with
         `canon`); a release's new version or prompt, the latest `extract_backfill` turns and their summary windows,
-        and canon again (Q5). `cfg` is the configuration to activate (the live one by default; a preview passes its
-        own and rolls back), `counts` and `changes` collect what each kind queued and what its activation was.
+        and canon again (Q5). `cfg` is the prepared configuration dict to activate (never mutates the live snapshot
+        until the caller publishes after commit), `counts` and `changes` collect what each kind queued and what its
+        activation was.
         """
-        t = rt if cfg is None else cfg
+        assert cfg is not None
+        t = cfg
         cur = t["settings"]
         choice = choice or {}
         counts = {} if counts is None else counts
@@ -255,20 +375,22 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                                           canon_key=t["active_canon"])
         return queued
 
-    rebuild({})
+    _publish(configuration({}))
 
-    def view_of(conn, head: UUID, told: bool = False, carried: bool = False, open_turn: bool = False) -> dict[str, Any]:
+    def view_of(conn, head: UUID, told: bool = False, carried: bool = False, open_turn: bool = False,
+                snap: RuntimeSnapshot | None = None) -> dict[str, Any]:
         """The chat's memory now (ADR 0013), with its canon facts while they are on (ADR 0047). `told`: with who told
         whom (`view["told"]`, PHASE-60 S8), for the pages that draw chains. `carried`: with the chat's carry link in
         force (ADR 0085): the read-only lists and screens that show carried memory, and (Tier 1, owner-agreed) the
         join, split and exclusion previews, repairs and the author's note, so a carried row can be repaired, pinned,
         left out, joined and noted as the chat's requests read it. Every other reader keeps the chat's own memory
         (PHASE-60 S6)."""
+        s = _snap() if snap is None else snap
         link = carried_of(conn, head) if carried else None
         if link is None:
-            return memory_view(conn, head, rt["active_extractor"], canon_key=rt.get("active_canon"), told=told,
+            return memory_view(conn, head, s.active_extractor, canon_key=s.active_canon, told=told,
                                include_open_turn=open_turn)
-        return memory_view(conn, head, rt["active_extractor"], canon_key=rt.get("active_canon"), told=told,
+        return memory_view(conn, head, s.active_extractor, canon_key=s.active_canon, told=told,
                            carried=link, include_open_turn=open_turn)
 
     def with_told(out: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -278,11 +400,9 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
             out["told"] = rows
         return out
 
-    held_seen: dict[tuple[UUID, str | None], frozenset[str]] = {}  # canon keys a prompt held, already scheduled
-
     def schedule_held(conv_id: UUID, manifest_id: str | None, held: frozenset[str]) -> None:
         """After a request's answer (off its path): read the lorebook entries its prompt held for the first time (Q3)."""
-        cg = rt["canon"]
+        cg = _snap().canon
         if cg is None:
             return
         try:
@@ -291,9 +411,12 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         except psycopg.Error as exc:
             log.warning("canon jobs not queued conversation=%s: %s", conv_id, exc)
             return
-        if len(held_seen) > 1000:
-            held_seen.clear()
-        held_seen[(conv_id, manifest_id)] = held_seen.get((conv_id, manifest_id), frozenset()) | held
+        key = (conv_id, manifest_id)
+        with held_lock:
+            held_seen[key] = held_seen.get(key, frozenset()) | held
+            held_seen.move_to_end(key)
+            while len(held_seen) > _MAX_HELD_SEEN:
+                held_seen.popitem(last=False)
         if queued:
             log.info("canon jobs queued conversation=%s jobs=%d", conv_id, queued)
 
@@ -303,7 +426,6 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         it added. Each step commits on its own, the batched backfills batch by batch, so a restart during a long
         backfill resumes it instead of starting over (audit A-08)."""
         with psycopg.connect(settings.database_url, row_factory=dict_row, autocommit=True) as conn:
-            rebuild(runtime.stored(conn))
             normalized = normtext.backfill(conn)
             if normalized:
                 log.info("normalized text written for %d revisions (%s)", normalized, normtext.active())
@@ -312,14 +434,20 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
             if turned := ledger.refresh_turns(conn, settings.extract_turns):
                 log.info("turn data written for %d head members (K=%d)", turned, settings.extract_turns)
             with conn.transaction():  # drop other rule versions and backfill as one: a partial backfill looks done
-                backfilled = sync_rules(conn, rt["rules"])
-            with conn.transaction():  # a generation becomes active together with the jobs it is missing
-                queued = activate(conn, None, None, None, None)
+                runtime.lock_config(conn)
+                sync_rules_set = runtime.ruleset(settings, runtime.stored(conn))
+                backfilled = sync_rules(conn, sync_rules_set)
+            with config_lock:
+                with conn.transaction():  # a generation becomes active together with the jobs it is missing
+                    runtime.lock_config(conn)
+                    prepared = configuration(runtime.stored(conn))
+                    queued = activate(conn, None, None, None, None, cfg=prepared)
+                snap = _publish(prepared)
             log.info("generations: extract=%s embed=%s summarize=%s; queued %d missing jobs",
-                     rt["active_extractor"], rt["projection"].key if rt["projection"] else None,
-                     rt["summarizer"].key if rt["summarizer"] else None, queued)
+                     snap.active_extractor, snap.projection.key if snap.projection else None,
+                     snap.summarizer.key if snap.summarizer else None, queued)
         if backfilled:
-            log.info("state backfilled: %d observations for rules %s", backfilled, rt["rules"].version)
+            log.info("state backfilled: %d observations for rules %s", backfilled, sync_rules_set.version)
         return queued
 
     @asynccontextmanager
@@ -360,16 +488,23 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
             if host_allowed(host, settings.allowed_hosts):
                 return await call_next(request)
             if host not in refused:
-                refused.add(host)
-                log.warning("refused a request for host %r: add it to NMOS_ALLOWED_HOSTS or set NMOS_AUTH_TOKEN", host)
+                if len(refused) < _MAX_REFUSED_HOSTS:
+                    refused.add(host)
+                    log.warning("refused a request for host %r: add it to NMOS_ALLOWED_HOSTS or set NMOS_AUTH_TOKEN", host)
             return JSONResponse(status_code=400, content={
                 "detail": f"host {host!r} not allowed without a token: add it to NMOS_ALLOWED_HOSTS or set NMOS_AUTH_TOKEN"})
 
-    def auth(authorization: str | None = Header(default=None), token: str | None = None) -> None:
+    def auth(request: Request, authorization: str | None = Header(default=None)) -> None:
         if not settings.auth_token:
             return  # optional (default): the sidecar binds to loopback unless configured otherwise
         expected = f"Bearer {settings.auth_token}"
-        given = authorization or (f"Bearer {token}" if token else "")
+        if authorization is not None:
+            given = authorization
+        elif request.method in ("GET", "HEAD"):
+            q_token = request.query_params.get("token")
+            given = f"Bearer {q_token}" if q_token else ""
+        else:
+            given = ""
         if not hmac.compare_digest(given.encode(), expected.encode()):
             raise HTTPException(status_code=401, detail="unauthorized")
 
@@ -383,22 +518,31 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         started = time.perf_counter()
         response = await call_next(request)
         response.headers["x-nmos-trace"] = trace_id
+        response.headers.setdefault("x-content-type-options", "nosniff")
+        response.headers.setdefault("x-frame-options", "DENY")
+        response.headers.setdefault("referrer-policy", "no-referrer")
+        ctype = response.headers.get("content-type", "")
+        response.headers.setdefault(
+            "content-security-policy",
+            _HTML_CSP if ctype.lower().startswith("text/html") else _API_CSP,
+        )
         log.info("trace_id=%s %s %s %s %.1fms", trace_id, request.method, request.url.path,
                  response.status_code, (time.perf_counter() - started) * 1000)
         return response
 
     def enqueue(conn, conv_id, old_head, old_lifecycle, manifest, new_lifecycle, ids, trigger: str = "request",
-                inherited: bool = False) -> None:
-        cur = rt["settings"]
-        if rt["extractor"] or rt["projection"]:
+                inherited: bool = False, snap: RuntimeSnapshot | None = None) -> None:
+        s = _snap() if snap is None else snap
+        cur = s.settings
+        if s.extractor or s.projection:
             enqueue_after_apply(conn, conv_id, old_head, old_lifecycle, manifest, new_lifecycle, ids,
                                 settings.extract_turns, cur.extract_backfill,
-                                extractor_key=rt["extractor"].key if rt["extractor"] else None,
-                                embed_key=rt["projection"].key if rt["projection"] else None,
+                                extractor_key=s.extractor.key if s.extractor else None,
+                                embed_key=s.projection.key if s.projection else None,
                                 embed_backfill=cur.embed_backfill)
-        if cur.extract_on_output and (rt["extractor"] or rt["projection"]):
-            early(conn, conv_id, old_head, old_lifecycle, manifest, new_lifecycle, ids, trigger)
-        if inherited and (rt["extractor"] or rt["projection"]):
+        if cur.extract_on_output and (s.extractor or s.projection):
+            early(conn, conv_id, old_head, old_lifecycle, manifest, new_lifecycle, ids, trigger, snap=s)
+        if inherited and (s.extractor or s.projection):
             covered(conn, conv_id)
 
     def covered(conn, conv_id) -> None:
@@ -411,31 +555,35 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         except Exception as e:  # noqa: BLE001
             log.warning("inherited jobs not settled conversation=%s (%s)", conv_id, type(e).__name__)
 
-    def early(conn, conv_id, old_head, old_lifecycle, manifest, lifecycle, ids, trigger) -> None:
+    def early(conn, conv_id, old_head, old_lifecycle, manifest, lifecycle, ids, trigger,
+              snap: RuntimeSnapshot | None = None) -> None:
         """PHASE-67: an output sync queues the open turn now; an applied sync that changed the previous open turn
         withdraws early jobs that no longer stand for theirs (checked without I/O first: an append skips the scan).
         Fail-open, as the sync must be: an error is logged and the sync goes on (a savepoint)."""
+        s = _snap() if snap is None else snap
         try:
             with conn.transaction():
                 if trigger == "output":
                     extraction.enqueue_open_turn(conn, conv_id, old_head is None, manifest, lifecycle, ids,
                                                  settings.extract_turns,
-                                                 extractor_key=rt["extractor"].key if rt["extractor"] else None,
-                                                 embed_key=rt["projection"].key if rt["projection"] else None)
+                                                 extractor_key=s.extractor.key if s.extractor else None,
+                                                 embed_key=s.projection.key if s.projection else None)
                 if not extraction.open_turn_kept(old_head, old_lifecycle, manifest):
                     extraction.withdraw_early(conn, conv_id)
         except Exception as e:  # noqa: BLE001 — the turn is still queued once the user continues (ADR 0008)
             log.warning("early extraction not scheduled conversation=%s (%s)", conv_id, type(e).__name__)
 
-    def summarize_after(conn, conv_id, head, since: int | None) -> None:
+    def summarize_after(conn, conv_id, head, since: int | None, snap: RuntimeSnapshot | None = None) -> None:
         """Queue the windows this sync made due (an append from position `since`), or every window missing a summary
         (any other commit)."""
-        if rt["summarizer"]:
-            summaries.schedule(conn, conv_id, head, rt["summarizer"].key, full=since is None, since=since)
+        s = _snap() if snap is None else snap
+        if s.summarizer:
+            summaries.schedule(conn, conv_id, head, s.summarizer.key, full=since is None, since=since)
 
-    def append_reconcile(conn, conv, body: ReconcileRequest) -> ReconcileResponse | None:
+    def append_reconcile(conn, conv, body: ReconcileRequest, snap: RuntimeSnapshot | None = None) -> ReconcileResponse | None:
         """Verified append fast path (Track A, A1): None means "not provably an append", and the caller
         runs the full path. Every check here only decides between the two paths; results are equal."""
+        s = _snap() if snap is None else snap
         length = ledger.head_length(conn, conv.head_commit_id)
         messages = body.messages
         if length == 0 or len(messages) < length:
@@ -478,20 +626,21 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         # From the tail's first turn on is enough: lifecycle and turn hashes change only there.
         offset = tail.turn_start - tail.start
         enqueue(conn, conv.id, tail.entries[offset:], lifecycle, entries[offset:], {**lifecycle, **result.lifecycle},
-                revision_ids, body.trigger, conv.inherited)
-        summarize_after(conn, conv.id, head, since=length)
+                revision_ids, body.trigger, conv.inherited, snap=s)
+        summarize_after(conn, conv.id, head, since=length, snap=s)
         return ReconcileResponse(conversation_id=conv.id, status="applied", active_commit=head,
                                  manifest_hash=full_hash, changes_summary=result.summary, commit_reason=None)
 
-    def do_reconcile(conn, body: ReconcileRequest) -> ReconcileResponse:
+    def do_reconcile(conn, body: ReconcileRequest, snap: RuntimeSnapshot | None = None) -> ReconcileResponse:
+        s = _snap() if snap is None else snap
         plugins.saw(body.plugin_build)
         card = card_before_sync(conn, body.host, body.chat_id, body.character_ref, body.character_name)
         conv = ledger.lock_conversation(conn, body.host, body.chat_id, body.character_ref, body.character_name,
                                         body.chat_name, body.persona_name)
-        if needs_card(rt["rules"]) and card_of(conn, conv.id) != card:  # G7.2: its card changed, not just its name
-            reparse_conversation(conn, rt["rules"], conv.id)
+        if needs_card(s.rules) and card_of(conn, conv.id) != card:  # G7.2: its card changed, not just its name
+            reparse_conversation(conn, s.rules, conv.id)
         if settings.append_fast_path and conv.head_commit_id is not None:
-            fast = append_reconcile(conn, conv, body)
+            fast = append_reconcile(conn, conv, body, snap=s)
             if fast is not None:
                 return fast
         state = ledger.load_state(conn, conv)
@@ -516,26 +665,27 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         if state.head is None and result.branch:  # PHASE-67 part 2: before the jobs, so none is queued for the prefix
             inherited = (branch.on_first_sync(conn, conv.id) or {}).get("status") == "done"
         enqueue(conn, conv.id, state.head, state.lifecycle, manifest, {**state.lifecycle, **result.lifecycle},
-                state.revision_ids, body.trigger, inherited)
-        summarize_after(conn, conv.id, head, since=len(state.head or []) if result.commit_reason is None else None)
+                state.revision_ids, body.trigger, inherited, snap=s)
+        summarize_after(conn, conv.id, head, since=len(state.head or []) if result.commit_reason is None else None, snap=s)
         return ReconcileResponse(conversation_id=conv.id, status="applied", active_commit=head,
                                  manifest_hash=result.manifest_hash, changes_summary=result.summary,
                                  commit_reason=result.commit_reason)
 
     @app.get("/v1/health", dependencies=[Depends(auth)])
     def health(request: Request):
+        s = _snap()
         with request.app.state.pool.connection() as conn:
             conn.execute("SELECT 1")
         return {"ok": True, "service": "nmos-sidecar", "version": __version__,
-                "features": {"state": bool(rt["rules"].rules),
-                             "extraction": bool(rt["settings"].llm_url and rt["settings"].llm_model),
-                             "vectors": rt["recall"].embedder is not None,
+                "features": {"state": bool(s.rules.rules),
+                             "extraction": bool(s.settings.llm_url and s.settings.llm_model),
+                             "vectors": s.recall.embedder is not None,
                              "views": True,  # PHASE-52: the panel's new screens
                              "map": True,  # PHASE-55: the memory map
                              "map_graph": True},  # and its drawing as data, for the panel (step 6)
-                "generations": {"extract": rt["active_extractor"],
-                                "embed": rt["projection"].key if rt["projection"] else None},
-                "rerank": {"configured": rt["recall"].reranker is not None},  # PHASE-60 S5: never its URL or key
+                "generations": {"extract": s.active_extractor,
+                                "embed": s.projection.key if s.projection else None},
+                "rerank": {"configured": s.recall.reranker is not None},  # PHASE-60 S5: never its URL or key
                 "plugin": {"expected": plugin.expected(), "seen": plugins.recent()},
                 "install": settings.install or None}
 
@@ -562,21 +712,27 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
             raise HTTPException(status_code=404, detail="this sidecar ships no plugin file")
         return FileResponse(path, media_type="application/javascript", filename=plugin.FILENAME)
 
-    @app.post("/v1/sync/reconcile", response_model=ReconcileResponse, dependencies=[Depends(auth)])
-    def reconcile(body: ReconcileRequest, request: Request):
-        delay()
-        with request.app.state.pool.connection() as conn:
-            return do_reconcile(conn, body)
+    def _stored_content(conn: psycopg.Connection, host: str, chat_id: str,
+                        host_logical_id: str, revision_hash: str) -> str | None:
+        with conn.transaction():
+            row = conn.execute(
+                "SELECT sr.content FROM conversation c"
+                " JOIN source_object so ON so.conversation_id = c.id AND so.host_logical_id = %s"
+                " JOIN source_revision sr ON sr.source_object_id = so.id AND sr.revision_hash = %s"
+                " WHERE c.host = %s AND c.host_chat_ref = %s",
+                (host_logical_id, revision_hash, host, chat_id),
+            ).fetchone()
+        return row["content"] if row is not None else None
 
-    def _prefetch_previous_reply(conn: psycopg.Connection, body: BodiesRequest) -> str:
+    def _prefetch_previous_reply(conn: psycopg.Connection, host: str, chat_id: str,
+                                 messages: list[Any], bodies: list[Any] = ()) -> str:
         """Normalized text of the active `char` message before the synced user message (PHASE-60 S5, ADR 0084).
 
-        Reads from `body.bodies` first, else one indexed lookup of that stored revision. Fails open to "" on any
+        Reads from `bodies` first, else one indexed lookup of that stored revision. Fails open to "" on any
         error so the prefetch falls back to the message alone; a mismatch with `/v1/retrieve` only misses
         `prefetched.take` and costs the usual bounded wait (`embed_timeout_ms` after recall's reads, D70)."""
-        assert body.then_reconcile is not None
         prev = None
-        for m in reversed(body.then_reconcile.messages[:-1]):
+        for m in reversed(messages[:-1]):
             if m.disabled == "allBefore":
                 break
             if m.role == "char" and not m.disabled and not m.is_comment:
@@ -584,28 +740,61 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                 break
         if prev is None:
             return ""
-        raw = next((b.content for b in body.bodies if b.host_logical_id == prev.host_logical_id
+        raw = next((b.content for b in bodies if b.host_logical_id == prev.host_logical_id
                     and b.revision_hash == prev.revision_hash), None)
         if raw is None:
-            with conn.transaction():
-                row = conn.execute(
-                    "SELECT sr.content FROM conversation c"
-                    " JOIN source_object so ON so.conversation_id = c.id AND so.host_logical_id = %s"
-                    " JOIN source_revision sr ON sr.source_object_id = so.id AND sr.revision_hash = %s"
-                    " WHERE c.host = %s AND c.host_chat_ref = %s",
-                    (prev.host_logical_id, prev.revision_hash, body.host, body.chat_id),
-                ).fetchone()
-            raw = row["content"] if row is not None else None
+            raw = _stored_content(conn, host, chat_id, prev.host_logical_id, prev.revision_hash)
         return normtext.clean(normalize_text(raw)) if raw else ""  # as the retrieve's query is (PHASE-66 part 5)
 
-    def prefetch_query(body: BodiesRequest, conn: psycopg.Connection) -> None:
+    def _start_prefetch(conn: psycopg.Connection, host: str, chat_id: str, messages: list[Any],
+                        content: str, recall: RecallOptions, bodies: list[Any] = ()) -> None:
+        text = normtext.clean(normalize_text(content))  # the active normalizer, as the retrieve cleans its query
+        if not text.strip():
+            return
+        embed_text = text
+        if recall.policy in SEM_QUERY_POLICIES and len(text.strip()) < SEM_QUERY_MAX_CHARS:
+            try:
+                sem = sem_query(text, _prefetch_previous_reply(conn, host, chat_id, messages, bodies))
+                if sem is not None:
+                    embed_text = sem
+            except Exception:  # noqa: BLE001 — fail open to today's text; a mismatch costs only the bounded wait
+                pass
+        prefetched.start(recall.embedder, recall.embed_projection, recall.query_prefix + embed_text,
+                         recall.embed_timeout_ms)
+
+    def prefetch_reconcile(body: ReconcileRequest, conn: psycopg.Connection, recall: RecallOptions) -> None:
+        """Start the newest user message's embedding on reconcile-only request syncs (reroll/noop/edit)."""
+        if recall.embedder is None or body.trigger != "request" or not body.messages:
+            return
+        last = body.messages[-1]
+        if last.role != "user" or last.disabled or last.is_comment:
+            return
+        try:
+            content = _stored_content(conn, body.host, body.chat_id, last.host_logical_id, last.revision_hash)
+            if content is None:
+                return
+            _start_prefetch(conn, body.host, body.chat_id, body.messages, content, recall)
+        except Exception:  # noqa: BLE001 — fail open; retrieve embeds on demand if prefetch misses
+            pass
+
+    @app.post("/v1/sync/reconcile", response_model=ReconcileResponse, dependencies=[Depends(auth)])
+    def reconcile(body: ReconcileRequest, request: Request):
+        delay()
+        s = _snap()
+        with request.app.state.pool.connection() as conn:
+            res = do_reconcile(conn, body, snap=s)
+            if res.status != "needs_bodies":
+                prefetch_reconcile(body, conn, s.recall)
+            return res
+
+    def prefetch_query(body: BodiesRequest, conn: psycopg.Connection, recall: RecallOptions | None = None) -> None:
         """The newest user message's embedding is asked for as soon as its text arrives (ADR 0061 item 7): the
         retrieve that follows this sync sends the same text as its query (the plugin's `queryTexts`) and takes it from
         `retrieval.prefetched`. Under `SEM_QUERY_POLICIES` (ADR 0084 item 2), a short message is combined with the
         previous reply using `retrieval.sem_query`; any lookup error falls back to the message alone, and a mismatch
         with `/v1/retrieve` costs only the usual bounded wait (D70). Nothing is stored; a text no retrieve asks for
         is dropped after a minute."""
-        recall = rt["recall"]
+        recall = _snap().recall if recall is None else recall
         if recall.embedder is None or body.then_reconcile is None or not body.then_reconcile.messages:
             return
         last = body.then_reconcile.messages[-1]
@@ -615,29 +804,21 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                         and b.revision_hash == last.revision_hash), None)
         if content is None:
             return
-        text = normtext.clean(normalize_text(content))  # the active normalizer, as the retrieve cleans its query
-        if not text.strip():
-            return
-        embed_text = text
-        if recall.policy in SEM_QUERY_POLICIES and len(text.strip()) < SEM_QUERY_MAX_CHARS:
-            try:
-                sem = sem_query(text, _prefetch_previous_reply(conn, body))
-                if sem is not None:
-                    embed_text = sem
-            except Exception:  # noqa: BLE001 — fail open to today's text; a mismatch costs only the bounded wait
-                pass
-        prefetched.start(recall.embedder, recall.embed_projection, recall.query_prefix + embed_text,
-                         recall.embed_timeout_ms)
+        _start_prefetch(conn, body.host, body.chat_id, body.then_reconcile.messages, content, recall, body.bodies)
 
     @app.post("/v1/sync/bodies", response_model=BodiesResponse, dependencies=[Depends(auth)])
     def bodies(body: BodiesRequest, request: Request):
+        s = _snap()
         with request.app.state.pool.connection() as conn:
-            prefetch_query(body, conn)  # before the sync's lock and writes: the embedder gets that time too
+            prefetch_query(body, conn, s.recall)  # before the sync's lock and writes: the embedder gets that time too
             req_persona = body.then_reconcile.persona_name if body.then_reconcile is not None else None
             conv = ledger.lock_conversation(conn, body.host, body.chat_id, None, persona_name=req_persona)
+            rules = s.rules
+            card = card_of(conn, conv.id) if (body.bodies and rules.rules and needs_card(rules)) else None
+
             def derive(rid: UUID, content: str, meta: dict[str, Any]) -> None:
                 normtext.write(conn, rid, content)
-                write_state(conn, rt["rules"], conv.id, rid, content, meta)
+                write_state(conn, rules, conv.id, rid, content, meta, card=card)
 
             stored, rejected = ledger.store_bodies(conn, conv.id, [b.model_dump() for b in body.bodies],
                                                    on_insert=derive, persona_name=conv.persona_name)
@@ -645,7 +826,7 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
             if body.then_reconcile is not None and not rejected:
                 if body.then_reconcile.chat_id != body.chat_id:
                     raise HTTPException(status_code=422, detail="then_reconcile.chat_id mismatch")
-                result = do_reconcile(conn, body.then_reconcile)
+                result = do_reconcile(conn, body.then_reconcile, snap=s)
         return BodiesResponse(ok=not rejected, stored=stored,
                               rejected=[RevisionRef(host_logical_id=k[0], revision_hash=k[1]) for k in rejected],
                               reconcile=result)
@@ -654,6 +835,7 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
     def sync_canon(body: CanonSyncRequest, request: Request):
         """The chat's canon as the host shows it (ADR 0045): the manifest of keys and hashes, and the texts the sidecar
         asked for. Answers the hashes it still needs; the canon in force changes only once it has them all."""
+        s = _snap()
         with request.app.state.pool.connection() as conn, conn.transaction():
             conv = ledger.find_conversation(conn, body.host, body.chat_id)
             if conv is None:
@@ -667,22 +849,29 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                 raise HTTPException(status_code=422, detail=str(e)) from e
         log.info("canon sync conversation=%s entries=%d needed=%d stored=%d applied=%s stale=%s", conv.id,
                  len(body.entries), len(out["needed"]), out["stored"], out["applied"], out.get("stale"))
-        if out["applied"] and rt["canon"] is not None:  # the canon in force changed: read what it has not (ADR 0047)
+        if out["applied"] and s.canon is not None:  # the canon in force changed: read what it has not (ADR 0047)
             with request.app.state.pool.connection() as conn:
-                if queued := canonfacts.schedule(conn, rt["canon"].key, conv.id, any_generation=True):
+                if queued := canonfacts.schedule(conn, s.canon.key, conv.id, any_generation=True):
                     log.info("canon jobs queued conversation=%s jobs=%d", conv.id, queued)
         return out
 
     @app.post("/v1/retrieve", response_model=RetrieveResponse, dependencies=[Depends(auth)])
     def retrieve_route(body: RetrieveRequest, request: Request, background: BackgroundTasks):
         delay()
+        s = _snap()
         with request.app.state.pool.connection() as conn:
-            out = retrieve(conn, body, rt["recall"])
+            out = retrieve(conn, body, s.recall)
         lore = frozenset(k for k in body.canon_held if k.startswith("lore:"))
         conv_id = out.get("conversation_id")
-        if lore and conv_id is not None and rt["canon"] is not None and \
-                not lore <= held_seen.get((conv_id, body.canon_manifest_id), frozenset()):
-            background.add_task(schedule_held, conv_id, body.canon_manifest_id, lore)
+        if lore and conv_id is not None and s.canon is not None:
+            key = (conv_id, body.canon_manifest_id)
+            with held_lock:
+                seen = held_seen.get(key, frozenset())
+                need_schedule = not (lore <= seen)
+                if not need_schedule and key in held_seen:
+                    held_seen.move_to_end(key)
+            if need_schedule:
+                background.add_task(schedule_held, conv_id, body.canon_manifest_id, lore)
         return RetrieveResponse(
             trace_id=out["trace_id"] or uuid7(),
             freshness=out["freshness"],
@@ -1113,9 +1302,10 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
 
     def carry_keys() -> carry.Keys:
         """The readers a request uses now: a link's frozen reading is taken with them."""
-        return carry.Keys(extractor=rt["active_extractor"],
-                          summarize=rt["summarizer"].key if rt["summarizer"] else None,
-                          canon=rt.get("active_canon"))
+        s = _snap()
+        return carry.Keys(extractor=s.active_extractor,
+                          summarize=s.summarizer.key if s.summarizer else None,
+                          canon=s.active_canon)
 
     def carry_refused(error: carry.CarryError) -> HTTPException:
         if isinstance(error, carry.NoSuchChat):
@@ -1218,11 +1408,12 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                  **({"detached": detached[str(row["id"])]} if str(row["id"]) in detached else {}),
                  **({"hidden": hidden.get(str(row["id"]), 0)} if row["kind"] == "entity_exclude" else {})} for row in rows]
 
-    def state_flags(conn, conv: dict[str, Any]) -> list[dict[str, Any]]:
+    def state_flags(conn, conv: dict[str, Any], snap: RuntimeSnapshot | None = None) -> list[dict[str, Any]]:
         """A chat's status flags (PHASE-39 Q4), every one, dismissed or not; none without a watched key."""
-        if not watched(rt["rules"]) or conv["head_commit_id"] is None:
+        rules = (_snap() if snap is None else snap).rules
+        if not watched(rules) or conv["head_commit_id"] is None:
             return []
-        return statewatch.flags_of(conn, conv["head_commit_id"], rt["rules"], card_of(conn, conv["id"]))
+        return statewatch.flags_of(conn, conv["head_commit_id"], rules, card_of(conn, conv["id"]))
 
     def head_turn(conn, head: UUID) -> int | None:
         return conn.execute("SELECT max(turn) AS t FROM active_membership WHERE commit_id = %s", (head,)).fetchone()["t"]
@@ -1396,10 +1587,11 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         """After a repair that keeps a secret or ends one is made or taken back: the summaries written without it, and
         the story, queued again with it listed (`summaries.schedule_stale`), as after an extraction that states one,
         so a held <Story> is written again instead of staying held. Nothing while summaries are off."""
-        if rt["summarizer"] is not None and kinds & SECRET_REPAIRS:
+        sm = _snap().summarizer
+        if sm is not None and kinds & SECRET_REPAIRS:
             try:  # the repair is written already: a failed queueing must not report it as failed
                 with conn.transaction():
-                    summaries.schedule_stale(conn, conv_id, rt["summarizer"].key)
+                    summaries.schedule_stale(conn, conv_id, sm.key)
             except psycopg.Error:
                 log.warning("summaries not queued again after a secret repair conversation=%s", conv_id,
                             exc_info=True)
@@ -1585,52 +1777,56 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                 raise HTTPException(status_code=404, detail="conversation not found")
             return coverage_view(conn, conv_id, usage)
 
-    def retryable() -> dict[str, Any]:
+    def retryable(snap: RuntimeSnapshot | None = None) -> dict[str, Any]:
         """The generation each job kind runs now (None when off): only their failed jobs can run again."""
-        return {"extract": rt["extractor"], "embed": rt["projection"], "canon": rt["canon"],
-                "summarize": rt["summarizer"], "reveal": rt["reveal"]}
+        s = _snap() if snap is None else snap
+        return {"extract": s.extractor, "embed": s.projection, "canon": s.canon,
+                "summarize": s.summarizer, "reveal": s.reveal}
 
-    def coverage_view(conn, conv_id: UUID, usage: bool = False, lost: int | None = None) -> dict[str, Any]:
+    def coverage_view(conn, conv_id: UUID, usage: bool = False, lost: int | None = None,
+                      snap: RuntimeSnapshot | None = None) -> dict[str, Any]:
         """With `usage` (the panel's chat card and the Inspector, not the HUD's polls): the model usage, and how many facts
         a re-extraction dropped (PHASE-22 Q6; `lost`: counted already)."""
-        ex_key = rt["active_extractor"]
-        pj_key = rt["projection"].key if rt["projection"] else None
-        rv_key = rt["reveal"].key if rt["reveal"] else None
-        spent = {"usage": model_usage.totals(conn, conv_id, {ex_key, pj_key, rt.get("active_summarizer"),
-                                                              rt.get("active_canon"), rv_key} - {None})} if usage else {}
+        s = _snap() if snap is None else snap
+        ex_key = s.active_extractor
+        pj_key = s.projection.key if s.projection else None
+        rv_key = s.reveal.key if s.reveal else None
+        spent = {"usage": model_usage.totals(conn, conv_id, {ex_key, pj_key, s.active_summarizer,
+                                                              s.active_canon, rv_key} - {None})} if usage else {}
         if usage:
             if lost is None:
                 head = conn.execute("SELECT head_commit_id FROM conversation WHERE id = %s", (conv_id,)).fetchone()
-                lost = len(dropped.find(conn, head["head_commit_id"], ex_key, view_of(conn, head["head_commit_id"]))) \
+                lost = len(dropped.find(conn, head["head_commit_id"], ex_key, view_of(conn, head["head_commit_id"], snap=s))) \
                     if head and head["head_commit_id"] else 0
             spent["dropped"] = lost
             # what to show beside a failed count: the errors of the jobs "retry failed" would run again
-            spent["failed_errors"] = extraction.failed_errors(conn, conv_id, [g.key for g in retryable().values() if g])
+            spent["failed_errors"] = extraction.failed_errors(conn, conv_id, [g.key for g in retryable(s).values() if g])
         compiled = extraction.coverage(conn, ex_key, conv_id).get(conv_id)
         if usage:  # PHASE-62 S3: what "read the cut turns again" would read; its `has-cut` shows the panel's button
-            spent["cut"] = cut_view(conn, conv_id)
+            spent["cut"] = cut_view(conn, conv_id, snap=s)
         return {
             "extraction": {"generation": generations.describe(conn, ex_key), **(compiled or {}),
                            **({"reveal_checks": reveals.coverage(conn, rv_key, conv_id)} if compiled else {})},
             "embeddings": {"generation": generations.describe(conn, pj_key),
                            **vectors.coverage(conn, pj_key, conv_id).get(conv_id, {})},
-            "canon": {"generation": generations.describe(conn, rt.get("active_canon")),
-                      **canonfacts.coverage(conn, rt.get("active_canon"), conv_id)},
-            **model_usage.work(conn, conv_id, ex_key, rt.get("active_summarizer")),
+            "canon": {"generation": generations.describe(conn, s.active_canon),
+                      **canonfacts.coverage(conn, s.active_canon, conv_id)},
+            **model_usage.work(conn, conv_id, ex_key, s.active_summarizer),
             **spent,
         }
 
-    def cut_view(conn, conv_id: UUID) -> dict[str, Any]:
+    def cut_view(conn, conv_id: UUID, snap: RuntimeSnapshot | None = None) -> dict[str, Any]:
         """What "read the cut turns again" would queue for this chat, counts and a token range only (PHASE-62 S3): the
         turns the active extractor would read whole, and apart from them the scene summaries the active summarizer
         would write again. Empty at the default cap. Read by the live generations: the action queues for them."""
-        ex, sm = rt["extractor"], rt["summarizer"]
+        s = _snap() if snap is None else snap
+        ex, sm = s.extractor, s.summarizer
         head = (readmodel.conversation(conn, conv_id) or {}).get("head_commit_id")
-        out: dict[str, Any] = {"cap": rt["settings"].extract_target_chars}
-        if ex is not None and ex.key == rt.get("active_extractor"):
+        out: dict[str, Any] = {"cap": s.settings.extract_target_chars}
+        if ex is not None and ex.key == s.active_extractor:
             found = extraction.cut_turns(conn, conv_id, ex)
             out["extract"] = {k: found[k] for k in ("turns", "pending", "failed", "characters", "input_tokens")}
-        if sm is not None and sm.key == rt.get("active_summarizer") and head is not None:
+        if sm is not None and sm.key == s.active_summarizer and head is not None:
             found = summaries.cut_windows(conn, conv_id, head, sm)
             out["summarize"] = {"windows": found["windows"], "pending": found["pending"],
                                 "characters": found["characters"],
@@ -1650,7 +1846,8 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         """Read again, whole, the turns of this chat that an earlier cap cut (PHASE-62 S3, ADR 0090): one extraction
         call each for the active generation, at background priority; nothing else is queued, unlike "extract all
         history". With `{"summaries": true}` the scene summaries an earlier cap cut are written again too."""
-        ex, sm = rt["extractor"], rt["summarizer"]
+        s = _snap()
+        ex, sm = s.extractor, s.summarizer
         with request.app.state.pool.connection() as conn:
             conv = readmodel.conversation(conn, conv_id)
             if conv is None:
@@ -1662,7 +1859,7 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                 with conn.transaction():
                     queued["summarize"] = summaries.schedule_cut(conn, conv_id, conv["head_commit_id"], sm)
             log.info("read cut turns conversation=%s queued=%s", conv_id, queued)
-            return {"queued": queued, "coverage": coverage_view(conn, conv_id)}
+            return {"queued": queued, "coverage": coverage_view(conn, conv_id, snap=s)}
 
     # Per-chat actions (D22, ADR 0008). Only for chats NMOS has seen: NMOS never ingests a chat itself.
     @app.post("/v1/conversations/{conv_id}/extract-history", dependencies=[Depends(auth)])
@@ -1670,13 +1867,14 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         """Queue every turn / message of this chat's head that the active generations have not
         processed, beyond the first-sight backfill, at background priority; failed ones are retried, and
         turns extracted before an earlier turn's secret get a reveal check (K29, PHASE-22 Q1): their extractions stay."""
-        ex, pj, cur = rt["extractor"], rt["projection"], rt["settings"]
+        s = _snap()
+        ex, pj, cur = s.extractor, s.projection, s.settings
         with request.app.state.pool.connection() as conn:
             if readmodel.conversation(conn, conv_id) is None:
                 raise HTTPException(status_code=404, detail="conversation not found")
             if ex is None and pj is None:
                 raise HTTPException(status_code=409, detail="fact extraction and embeddings are both off")
-            for kind, gen in (("extract", ex), ("embed", pj), ("canon", rt["canon"]), ("summarize", rt["summarizer"])):
+            for kind, gen in (("extract", ex), ("embed", pj), ("canon", s.canon), ("summarize", s.summarizer)):
                 if gen:
                     extraction.retry_failed(conn, kind, gen.key, conv_id)
             queued = {
@@ -1684,13 +1882,13 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                 if ex else 0,
                 "embed": vectors.schedule_projection(conn, pj.key, cur.embed_backfill, conv_id, history=True)
                 if pj else 0,
-                "canon": canonfacts.schedule(conn, rt["canon"].key, conv_id) if rt["canon"] else 0,
+                "canon": canonfacts.schedule(conn, s.canon.key, conv_id) if s.canon else 0,
                 # after the extract jobs: a turn queued again is extracted with what is open by then, not checked
-                "reveal": reveals.schedule(conn, rt["reveal"].key, ex.key, conv_id) if ex and rt["reveal"] else 0,
+                "reveal": reveals.schedule(conn, s.reveal.key, ex.key, conv_id) if ex and s.reveal else 0,
             }
             head = readmodel.conversation(conn, conv_id)["head_commit_id"]
-            if rt["summarizer"] and head is not None:  # the windows an earlier model summarized (PHASE-57 A3)
-                sm_key = rt["summarizer"].key
+            if s.summarizer and head is not None:  # the windows an earlier model summarized (PHASE-57 A3)
+                sm_key = s.summarizer.key
                 sm_n = summaries.schedule_redo(conn, conv_id, head, sm_key, None)
                 if sm_n == 0:
                     sm_n = summaries.schedule_stale(conn, conv_id, sm_key, priority=summaries.BACKFILL_PRIORITY)
@@ -1698,13 +1896,14 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                     sm_n = summaries.schedule_story(conn, conv_id, head, sm_key, priority=summaries.BACKFILL_PRIORITY)
                 queued["summarize"] = sm_n
             log.info("extract history conversation=%s queued=%s", conv_id, queued)
-            return {"queued": queued, "coverage": coverage_view(conn, conv_id)}
+            return {"queued": queued, "coverage": coverage_view(conn, conv_id, snap=s)}
 
     @app.post("/v1/conversations/{conv_id}/retry-failed", dependencies=[Depends(auth)])
     def retry_failed_jobs(conv_id: UUID, request: Request):
         """Run this chat's failed jobs again, and only those (owner, 2026-10-14): unlike "extract all history" it
         queues no turn that never failed, so it calls the model only for what failed (D22)."""
-        gens = retryable()
+        s = _snap()
+        gens = retryable(s)
         with request.app.state.pool.connection() as conn:
             if readmodel.conversation(conn, conv_id) is None:
                 raise HTTPException(status_code=404, detail="conversation not found")
@@ -1714,15 +1913,15 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                 retried = {kind: extraction.revive_failed(conn, kind, gen.key, conv_id) if gen else 0
                            for kind, gen in gens.items()}
             log.info("retry failed conversation=%s retried=%s", conv_id, retried)
-            return {"retried": retried, "coverage": coverage_view(conn, conv_id)}
+            return {"retried": retried, "coverage": coverage_view(conn, conv_id, snap=s)}
 
-    def leak_check(ask: notes.Ask, model: Any) -> notes.LeakCheck | None:
+    def leak_check(ask: notes.Ask, model: Any, snap: RuntimeSnapshot | None = None) -> notes.LeakCheck | None:
         """The cross-language secret check of an author's note (Tier 2 B8): only when a model writes a part in English
         (`language="en"`) with secrets kept out, the one case where a secret can be told in another script than the
         chat's. By meaning with the configured embedder (local, no model call), else by one call of the note's model."""
         if model is None or ask.secrets or ask.language != "en":
             return None
-        embedder = rt["recall"].embedder
+        embedder = (_snap() if snap is None else snap).recall.embedder
         return notes.embedding_leak_checker(embedder) if embedder is not None else notes.model_leak_checker(model)
 
     @app.post("/v1/conversations/{conv_id}/notes", dependencies=[Depends(auth)])
@@ -1734,6 +1933,7 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
             ask = notes.Ask.of(body)
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
+        s = _snap()
         with request.app.state.pool.connection() as conn:
             conv = readmodel.conversation(conn, conv_id)
             if conv is None or conv["head_commit_id"] is None:
@@ -1741,9 +1941,9 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
             head = conv["head_commit_id"]
             # carried facts and threads in the note too (Tier 1); and the open turn's finished early extraction (PHASE-67,
             # owner decision 2026-11-25: the note and carry read the finale, a request never does)
-            view = view_of(conn, head, carried=True, open_turn=True)
+            view = view_of(conn, head, carried=True, open_turn=True, snap=s)
             last = head_turn(conn, head)
-            key = rt.get("active_summarizer")
+            key = s.active_summarizer
             # the parts that read summaries and call a model
             calls = {"chronicle", "diverged", "custom"} & set(ask.sections)
             told = summaries.current(conn, conv_id, head, key) if key and calls else None
@@ -1751,10 +1951,10 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
             manifest = canon.manifest(conn, conv_id) if setting else None
             held = set(canon.held(conn, conv_id)) if "diverged" in ask.sections else None
         # PHASE-61 S6: each call logged as a `note` of this chat, outside the request's connection
-        model = (notes.model_for(rt["settings"], log_to=rt["settings"].database_url, conversation_id=conv_id)
+        model = (notes.model_for(s.settings, log_to=s.settings.database_url, conversation_id=conv_id)
                  if ask.model and calls else None)
         out = notes.make(ask, view, told, last, model, date.today().isoformat(), canon=manifest,
-                         semantic_leaks=leak_check(ask, model), held_keys=held or None)
+                         semantic_leaks=leak_check(ask, model, snap=s), held_keys=held or None)
         log.info("author notes conversation=%s sections=%s made=%s", conv_id, ",".join(ask.sections),
                  ",".join(s["made"] for s in out["sections"]))
         return out
@@ -1782,7 +1982,8 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
     def rebuild_memory(conv_id: UUID, request: Request):
         """Redo this chat's facts: discard its extractions of every generation (kept for audit, ADR
         0014) and re-extract every turn, recent ones first. Raw evidence, state and embeddings stay."""
-        ex, cur = rt["extractor"], rt["settings"]
+        s = _snap()
+        ex, cur = s.extractor, s.settings
         with request.app.state.pool.connection() as conn:
             if readmodel.conversation(conn, conv_id) is None:
                 raise HTTPException(status_code=404, detail="conversation not found")
@@ -1792,10 +1993,10 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                 discarded = extraction.discard(conn, conv_id)  # the canon's extractions too (ADR 0047)
                 queued = extraction.schedule_generation(conn, ex.key, cur.extract_backfill, conv_id, history=True)
                 canonfacts.requeue(conn, conv_id)
-            read = canonfacts.schedule(conn, rt["canon"].key, conv_id, fresh=True) if rt["canon"] else 0
+            read = canonfacts.schedule(conn, s.canon.key, conv_id, fresh=True) if s.canon else 0
             log.info("rebuild conversation=%s discarded=%d queued=%d canon=%d", conv_id, discarded, queued, read)
             return {"discarded": discarded, "queued": {"extract": queued, "canon": read},
-                    "coverage": coverage_view(conn, conv_id)}
+                    "coverage": coverage_view(conn, conv_id, snap=s)}
 
     @app.post("/v1/conversations/{conv_id}/branch-inherit", dependencies=[Depends(auth)])
     def branch_inherit(conv_id: UUID, request: Request, body: dict[str, Any] | None = None):
@@ -1877,7 +2078,7 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
     def upload_create(body: ArchiveUploadCreate):
         """Start an upload of `bytes` bytes, sent in chunks of `chunk_bytes`; it replaces any other upload (Q2)."""
         try:
-            return spool.create(body.bytes).view()
+            return spool.snapshot(spool.create(body.bytes))
         except uploads.UploadError as e:
             raise upload_error(e) from None
 
@@ -1888,15 +2089,15 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         except (binascii.Error, ValueError):
             raise HTTPException(status_code=422, detail=f"chunk {index} is not base64") from None
         try:
-            up = spool.chunk(upload_id, index, data, body.sha256)
+            snap = spool.snapshot(spool.chunk(upload_id, index, data, body.sha256))
         except uploads.UploadError as e:
             raise upload_error(e) from None
-        return {"state": up.state, "received": up.received, "bytes": up.size}
+        return {"state": snap["state"], "received": snap["received"], "bytes": snap["bytes"]}
 
     @app.get("/v1/archive/uploads/{upload_id}", dependencies=[Depends(auth)])
     def upload_status(upload_id: str):
         try:
-            return spool.get(upload_id).view()
+            return spool.view(upload_id)
         except uploads.UploadError as e:
             raise upload_error(e) from None
 
@@ -1910,34 +2111,55 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
 
     def check_upload(up: uploads.Upload) -> None:
         try:
-            up.checked = archive.check_archive(str(up.path))
-            up.summary = archive.summary(settings.database_url, up.checked)
-            up.state = "checked"
+            checked = archive.check_archive(str(up.path))
+            summary = archive.summary(settings.database_url, checked)
+            with spool.lock:
+                up.checked = checked
+                up.summary = summary
+                up.detail = ""
+                up.state = "checked"
+                state, detail = up.state, up.detail
         except archive.ArchiveError as e:
-            up.state, up.detail = "refused", str(e)
+            with spool.lock:
+                up.detail = str(e)
+                up.state = "refused"
+                state, detail = up.state, up.detail
         except Exception as e:  # noqa: BLE001 — the panel shows it; the log has the trace
             log.exception("archive check failed upload=%s", up.id)
-            up.state, up.detail = "refused", f"the archive could not be checked: {e}"
-        log.info("archive upload=%s %s %s", up.id, up.state, up.detail)
+            with spool.lock:
+                up.detail = f"the archive could not be checked: {e}"
+                up.state = "refused"
+                state, detail = up.state, up.detail
+        log.info("archive upload=%s %s %s", up.id, state, detail)
 
     def restore_upload(up: uploads.Upload) -> None:
+        with spool.lock:
+            checked = up.checked
         try:
-            done = archive.restore_archive(settings.database_url, up.checked)
+            done = archive.restore_archive(settings.database_url, checked)
         except archive.ArchiveError as e:
-            up.state, up.detail = "failed", str(e)
+            with spool.lock:
+                up.detail = str(e)
+                up.state = "failed"
             log.info("archive restore upload=%s refused: %s", up.id, e)
             return
         except Exception as e:  # noqa: BLE001
             log.exception("archive restore failed upload=%s", up.id)
-            up.state, up.detail = "failed", f"the archive could not be restored; none of it was written: {e}"
+            with spool.lock:
+                up.detail = f"the archive could not be restored; none of it was written: {e}"
+                up.state = "failed"
             return
-        up.result = dataclasses.asdict(done)
+        result = dataclasses.asdict(done)
+        detail = ""
         try:  # the rows it added get what a start would write for them (Q4)
-            up.result["queued_jobs"] = startup_steps()
+            result["queued_jobs"] = startup_steps()
         except Exception as e:  # noqa: BLE001 — the restore is committed; the next start writes them
             log.exception("after the restore of upload=%s", up.id)
-            up.detail = f"restored; the derived rows will be written at the next start ({e})"
-        up.state = "restored"
+            detail = f"restored; the derived rows will be written at the next start ({e})"
+        with spool.lock:
+            up.result = result
+            up.detail = detail
+            up.state = "restored"
         log.info("archive restored upload=%s conversations=%d rows=%s", up.id, len(done.conversations), done.rows)
 
     @app.post("/v1/archive/uploads/{upload_id}/check", status_code=202, dependencies=[Depends(auth)])
@@ -1945,7 +2167,7 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         """Check the whole archive (every file's size, rows and hash; its schema) and summarize what it would bring
         (Q2); in the background: poll the upload."""
         try:
-            return spool.run(upload_id, "received", "checking", check_upload).view()
+            return spool.snapshot(spool.run(upload_id, "received", "checking", check_upload))
         except uploads.UploadError as e:
             raise upload_error(e) from None
 
@@ -1953,14 +2175,14 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
     def upload_restore(upload_id: str):
         """Restore a checked archive while NMOS runs (Q4): writes that draw a shared id wait; reads go on."""
         try:
-            return spool.run(upload_id, "checked", "restoring", restore_upload).view()
+            return spool.snapshot(spool.run(upload_id, "checked", "restoring", restore_upload))
         except uploads.UploadError as e:
             raise upload_error(e) from None
 
     @app.get("/v1/config", dependencies=[Depends(auth)])
     def get_config():
-        with config_lock:
-            return runtime.public_view(rt["settings"], rt["overrides"], rt["rules"])
+        s = _snap()
+        return runtime.public_view(s.settings, s.overrides, s.rules)
 
     def card_target(conn, body: dict[str, Any], card: str) -> str:
         """The card a write from the panel or Settings lands on (G7.2). With the optional `conversation_id`, the card
@@ -1985,6 +2207,7 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         if errors:
             raise HTTPException(status_code=422, detail=errors)
         with config_lock:
+            before = _snap()
             with request.app.state.pool.connection() as conn:
                 runtime.lock_config(conn)
                 overrides = runtime.stored(conn)
@@ -1994,12 +2217,12 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                 except ValueError as exc:
                     raise HTTPException(status_code=422, detail=str(exc)) from None
                 overrides[runtime.PARSERS_KEY] = spec
-                prepared = configuration(overrides)
+                prepared = configuration(overrides, base=before)
                 runtime.save(conn, {runtime.PARSERS_KEY: spec})
                 rebuild_state(conn, prepared["rules"])
             # Publish only after the database transaction commits; failed writes leave the live rules alone.
-            rt.update(prepared)
-            return runtime.public_view(rt["settings"], rt["overrides"], rt["rules"])
+            snap = _publish(prepared)
+            return runtime.public_view(snap.settings, snap.overrides, snap.rules)
 
     # --- PHASE-43 S2: status windows found by their shape --------------------------------------------------------
     CANDIDATE_REPLIES = 30  # the head's last replies a chat's status windows are looked for in
@@ -2009,6 +2232,7 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         """Rewrite one card's bound rules with `change(rules) -> rules` (template form, ids without their binding prefix),
         as the card Apply does: saved, state rebuilt, published after the commit."""
         with config_lock:
+            before = _snap()
             with request.app.state.pool.connection() as conn:
                 runtime.lock_config(conn)
                 overrides = runtime.stored(conn)
@@ -2027,16 +2251,17 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                 except ValueError as exc:
                     raise HTTPException(status_code=422, detail=str(exc)) from None
                 overrides[runtime.PARSERS_KEY] = spec
-                prepared = configuration(overrides)
+                prepared = configuration(overrides, base=before)
                 runtime.save(conn, {runtime.PARSERS_KEY: spec})
                 rebuild_state(conn, prepared["rules"])
-            rt.update(prepared)
-            return runtime.public_view(rt["settings"], rt["overrides"], rt["rules"])
+            snap = _publish(prepared)
+            return runtime.public_view(snap.settings, snap.overrides, snap.rules)
 
     @app.get("/v1/conversations/{conversation_id}/status/candidates", dependencies=[Depends(auth)])
     def status_candidates(conversation_id: UUID, request: Request):
         """The status windows found by their shape in the chat's last replies, at least twice with the same keys
         (PHASE-43 S1/S2). Read only: nothing is tracked until the owner confirms one (Q1)."""
+        s = _snap()
         with request.app.state.pool.connection() as conn:
             conv = conn.execute(f"SELECT head_commit_id, host_character_name, {CARD_SQL} AS card FROM conversation c"
                                 " WHERE id = %s", (conversation_id,)).fetchone()
@@ -2054,7 +2279,7 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                 g["count"] += 1
                 g["values"] = {k: clean_value(v)[:200] for k, v in block.fields}
                 g["example"] = r["content"] or ""
-        rules = rt["rules"]
+        rules = s.rules
         out = []
         for keys, g in groups.items():
             if g["count"] < 2:
@@ -2065,7 +2290,7 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
             out.append({"keys": g["keys"], "count": g["count"], "values": g["values"],
                         "tracked": statusshape.covers(frozenset(read), keys), "rule_id": shape})
         out.sort(key=lambda c: -c["count"])
-        pins = dict(runtime.pins_by_card(rt["overrides"])).get(card or "", ())
+        pins = dict(runtime.pins_by_card(s.overrides)).get(card or "", ())
         return {"card": card, "card_name": conv["host_character_name"], "candidates": out, "pins": list(pins)}
 
     @app.post("/v1/parsers/card/track", dependencies=[Depends(auth)])
@@ -2100,6 +2325,7 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         if errors:
             raise HTTPException(status_code=422, detail=errors)
         with config_lock:
+            before = _snap()
             with request.app.state.pool.connection() as conn:
                 runtime.lock_config(conn)
                 overrides = runtime.stored(conn)
@@ -2111,8 +2337,8 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                     pins.pop(card, None)
                 overrides[runtime.STATUS_PINS_KEY] = pins
                 runtime.save(conn, {runtime.STATUS_PINS_KEY: pins or None})
-                prepared = configuration(overrides)
-            rt.update(prepared)
+                prepared = configuration(overrides, base=before)
+            _publish(prepared)
             return {"card": card, "pins": pins.get(card, [])}
 
     MODEL_CHANGE_KEY = "on_model_change"
@@ -2156,8 +2382,9 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         return (f"{where} holds one of this install's credentials: a key belongs in the key field, which is never shown"
                 " or archived")
 
-    def previous_keys() -> tuple[str | None, ...]:
-        return tuple(rt[k].key if rt[k] else None for k in ("extractor", "projection", "summarizer", "canon"))
+    def previous_keys(snap: RuntimeSnapshot | None = None) -> tuple[str | None, ...]:
+        s = _snap() if snap is None else snap
+        return tuple(s[k].key if s[k] else None for k in ("extractor", "projection", "summarizer", "canon"))
 
     @app.post("/v1/config/preview", dependencies=[Depends(auth)])
     def preview_config(update: dict[str, Any], request: Request):
@@ -2173,7 +2400,8 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         out: dict[str, dict[str, int]] = {}
         changes: dict[str, str] = {}
         with config_lock, request.app.state.pool.connection() as conn:
-            before = previous_keys()
+            before_snap = _snap()
+            before = previous_keys(before_snap)
             for name, choice in choices.items():
                 counts: dict[str, int] = {}
                 with conn.transaction(force_rollback=True):
@@ -2182,7 +2410,7 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                     runtime.save(conn, saving)
                     if errors := body_secret_errors(conn, saving):
                         raise HTTPException(status_code=422, detail=errors)
-                    prepared = configuration(runtime.stored(conn))
+                    prepared = configuration(runtime.stored(conn), base=before_snap)
                     activate(conn, *before, choice=choice, cfg=prepared, counts=counts, changes=changes)
                 out[name] = counts
         return {"model_change": "model" in changes.values(), "changes": changes, "queued": out}
@@ -2194,48 +2422,50 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         if errors:
             raise HTTPException(status_code=422, detail=errors)
         with config_lock:
-            before = dict(rt)
-            before_ex, before_pj, before_sm, before_cg = rt["extractor"], rt["projection"], rt["summarizer"], rt["canon"]
-            before_backfill = rt["settings"].extract_backfill
+            before = _snap()
+            before_ex, before_pj, before_sm, before_cg = before.extractor, before.projection, before.summarizer, before.canon
+            before_backfill = before.settings.extract_backfill
             queued = 0
-            try:
-                with request.app.state.pool.connection() as conn:
-                    runtime.lock_config(conn)
-                    latest = runtime.stored(conn)
-                    clean = runtime.keys_follow_hosts(settings, latest, clean)
-                    runtime.save(conn, clean)
-                    if errors := body_secret_errors(conn, clean):  # raised in the transaction: nothing is saved
-                        raise HTTPException(status_code=422, detail=errors)
-                    overrides = runtime.stored(conn)
-                    prepared = configuration(overrides) if set(clean) - {runtime.PRESETS_KEY} else None
-                    if runtime.PARSERS_KEY in clean:
-                        rebuild_state(conn, prepared["rules"])
-                    # Saving inactive templates (or active parser rules) never schedules extraction work.
-                    if set(clean) - {runtime.PARSERS_KEY, runtime.PRESETS_KEY}:
-                        rt.update(prepared)
-                        queued = activate(conn, before_ex.key if before_ex else None, before_pj.key if before_pj else None,
-                                          before_sm.key if before_sm else None, before_cg.key if before_cg else None,
-                                          choice=choice)
-                        ex = rt["extractor"]
-                        if ex and before_ex and ex.key == before_ex.key and rt["settings"].extract_backfill != before_backfill:
-                            # what nothing serves, a turn an earlier generation serves left to it (PHASE-66 part 5)
-                            queued += extraction.schedule_generation(conn, ex.key, rt["settings"].extract_backfill,
-                                                                     uncovered=True)
-                        if before["settings"].extract_on_output and not rt["settings"].extract_on_output:
-                            extraction.withdraw_early(conn)  # PHASE-67: off means no early call starts from now on
-                        prepared = dict(rt)
-                if set(clean) <= {runtime.PRESETS_KEY}:
-                    rt["overrides"] = overrides
-                else:
-                    rt.update(prepared)
-            except Exception:
-                rt.update(before)
-                raise
-            return {**runtime.public_view(rt["settings"], rt["overrides"], rt["rules"]), "queued_jobs": queued}
+            presets_only = False
+            prepared: dict[str, Any] | None = None
+            overrides: dict[str, Any] = {}
+            with request.app.state.pool.connection() as conn:
+                runtime.lock_config(conn)
+                latest = runtime.stored(conn)
+                clean = runtime.keys_follow_hosts(settings, latest, clean)
+                runtime.save(conn, clean)
+                if errors := body_secret_errors(conn, clean):  # raised in the transaction: nothing is saved
+                    raise HTTPException(status_code=422, detail=errors)
+                overrides = runtime.stored(conn)
+                presets_only = set(clean) <= {runtime.PRESETS_KEY}
+                prepared = None if presets_only else configuration(overrides, base=before)
+                if runtime.PARSERS_KEY in clean:
+                    assert prepared is not None
+                    rebuild_state(conn, prepared["rules"])
+                # Saving inactive templates (or active parser rules) never schedules extraction work.
+                if set(clean) - {runtime.PARSERS_KEY, runtime.PRESETS_KEY}:
+                    assert prepared is not None
+                    queued = activate(conn, before_ex.key if before_ex else None, before_pj.key if before_pj else None,
+                                      before_sm.key if before_sm else None, before_cg.key if before_cg else None,
+                                      choice=choice, cfg=prepared)
+                    ex = prepared["extractor"]
+                    if ex and before_ex and ex.key == before_ex.key and prepared["settings"].extract_backfill != before_backfill:
+                        # what nothing serves, a turn an earlier generation serves left to it (PHASE-66 part 5)
+                        queued += extraction.schedule_generation(conn, ex.key, prepared["settings"].extract_backfill,
+                                                                 uncovered=True)
+                    if before.settings.extract_on_output and not prepared["settings"].extract_on_output:
+                        extraction.withdraw_early(conn)  # PHASE-67: off means no early call starts from now on
+            # Publish atomically only after the DB transaction commits; failures leave the live snapshot untouched.
+            if presets_only:
+                snap = _publish(dataclasses.replace(before, overrides=dict(overrides)))
+            else:
+                assert prepared is not None
+                snap = _publish(prepared)
+            return {**runtime.public_view(snap.settings, snap.overrides, snap.rules), "queued_jobs": queued}
 
-    def key_for(body: dict[str, Any], kind: str) -> tuple[str, str]:
+    def key_for(body: dict[str, Any], kind: str, snap: RuntimeSnapshot | None = None) -> tuple[str, str]:
         """The key a test or model list sends, and a note when the saved one was kept from another host."""
-        cur = rt["settings"]
+        cur = (_snap() if snap is None else snap).settings
         saved_url, saved_key = (cur.embed_url, cur.embed_api_key) if kind == "embeddings" else (cur.llm_url, cur.llm_api_key)
         if body.get("api_key"):
             return body["api_key"], ""
@@ -2247,7 +2477,8 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
 
     @app.post("/v1/config/test", dependencies=[Depends(auth)])
     def test_config(body: dict[str, Any], request: Request):
-        cur = rt["settings"]
+        s = _snap()
+        cur = s.settings
         kind = body.get("kind")
         if kind == "llm":
             # PHASE-61 S3: the body and the switch under test, checked as a save checks them; absent, the saved ones
@@ -2263,13 +2494,13 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                 errors.append("no_temperature: expected a JSON boolean")
             if errors:
                 raise HTTPException(status_code=422, detail=errors)
-            key, note = key_for(body, kind)
+            key, note = key_for(body, kind, snap=s)
             return noted(runtime.test_llm(body.get("url") or cur.llm_url, body.get("model") or cur.llm_model, key,
                                           bool(body.get("json_mode", cur.llm_json_mode)), extra_body=extra_body,
                                           no_temperature=no_temperature,
                                           observer=model_calls.observer(cur.database_url, "test")), note)
         if kind == "embeddings":
-            key, note = key_for(body, kind)
+            key, note = key_for(body, kind, snap=s)
             return noted(runtime.test_embeddings(body.get("url") or cur.embed_url, body.get("model") or cur.embed_model,
                                                  key, observer=model_calls.observer(cur.database_url, "test")), note)
         raise HTTPException(status_code=422, detail="kind must be 'llm' or 'embeddings'")
@@ -2281,13 +2512,14 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         return noted(runtime.list_models(body.get("url") or "", key, kind), note)
 
     def inspector_index_html(request: Request, token: str | None, lang: str | None, embed: bool = False) -> str:
+        s = _snap()
         with request.app.state.pool.connection() as conn:
-            ex_key = rt["active_extractor"]
-            pj_key = rt["projection"].key if rt["projection"] else None
+            ex_key = s.active_extractor
+            pj_key = s.projection.key if s.projection else None
             return inspector.index(readmodel.list_conversations(conn), token, job_counts(conn),
                                    {"extraction": generations.describe(conn, ex_key),
                                     "embeddings": generations.describe(conn, pj_key),
-                                    "summaries": generations.describe(conn, rt.get("active_summarizer"))},
+                                    "summaries": generations.describe(conn, s.active_summarizer)},
                                    # no generation ever active: "—", not a 0 % that reads as unfinished work
                                    extraction.coverage(conn, ex_key) if ex_key else {},
                                    vectors.coverage(conn, pj_key) if pj_key else {},
@@ -2298,20 +2530,21 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
     def inspector_detail_html(conv_id: UUID, request: Request, token: str | None, lang: str | None,
                               embed: bool = False, span: str | None = None, lazy: bool = False,
                               status_lazy: bool = False) -> str:
+        s = _snap()
         with request.app.state.pool.connection() as conn:
             conv = readmodel.conversation(conn, conv_id)
             if conv is None or conv["head_commit_id"] is None:
                 raise HTTPException(status_code=404, detail="conversation not found")
             head = conv["head_commit_id"]
-            ex_key = rt["active_extractor"]
-            pj_key = rt["projection"].key if rt["projection"] else None
-            view = inspector.with_participants(view_of(conn, head))
-            lost, role_ends, flags, fixed = attention_inputs(conn, conv, head, view)
+            ex_key = s.active_extractor
+            pj_key = s.projection.key if s.projection else None
+            view = inspector.with_participants(view_of(conn, head, snap=s))
+            lost, role_ends, flags, fixed = attention_inputs(conn, conv, head, view, snap=s)
             traces = readmodel.traces(conn, conv_id)
-            cov = coverage_view(conn, conv_id, usage=True, lost=len(lost))
+            cov = coverage_view(conn, conv_id, usage=True, lost=len(lost), snap=s)
             off = statewatch.dismissed(fixed)
             with inspector.turn_links(conv_id, token, inspector.lang_of(lang)):  # turn cells lead to their turns
-                html = inspector.detail(conv, current_state(conn, head, rt["rules"].version),
+                html = inspector.detail(conv, current_state(conn, head, s.rules.version),
                                         readmodel.membership(conn, head, ex_key, pj_key),
                                         readmodel.commits(conn, conv_id), traces,
                                         view["facts"][:300], token, cov,
@@ -2322,7 +2555,7 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                                         unrevealed=view["unrevealed"],
                                         standing=[f for f in view["facts"] if f["predicate"] in STANDING],
                                         packet=audit.audit(conn, traces[0]["id"]) if traces else None,
-                                        summaries=summary_view(conn, conv_id, head, view["secrets"]),
+                                        summaries=summary_view(conn, conv_id, head, view["secrets"], snap=s),
                                         repairs=fixed, last_turn=head_turn(conn, head),
                                         canon_rows=canon.manifest(conn, conv_id), canon_history=canon.history(conn, conv_id),
                                         canon_held=canon.held(conn, conv_id), canon_read=cov["canon"].get("keys"),
@@ -2331,31 +2564,35 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                                         endings=role_ends, span=inspector.span_of(span),
                                         cast=None if embed else cast_of(view, traces), lazy=lazy,
                                         overuse=overuse.placement(readmodel.ledgers(conn, conv_id)),
-                                        status=state_history(conn, head, rt["rules"].version)
-                                        if rt["rules"].rules and not embed else None,
+                                        status=state_history(conn, head, s.rules.version)
+                                        if s.rules.rules and not embed else None,
                                         # the panel's closed section needs only to know there is something to draw
-                                        status_lazy=status_lazy and rt["rules"].rules != () and conn.execute(
+                                        status_lazy=status_lazy and s.rules.rules != () and conn.execute(
                                             "SELECT 1 FROM state_observation WHERE conversation_id = %s"
                                             " AND rules_version = %s LIMIT 1",
-                                            (conv_id, rt["rules"].version)).fetchone() is not None, state_flags=[f for f in flags if f["id"] not in off])
+                                            (conv_id, s.rules.version)).fetchone() is not None, state_flags=[f for f in flags if f["id"] not in off])
             return html
 
-    def attention_inputs(conn, conv: dict[str, Any], head: UUID, view: dict[str, Any]) -> tuple[Any, ...]:
+    def attention_inputs(conn, conv: dict[str, Any], head: UUID, view: dict[str, Any],
+                         snap: RuntimeSnapshot | None = None) -> tuple[Any, ...]:
         """What "needs a look" is made of besides the view (the Inspector's chat page and the panel's hub, PHASE-52):
         dropped facts (PHASE-22 Q6), role endings (PHASE-28 Q7, PHASE-29 Q5), status flags (PHASE-39 Q4) and the
         owner's repairs with the flags'."""
-        ex_key = rt["active_extractor"]
+        s = _snap() if snap is None else snap
+        ex_key = s.active_extractor
         lost = dropped.find(conn, head, ex_key, view)
-        held, aliases, dismissed = attention_held(conn, conv, head, view)
+        held, aliases, dismissed = attention_held(conn, conv, head, view, snap=s)
         role_ends = {"automatic": endings.automatic(conn, view, head_turn(conn, head)), "held": held,
                      "aliases_held": aliases}
-        flags = state_flags(conn, conv)
+        flags = state_flags(conn, conv, snap=s)
         return lost, role_ends, flags, repair_rows(conn, conv["id"], view["repairs"], flags, dismissed)
 
-    def attention_held(conn, conv: dict[str, Any], head: UUID, view: dict[str, Any]) -> tuple[list, list, dict]:
+    def attention_held(conn, conv: dict[str, Any], head: UUID, view: dict[str, Any],
+                       snap: RuntimeSnapshot | None = None) -> tuple[list, list, dict]:
         """The held role endings and aliases "Needs attention" lists (PHASE-28 Q7, PHASE-29 Q5), without those the
         owner dismissed (`attention_dismiss`, PHASE-67 part 4), and {dismissal id: the row it hides}."""
-        ex_key, r = rt["active_extractor"], view.get("resolution")
+        s = _snap() if snap is None else snap
+        ex_key, r = s.active_extractor, view.get("resolution")
         held, hits = repairs.undismissed(endings.held(conn, head, ex_key, view), view["repairs"], "role_held", r)
         aliases, more = repairs.undismissed(endings.held_aliases(conn, head, ex_key, view,
                                                                  facts_links_of(conn, conv["id"])),
@@ -2680,17 +2917,18 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         return {"html": chats_html(request, lang, current)}
 
     @app.get("/views/chats", response_class=HTMLResponse, dependencies=[Depends(auth)])
-    def views_chats_page(request: Request, lang: str | None = None):
-        return views.full_page("NMOS", chats_html(request, lang), inspector.lang_of(lang), active="chats")
+    def views_chats_page(request: Request, lang: str | None = None, token: str | None = None):
+        return views.full_page("NMOS", chats_html(request, lang), inspector.lang_of(lang), active="chats", token=token)
 
     @app.get("/v1/views/c/{conv_id}/working", dependencies=[Depends(auth)])
     def views_working(conv_id: UUID, request: Request, lang: str | None = None):
         return {"html": view_page(request, conv_id, lambda conn, conv, lg: views.working(working_data(conn, conv), lg), lang)}
 
     @app.get("/views/c/{conv_id}/working", response_class=HTMLResponse, dependencies=[Depends(auth)])
-    def views_working_page(conv_id: UUID, request: Request, lang: str | None = None):
+    def views_working_page(conv_id: UUID, request: Request, lang: str | None = None, token: str | None = None):
         return views.full_page("NMOS", view_page(
-            request, conv_id, lambda conn, conv, lg: views.working(working_data(conn, conv), lg), lang), inspector.lang_of(lang))
+            request, conv_id, lambda conn, conv, lg: views.working(working_data(conn, conv), lg), lang),
+            inspector.lang_of(lang), token=token)
 
     @app.get("/v1/views/c/{conv_id}/person/{entity_id}", dependencies=[Depends(auth)])
     def views_person(conv_id: UUID, entity_id: UUID, request: Request, lang: str | None = None, rich: bool = False):
@@ -2704,8 +2942,8 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                           token: str | None = None):
         def _build(conn, conv, lg):
             with inspector.turn_links(conv_id, token, lg):
-                return views.person(person_data(conn, conv, entity_id, rich=True), lg, rich=True)
-        return views.full_page("NMOS", view_page(request, conv_id, _build, lang), inspector.lang_of(lang))
+                return views.person(person_data(conn, conv, entity_id, rich=True), lg, rich=True, embed=False)
+        return views.full_page("NMOS", view_page(request, conv_id, _build, lang), inspector.lang_of(lang), token=token)
 
     def view_page(request: Request, conv_id: UUID, build: Any, lang: str | None) -> str:
         with request.app.state.pool.connection() as conn:
@@ -2722,10 +2960,10 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                                   lambda conn, conv, lg: views.memory(memory_data(conn, conv), lg, map, rich=rich), lang)}
 
     @app.get("/views/c/{conv_id}/memory", response_class=HTMLResponse, dependencies=[Depends(auth)])
-    def views_memory_page(conv_id: UUID, request: Request, lang: str | None = None):
+    def views_memory_page(conv_id: UUID, request: Request, lang: str | None = None, token: str | None = None):
         return views.full_page("NMOS", view_page(
             request, conv_id, lambda conn, conv, lg: views.memory(memory_data(conn, conv), lg, True, rich=True), lang),
-            inspector.lang_of(lang))
+            inspector.lang_of(lang), token=token)
 
     @app.get("/v1/views/c/{conv_id}/explore", dependencies=[Depends(auth)])
     def views_explore(conv_id: UUID, request: Request, lang: str | None = None):
@@ -2740,8 +2978,8 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         """PHASE-69 S1: card-based Memory Explorer standalone browser page."""
         def _build(conn, conv, lg):
             with inspector.turn_links(conv_id, token, lg):
-                return views.explore(explore_data(conn, conv), lg)
-        return views.full_page("NMOS", view_page(request, conv_id, _build, lang), inspector.lang_of(lang))
+                return views.explore(explore_data(conn, conv), lg, embed=False)
+        return views.full_page("NMOS", view_page(request, conv_id, _build, lang), inspector.lang_of(lang), token=token)
 
     @app.get("/v1/views/c/{conv_id}/attention", dependencies=[Depends(auth)])
     def views_attention(conv_id: UUID, request: Request, lang: str | None = None):
@@ -2756,8 +2994,8 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         """PHASE-69 S2: dedicated Attention & Repairs standalone browser page."""
         def _build(conn, conv, lg):
             with inspector.turn_links(conv_id, token, lg):
-                return views.attention(attention_data(conn, conv, lg), lg)
-        return views.full_page("NMOS", view_page(request, conv_id, _build, lang), inspector.lang_of(lang))
+                return views.attention(attention_data(conn, conv, lg), lg, embed=False)
+        return views.full_page("NMOS", view_page(request, conv_id, _build, lang), inspector.lang_of(lang), token=token)
 
     @app.get("/v1/views/c/{conv_id}/map", dependencies=[Depends(auth)])
     def views_map(conv_id: UUID, request: Request, lang: str | None = None, focus: UUID | None = None):
@@ -2777,10 +3015,11 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
 
     @app.get("/views/c/{conv_id}/map", response_class=HTMLResponse, dependencies=[Depends(auth)])
     def views_map_page(conv_id: UUID, request: Request, lang: str | None = None, focus: UUID | None = None,
-                       all: bool = False):  # noqa: A002
+                       all: bool = False, token: str | None = None):  # noqa: A002
         """The memory map in a browser, with its drawing (Q2); `all` draws past the caps (Q7)."""
         return views.full_page("NMOS", view_page(request, conv_id, lambda conn, conv, lg: views.memory_map(
-            map_data(conn, conv), lg, str(focus) if focus else None, all, page=True), lang), inspector.lang_of(lang))
+            map_data(conn, conv), lg, str(focus) if focus else None, all, page=True), lang),
+            inspector.lang_of(lang), token=token)
 
     @app.get("/v1/views/style", dependencies=[Depends(auth)])
     def views_style():
@@ -2796,18 +3035,19 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
 
     @app.get("/views/hub", response_class=HTMLResponse, dependencies=[Depends(auth)])
     def views_hub_page(request: Request, chat: str | None = None, conversation: UUID | None = None,
-                       lang: str | None = None):
+                       lang: str | None = None, token: str | None = None):
         return views.full_page("NMOS", hub_html(request, chat, conversation, lang, False, False, True)[0],
-                               inspector.lang_of(lang))
+                               inspector.lang_of(lang), token=token)
 
     def inspector_status_html(conv_id: UUID, request: Request, lang: str | None, span: str | None) -> str:
         """The status window's lanes alone for the panel (PHASE-39 Q3a), asked for when their section opens."""
+        rules = _snap().rules
         with request.app.state.pool.connection() as conn:
             conv = readmodel.conversation(conn, conv_id)
             if conv is None or conv["head_commit_id"] is None:
                 raise HTTPException(status_code=404, detail="conversation not found")
             head = conv["head_commit_id"]
-            hist = state_history(conn, head, rt["rules"].version) if rt["rules"].rules else {}
+            hist = state_history(conn, head, rules.version) if rules.rules else {}
             return inspector.conversation_status(hist, head_turn(conn, head), inspector.lang_of(lang),
                                                  inspector.span_of(span))
 
@@ -2830,23 +3070,26 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
         return {"facts": view["facts"], "entities": view["entities"],
                 "scene": [scene.key(r, n) for n in names] if r is not None else []}
 
-    def summary_view(conn, conv_id: UUID, head: UUID, secrets: list[dict[str, Any]]) -> dict[str, Any] | None:
+    def summary_view(conn, conv_id: UUID, head: UUID, secrets: list[dict[str, Any]],
+                     snap: RuntimeSnapshot | None = None) -> dict[str, Any] | None:
         """The Inspector's summaries of a chat (PHASE-12 step 6), with the generation and whether packets use them."""
-        key = rt.get("active_summarizer")
+        s = _snap() if snap is None else snap
+        key = s.active_summarizer
         if key is None:
             return None
         view = summaries.inspect(conn, conv_id, head, key, secrets)
-        view.update(generation=generations.describe(conn, key), on=rt["summarizer"] is not None)
+        view.update(generation=generations.describe(conn, key), on=s.summarizer is not None)
         return view
 
     def inspector_character_html(conv_id: UUID, entity_id: UUID, request: Request, token: str | None,
                                  lang: str | None, embed: bool = False, span: str | None = None, lazy: bool = False,
                                  part: bool = False) -> str:
+        s = _snap()
         with request.app.state.pool.connection() as conn:
             conv = readmodel.conversation(conn, conv_id)
             if conv is None or conv["head_commit_id"] is None:
                 raise HTTPException(status_code=404, detail="conversation not found")
-            view = inspector.with_participants(view_of(conn, conv["head_commit_id"], told=True))
+            view = inspector.with_participants(view_of(conn, conv["head_commit_id"], told=True, snap=s))
             # PHASE-60 S8: the chains this entity tells or hears, in the page's data only when there are some
             told = told_chain(view.pop("told"), str(entity_id))
             with_told(view, told)
@@ -2854,7 +3097,7 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
                 if part:  # the timeline alone, for the panel (PHASE-32 step 3)
                     return inspector.character_timeline(conv, str(entity_id), view, inspector.lang_of(lang),
                                                         head_turn(conn, conv["head_commit_id"]), inspector.span_of(span))
-                return inspector.character(conv, str(entity_id), view, token, active=rt["active_extractor"],
+                return inspector.character(conv, str(entity_id), view, token, active=s.active_extractor,
                                            lang=inspector.lang_of(lang), embed=embed,
                                            now=None if embed else head_turn(conn, conv["head_commit_id"]),
                                            span=inspector.span_of(span), lazy=lazy)
@@ -2862,6 +3105,7 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
     def inspector_turn_html(conv_id: UUID, turn: int, request: Request, token: str | None, lang: str | None,
                             embed: bool = False) -> str:
         """The source-turn page (PHASE-33 Q7): read-only, the same token handling as the other pages."""
+        s = _snap()
         with request.app.state.pool.connection() as conn:
             conv = readmodel.conversation(conn, conv_id)
             if conv is None or conv["head_commit_id"] is None:
@@ -2869,13 +3113,13 @@ def create_app(settings: Settings | None = None, pool: ConnectionPool | None = N
             head = conv["head_commit_id"]
             messages = readmodel.turn_messages(conn, head, turn)
             revisions = {str(m["revision_id"]) for m in messages}
-            view = view_of(conn, head)
+            view = view_of(conn, head, snap=s)
             made = [a for a in view.get("assertions") or [] if a.get("turn") == turn]
             return inspector.source_turn(
                 conv, turn, messages, made, readmodel.turn_generations(conn, [m["revision_id"] for m in messages]),
                 readmodel.turn_uses(conn, conv_id, revisions, {str(a["id"]) for a in made}),
                 readmodel.turn_bounds(conn, head), token, lang=inspector.lang_of(lang), embed=embed,
-                active=rt["active_extractor"])
+                active=s.active_extractor)
 
     @app.get("/inspector", response_class=HTMLResponse, dependencies=[Depends(auth)])
     def inspector_index(request: Request, token: str | None = None, lang: str | None = None):
