@@ -20,7 +20,9 @@ TURN = re.compile(r"\[turn (\d+)\] [^:]+: (.*)")
 
 
 def stub(system: str, user: str) -> tuple[dict, str]:
-    """A scene: the first words of each message; the story: its scenes' turn ranges."""
+    """A scene: the first words of each message; an arc/story: its members' turn ranges."""
+    if system == summaries.ARC_PROMPT:
+        return {"summary": "Arc of " + ", ".join(re.findall(r"\[turns (\d+–\d+)\]", user))}, "{}"
     if system == summaries.STORY_PROMPT:
         return {"summary": "Story of " + ", ".join(re.findall(r"\[turns (\d+–\d+)\]", user))}, "{}"
     said = [m[2].split(".")[0] for m in TURN.finditer(user)]

@@ -279,6 +279,7 @@ T: dict[str, tuple[str, str]] = {
     "by": ("{who}이(가) 앎", "known by {who}"),
     "was": ("설정 {old} → 지금 {new}", "setting {old} → now {new}"),
     "story": ("지금까지의 이야기", "The story so far"),
+    "arcs": ("아크 요약 {n}개", "{n} arc summaries"),
     "scenes": ("장면 요약 {n}개", "{n} scene summaries"),
     "next_summary": ("다음 장면 요약 (t{a}–{b}): t{at} 응답 후 자동 작성 · {n}턴 남음",
                      "Next scene summary (t{a}–{b}): written after t{at} · {n} turns left"),
@@ -1427,9 +1428,12 @@ def memory(d: dict[str, Any], lang: str, map_: bool = False, rich: bool = False)
             bits = [h for f in p["relationship"]
                     if (h := " ".join(x for x in (happened_mark(_own(f), lang), carried_mark(f, lang)) if x))] + bits
         people.append(line(head, " · ".join(bits)))
-    story, scenes = d.get("story"), d.get("scenes") or []
+    story, arcs, scenes = d.get("story"), d.get("arcs") or [], d.get("scenes") or []
     sofar = (f'<p class="v-text">{_v(story["text"])}</p><div class="v-meta">{_v(t(lang, "story"))} · '
              f't{story["first_turn"]}–{story["last_turn"]}</div>') if story else ""
+    if arcs:
+        sofar += (f'<details class="v-more"><summary>{_v(t(lang, "arcs", n=len(arcs)))}</summary>'
+                  + "".join(line(_v(a["text"]), f"t{a['first_turn']}–{a['last_turn']}") for a in arcs) + "</details>")
     if scenes:
         sofar += (f'<details class="v-more"><summary>{_v(t(lang, "scenes", n=len(scenes)))}</summary>'
                   + "".join(line(_v(s["text"]), f"t{s['first_turn']}–{s['last_turn']}") for s in scenes) + "</details>")
@@ -1660,7 +1664,7 @@ PLAIN_KO = {"knows": "앎", "identity": "정체", "has_trait": "특징", "member
 def plain(text: str, lang: str) -> str:
     """A ledger line in the panel's words (PHASE-52 D5): the predicate's English name after the subject in the
     chat's language, and "story 0–71:" as "t0–71:"."""
-    text = re.sub(r"^(story|scene) (\d+[–-]\d+):", r"t\2:", text)
+    text = re.sub(r"^(story|arc|scene) (\d+[–-]\d+):", r"t\2:", text)
     if lang == "en":
         return text
     for phrase, pred in PHRASES.items():

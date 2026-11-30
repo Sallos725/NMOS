@@ -755,7 +755,8 @@ def _summaries_section(view: dict[str, Any], lang: str, gen: dict[str, Any] | No
         return head + f"<p class=\"muted\">{t('sm.none').format(w=WINDOW, l=LAG)}</p>"
     out = head
     if story := view.get("story"):
-        covers = t("sm.story_covers").format(n=len(story["members"]), m=view["due"])
+        covered = int((story.get("coverage") or {}).get("scenes") or len(story["members"]))
+        covers = t("sm.story_covers").format(n=covered, m=view["due"])
         state = _summary_state({"summary": story, "job": view.get("story_job"), **view["story_why"]}, lang)
         behind = "" if view["story_current"] else f" <span class=\"muted\">{_v(t('sm.behind'))}</span>"
         out += f"<p><b>{t('story')}</b> <span class=\"muted\">({covers})</span> {state}{behind}<br>{_v(story['text'])}</p>"
@@ -769,6 +770,11 @@ def _summaries_section(view: dict[str, Any], lang: str, gen: dict[str, Any] | No
         rem = int(nxt["remaining"])
         nk = "sm.next_one" if rem == 1 else "sm.next"
         out += f'<p class="muted">{_v(t(nk).format(a=nxt["first_turn"], b=nxt["last_turn"], at=nxt["ready_turn"], n=rem))}</p>'
+    if arcs := view.get("arcs"):
+        out += (f"<p class=\"muted\"><b>{_v(t('sm.arcs').format(n=len(arcs)))}</b></p>"
+                + table([t(k) for k in ("h.turns", "h.status", "h.summary")],
+                        [[_v(f"{a['chunk'].first_turn}–{a['chunk'].last_turn}"), _summary_state(a, lang),
+                          _v((a["summary"] or {}).get("text") or "")] for a in reversed(arcs)][:60]))
     return out + table([t(k) for k in ("h.turns", "h.status", "h.summary")],
                        [[_v(f"{x['window'].first_turn}–{x['window'].last_turn}"), _summary_state(x, lang),
                          _v((x["summary"] or {}).get("text") or "")] for x in reversed(view["scenes"])][:200])

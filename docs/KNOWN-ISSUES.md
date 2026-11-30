@@ -283,6 +283,7 @@ updating.
 Scene summaries averaged about 270 characters (at most 366) against the 1,200-character cap. The input grows by
 about 23 tokens a turn: about 23,000 at 1,000 turns. A 128,000-token context is reached only past 5,000 turns. Of the
 production story jobs on record, none failed: 2 done, 9 superseded. **Accepted for 1.0 (owner, 2026-10-12):** a cap on the story's input comes after 1.0.
+*Mitigated in Phase 78 (`v0.8.0`, 2026-11-30, `PHASE-78.md`, migration `0047`):* chats with `>= 5` due scenes roll up each complete block of 5 scenes (40 turns) once into an immutable `arc` summary (`ARC_CHARS = 1800`) and feed `[arcs..., tail_scenes...]` into `story_prompt` under a hard `STORY_INPUT_CHARS = 24_000` ceiling (preserving the earliest origin arc, newest arcs, and all trailing scenes), keeping 1,000–5,000+ turn chats bounded.
 
 **K37 — A changed identity against canon is not flagged.** A story line that says someone is something other than the
 card or a lorebook entry says supersedes canon's statement from its turn, as a changed place does, without a listing in
@@ -641,6 +642,7 @@ put it in `<Story>` in front of the character it is kept from. On the real-model
 content; `gemma4` named the object a secret was about. With a character a secret is kept from in the scene the
 check is stricter (0.3, ADR 0042 amendment 3), which also keeps `<Story>` out of most scenes where such characters
 meet; a rewording below that can still pass. Strict mode applies the same check, nothing more.
+*Reduced in Phase 78 (`v0.8.0`, 2026-11-30, `PHASE-78.md`):* under `packet-v22` (and write-time arc/story rollups), `summaries.mask_leaks()` strips only the leaking sentence(s) with an iterative residual-leak re-check (`leaks(cleaned, secrets, present) == []`) instead of blacking out the entire `<Story>` section (while keeping full-summary holds for `unlisted` late secrets, single-sentence leaks, `narrator` mode, and `packet-v8`..`v21` replay). A subtle paraphrase below `LEAK_NEAR` (0.3) remains an accepted limitation.
 *Workaround:* turn off **장면 요약 만들기 / Scene summaries** in the panel's Settings tab (or `NMOS_SUMMARIES=0`).
 **K18 — Model changes re-process history.** Changing the LLM or embedding model or endpoint, or a
 release that changes the extraction generation (as 0.1.0-beta.8 did), re-derives all previously

@@ -527,7 +527,8 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
         g.story = summaries.packet_lines(conn, head, options.summarize_key, view["secrets"] if view else [], query,
                                          in_context, upto, known_at,
                                          scene.names(g.cast, r, aliases) if r is not None else frozenset(),
-                                         hidden_entries=g.hidden_entries if options.policy in LABEL_POLICIES else None)
+                                         hidden_entries=g.hidden_entries if options.policy in LABEL_POLICIES else None,
+                                         mask_sentences=v22)
         if v22:  # packet-v22 (K45): soft decay demotes stale scene summaries before hard fatigue
             g.story = soft_order_story_v22(g.story, streak_map, options.rest_after, g)
         elif rest:  # a scene summary is supportive and rests as the others do (a review); the story so far never rests

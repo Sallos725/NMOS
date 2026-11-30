@@ -123,8 +123,9 @@ def router(ctx: AppContext) -> APIRouter:
         now = [x for x in scene_now(view, cast) if x["said"]]
         threads = [th for th in view["threads"] if th["status"] == "open"]
         key = rt.get("active_summarizer")
-        told = summaries.current(conn, cid, head, key) if key else {"scenes": [], "story": None}
+        told = summaries.current(conn, cid, head, key) if key else {"scenes": [], "arcs": [], "story": None}
         scenes = [x["summary"] for x in told["scenes"] if x.get("summary")]
+        arcs = [x["summary"] for x in (told.get("arcs") or []) if x.get("summary")]
         d = {"conv": {"id": str(cid), "name": conv.get("host_chat_name"), "character": conv.get("host_character_name"),
                       "turns": last},
              "now": now,
@@ -134,6 +135,8 @@ def router(ctx: AppContext) -> APIRouter:
              "story": told.get("story"), "scenes": list(reversed(scenes)),
              "secrets": view["secrets"], "changes": notes.changes(view["facts"], secrets=True),
              "facts": len(view["facts"]), "attention": len(queue), "entities": entities}
+        if arcs:  # PHASE-78: omit when empty so legacy `< ARC_SIZE` snapshots stay byte-identical
+            d["arcs"] = list(reversed(arcs))
         for key in ("beliefs", "forgotten"):  # PHASE-66 part 5: extract-v21 only; absent, the screen is as before
             if view.get(key):
                 d[key] = view[key]

@@ -89,19 +89,27 @@ def work(conn: psycopg.Connection, conv: UUID, extractor: str | None, summarizer
         return {**none, "produced": {"facts": int(facts), "summaries": 0}}
     view = summaries.current(conn, conv, head, summarizer)
     written = [x["summary"] for x in view["scenes"] if x["summary"]]
-    made = sum(1 for x in written if x["text"]) + (1 if view["story_current"] and view["story"]["text"] else 0)
+    written_arcs = [a["summary"] for a in view.get("arcs") or [] if a["summary"]]
+    made = (
+        sum(1 for x in written if x["text"])
+        + sum(1 for a in written_arcs if a["text"])
+        + (1 if view["story_current"] and view["story"]["text"] else 0)
+    )
     keys = [x["window"].key for x in view["scenes"]]  # may be empty: a story job can still be pending
-    if written and len(written) == view["due"]:
-        keys.append(summaries.members_key([x["id"] for x in written]))  # the story of these scenes
-    # Any story job still to run counts as pending, whatever scenes it was queued for: the worker writes the last
-    # scene, queues the story and only then marks the scene job done, so a poll that read the scenes before and the
+    keys.extend(a["chunk"].key for a in view.get("arcs") or [])
+    if story_members := view.get("story_members"):
+        keys.append(summaries.members_key(story_members))  # the story of these arcs/scenes
+    elif written and len(written) == view["due"]:
+        keys.append(summaries.members_key([x["id"] for x in written]))
+    # Any arc/story job still to run counts as pending, whatever scenes it was queued for: the worker writes the last
+    # scene, queues the arc/story and only then marks the scene job done, so a poll that read the scenes before and the
     # jobs after would otherwise see neither (Copilot review of #186). A stale one is obsolete at once when it runs.
     jobs = conn.execute(
         "SELECT count(*) FILTER (WHERE status IN ('queued', 'running')) AS pending,"
         " count(*) FILTER (WHERE status = 'dead' AND payload->>'window_key' = ANY(%s)) AS failed FROM job"
         " WHERE conversation_id = %s AND kind = 'summarize' AND status IN ('queued', 'running', 'dead')"
         " AND payload->>'generation' = %s"
-        " AND (payload->>'window_key' = ANY(%s) OR (payload->>'level' = 'story' AND status <> 'dead'))",
+        " AND (payload->>'window_key' = ANY(%s) OR (payload->>'level' IN ('arc', 'story') AND status <> 'dead'))",
         (keys, conv, summarizer, keys)).fetchone()
     # scenes an earlier summarizer's summary serves until this one writes them (PHASE-57 A2)
     older = sum(1 for x in written if x["generation"] != summarizer)

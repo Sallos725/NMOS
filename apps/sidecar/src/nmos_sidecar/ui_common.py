@@ -129,6 +129,7 @@ T: dict[str, tuple[str, str]] = {  # key: (ko, en)
     "sm.behind": ("최신 장면은 아직 반영 안 됨", "the newest scenes are not in it yet"),
     "sm.story_covers": ("장면 {n}/{m}개", "scenes 1–{n} of {m}"), "sm.none": ("아직 요약할 장면이 없습니다 ({w}턴마다 한 장면, 뒤로 {l}턴이 더 지나면 요약).",
                                                       "No scene to summarize yet (one scene per {w} turns, summarized {l} turns later)."),
+    "sm.arcs": ("아크 요약 ({n}개)", "Arc summaries ({n})"),
     "sm.next": ("다음 장면 요약 (t{a}–{b}): t{at} 응답 후 자동 작성 ({n}턴 남음).",
                 "Next scene summary (t{a}–{b}): written after t{at} ({n} turns left)."),
     "sm.next_one": ("다음 장면 요약 (t{a}–{b}): t{at} 응답 후 자동 작성 (1턴 남음).",
