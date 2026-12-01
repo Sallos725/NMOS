@@ -17,8 +17,9 @@ from psycopg.errors import CheckViolation
 from psycopg.rows import dict_row
 
 from conftest import active_generation, make_client
-from nmos_sidecar import archive, summaries, views
+from nmos_sidecar import archive, extraction, summaries, views
 from nmos_sidecar.config import Settings
+from nmos_sidecar.facts import memory_view
 from nmos_sidecar.ids import uuid7
 from nmos_sidecar.worker import run_once
 from simchat import SimChat
@@ -508,3 +509,180 @@ def test_branch_and_archive_roundtrip_with_arcs(migrated, database_url_factory, 
         ).fetchall()
         assert len(arc_rows) == 3  # 2 from origin + 1 from branch
         assert all(r["level"] == "arc" for r in arc_rows)
+
+
+def test_claim_gates_summarize_behind_active_extract_per_conversation(migrated, db):
+    """claim() holds summarize jobs behind active extract jobs of the same conversation & generation,
+    never blocking other conversations, dead extracts, or extract-disabled workers."""
+    chat_a, chat_b = story_chat(14), story_chat(14)
+    with make_client(migrated, **ON) as c:
+        sync(c, chat_a)
+        sync(c, chat_b)
+        cid_a, cid_b = conv_id(c, chat_a), conv_id(c, chat_b)
+        ex_key = active_generation(db, "extract").key
+        sm_key = active_generation(db, "summarize").key
+
+        # Clear chat_b's extract jobs so only chat_b's summarize job remains; give chat_a's summarize higher priority
+        db.execute("UPDATE job SET status = 'done' WHERE conversation_id = %s AND kind = 'extract'", (cid_b,))
+        db.execute(
+            "UPDATE job SET priority = 1 WHERE conversation_id = %s AND kind = 'summarize'",
+            (cid_a,),
+        )
+        db.execute(
+            "UPDATE job SET priority = 50 WHERE conversation_id = %s AND kind = 'summarize'",
+            (cid_b,),
+        )
+        db.execute(
+            "UPDATE job SET priority = 100 WHERE conversation_id = %s AND kind = 'extract'",
+            (cid_a,),
+        )
+
+        handled = {"extract": ex_key, "summarize": sm_key}
+        # chat_b has no active extract -> its summarize (priority 50) is claimable ahead of chat_a's extract (100),
+        # while chat_a's summarize (priority 1) MUST wait behind chat_a's active extract!
+        first = extraction.claim(db, handled)
+        assert first is not None and first["kind"] == "summarize" and str(first["conversation_id"]) == cid_b
+        extraction.finish(db, first["id"], "done", first["locked_at"])
+
+        # Now only chat_a jobs remain: extract must be claimed even though chat_a's summarize has priority 1
+        second = extraction.claim(db, handled)
+        assert second is not None and second["kind"] == "extract" and str(second["conversation_id"]) == cid_a
+        extraction.finish(db, second["id"], "dead", second["locked_at"])
+
+        # Mark remaining chat_a extract jobs dead -> dead extracts must NOT block summarize
+        db.execute(
+            "UPDATE job SET status = 'dead' WHERE conversation_id = %s AND kind = 'extract' AND status = 'queued'",
+            (cid_a,),
+        )
+        third = extraction.claim(db, handled)
+        assert third is not None and third["kind"] == "summarize" and str(third["conversation_id"]) == cid_a
+        extraction.finish(db, third["id"], "done", third["locked_at"])
+
+    # When extract is not in handled (extract disabled), summarize is never gated even if extract jobs exist
+    chat_c = story_chat(14)
+    with make_client(migrated, **ON) as c:
+        sync(c, chat_c)
+        cid_c = conv_id(c, chat_c)
+        sm_key = active_generation(db, "summarize").key
+        claimed = extraction.claim(db, {"summarize": sm_key})
+        assert claimed is not None and claimed["kind"] == "summarize" and str(claimed["conversation_id"]) == cid_c
+
+
+def test_backfill_extract_then_summarize_runs_scenes_arcs_story_once(migrated, db):
+    """Under concurrent extract + summarize backfill with secrets, all extracts run before summarize,
+    yielding 0 duplicate scenes, 0 obsolete arcs, and exact minimal summary calls."""
+    from memeval import stub_extractor
+
+    chat = story_chat(44)  # 5 due scenes -> 1 arc + 1 story
+    chat.messages[10]["data"] = "Hana keeps a secret from Kaito: the ledger is forged."
+    chat.messages[30]["data"] = "Hana keeps a secret from Kaito: the key is under the floor."
+    with make_client(migrated, **ON, extract_backfill=100) as c:
+        sync(c, chat)
+        cid = conv_id(c, chat)
+        ex_gen = active_generation(db, "extract")
+        sm_gen = active_generation(db, "summarize")
+
+        def ex_handler(conn, job):
+            st = extraction.process_extract(conn, job, stub_extractor, ex_gen, 8)
+            if st == "done":
+                with conn.transaction():
+                    if not summaries.has_pending_extract(conn, job["conversation_id"], ex_gen.key,
+                                                         exclude_job_id=job["id"]):
+                        summaries.schedule_stale(conn, job["conversation_id"], sm_gen.key, priority=job["priority"])
+            return st
+
+        jobs = {
+            "extract": (ex_gen.key, ex_handler),
+            "summarize": (sm_gen.key, lambda conn, job: summaries.process(conn, job, stub, sm_gen)),
+        }
+        order: list[str] = []
+        with psycopg.connect(migrated, row_factory=dict_row, autocommit=True) as wconn:
+            for _ in range(200):
+                j = extraction.claim(wconn, {k: v[0] for k, v in jobs.items()})
+                if j is None:
+                    break
+                order.append(j["kind"])
+                st = jobs[j["kind"]][1](wconn, j)
+                extraction.finish(wconn, j["id"], st, j["locked_at"])
+
+        # Every extract ran before the first summarize
+        first_sum = order.index("summarize")
+        assert all(k == "extract" for k in order[:first_sum])
+        assert all(k == "summarize" for k in order[first_sum:])
+
+        # Exact minimal summary rows & jobs: 5 scenes + 1 arc + 1 story, 0 discarded, 0 obsolete!
+        counts = {
+            r["level"]: r["n"]
+            for r in db.execute(
+                "SELECT level, count(*) AS n FROM summary WHERE conversation_id = %s GROUP BY 1", (cid,)
+            ).fetchall()
+        }
+        assert counts == {"scene": 5, "arc": 1, "story": 1}
+        assert db.execute(
+            "SELECT count(*) AS n FROM summary WHERE conversation_id = %s AND discarded_at IS NOT NULL", (cid,)
+        ).fetchone()["n"] == 0
+        assert db.execute(
+            "SELECT count(*) AS n FROM job WHERE conversation_id = %s AND kind = 'summarize' AND status = 'obsolete'",
+            (cid,),
+        ).fetchone()["n"] == 0
+
+
+def test_schedule_arcs_defers_while_member_scene_jobs_queued_or_unlisted(migrated, db):
+    """When all 5 scenes of an arc are queued for rewrite (late secret), finishing scenes 1–4 must NOT
+    queue premature arc jobs; only after scene 5 finishes is exactly 1 arc job queued (0 obsolete)."""
+    from memeval import stub_extractor
+    from test_extraction import drain as drain_facts
+
+    chat = story_chat(44)  # 5 scenes -> 1 arc + 1 story
+    with make_client(migrated, **ON) as c:
+        sync(c, chat)
+        assert drain(migrated) == 7  # 5 scenes + 1 arc + 1 story
+        cid = conv_id(c, chat)
+        head = db.execute("SELECT head_commit_id FROM conversation WHERE id = %s", (cid,)).fetchone()["head_commit_id"]
+        sm_key = active_generation(db, "summarize").key
+
+        # Add a late secret on turn 44 (within NEAR of scene 4, and window_secrets covers all scenes after it?
+        # Place it on turn 2 via edit or turn 0? Put on turn 44 -> wait: window_secrets checks turn <= last_turn + NEAR.
+        # Add secret on turn 4 by editing turn 4's content via sync so all 5 scenes (last_turn >= 7) become unlisted!)
+        chat.messages[8]["data"] = "Hana keeps a secret from Kaito: the harbor chart is fake."
+        sync(c, chat)
+        drain_facts(migrated, stub_extractor)
+        head = db.execute("SELECT head_commit_id FROM conversation WHERE id = %s", (cid,)).fetchone()["head_commit_id"]
+        # Drain the edited scene 0 if re-queued, then check schedule_stale for scenes 1..4
+        secrets = memory_view(db, head, active_generation(db, "extract").key)["secrets"]
+        assert secrets, "expected secret extracted from edited turn 4"
+        queued_stale = summaries.schedule_stale(db, cid, sm_key, priority=summaries.BACKFILL_PRIORITY)
+        assert queued_stale >= 4
+
+        # Process scenes one by one while other scene jobs remain queued: NO premature arc job should be queued!
+        sm_gen = active_generation(db, "summarize")
+        arc_jobs_before_last = 0
+        with psycopg.connect(migrated, row_factory=dict_row, autocommit=True) as wconn:
+            while True:
+                rem = wconn.execute(
+                    "SELECT count(*) AS n FROM job WHERE conversation_id = %s AND kind = 'summarize'"
+                    " AND status = 'queued' AND payload->>'level' = 'scene'", (cid,)
+                ).fetchone()["n"]
+                if rem == 0:
+                    break
+                j = extraction.claim(wconn, {"summarize": sm_gen.key})
+                assert j is not None and j["payload"]["level"] == "scene"
+                st = summaries.process(wconn, j, stub, sm_gen)
+                extraction.finish(wconn, j["id"], st, j["locked_at"])
+                if rem > 1:
+                    arc_jobs_before_last += wconn.execute(
+                        "SELECT count(*) AS n FROM job WHERE conversation_id = %s AND kind = 'summarize'"
+                        " AND status = 'queued' AND payload->>'level' = 'arc'", (cid,)
+                    ).fetchone()["n"]
+
+        assert arc_jobs_before_last == 0
+        queued_arcs = db.execute(
+            "SELECT count(*) AS n FROM job WHERE conversation_id = %s AND kind = 'summarize'"
+            " AND status = 'queued' AND payload->>'level' = 'arc'", (cid,)
+        ).fetchone()["n"]
+        assert queued_arcs == 1
+        assert drain(migrated) == 2  # exactly 1 arc + 1 story
+        assert db.execute(
+            "SELECT count(*) AS n FROM job WHERE conversation_id = %s AND kind = 'summarize' AND status = 'obsolete'",
+            (cid,),
+        ).fetchone()["n"] == 0
