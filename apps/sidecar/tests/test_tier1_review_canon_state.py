@@ -132,10 +132,9 @@ def test_a_carried_secret_holds_the_summaries_until_they_are_written_again_and_t
         with psycopg.connect(migrated, row_factory=dict_row, autocommit=True) as conn:
             jobs = _jobs(conn, tgt)
             assert summaries.schedule_stale(conn, tgt, key) == 0  # nothing more: no loop
-        # the rewrite's jobs: four scenes, and a story after each (the scene ids change), three of which end obsolete
-        # without a call (the scenes changed again) and one is written
+        # the rewrite's jobs: four scenes, then a single story once all four scenes finish (0 premature obsolete stories)
         rewrite = [(j["level"], j["status"]) for j in jobs[5:]]
-        assert rewrite == [("scene", "done")] * 4 + [("story", "obsolete")] * 3 + [("story", "done")]
+        assert rewrite == [("scene", "done")] * 4 + [("story", "done")]
 
         after = _ask(c, tgt_sim)
         text = after["packet"]["text"]
