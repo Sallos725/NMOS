@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping
 from psycopg.types.json import Jsonb
 import psycopg
 
-from ..facts import LIVE, memory_view
+from ..facts import LIVE, memory_view, readonly_memory_view
 from ..ids import uuid7
 from ..ledger import find_conversation
 from ..packet import (
@@ -124,12 +124,13 @@ def retrieve(conn: psycopg.Connection, request: Any, options: RecallOptions) -> 
                 # gather inputs and share it with `coverage.read()` and `gather()` instead of reading 2-3x.
                 shared_view: dict[str, Any] | None = None
                 if options.summarize_key and options.extractor_key:
-                    shared_view = memory_view(
-                        conn, head, options.extractor_key, upto, None,
-                        getattr(request, "canon_manifest_id", None), False, options.canon_key, LIVE,
-                        told=options.policy in TOLD_POLICIES and options.facts_limit > 0,
-                        carried=carried,
-                    )
+                    with readonly_memory_view():
+                        shared_view = memory_view(
+                            conn, head, options.extractor_key, upto, None,
+                            getattr(request, "canon_manifest_id", None), False, options.canon_key, LIVE,
+                            told=options.policy in TOLD_POLICIES and options.facts_limit > 0,
+                            carried=carried,
+                        )
                 c = coverage.read(conn, conv.id, head, options.summarize_key,
                                   extractor_key=options.extractor_key,
                                   secrets=shared_view["secrets"] if shared_view is not None else None,

@@ -24,6 +24,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from typing import Any
 from xml.sax.saxutils import escape
 from uuid import UUID
@@ -988,46 +989,107 @@ _ORIG_HELD = held
 _ORIG_CURRENT = current
 
 
-def unnamed(text: str, names: list[str]) -> str:
+def unnamed(text: str, names: list[str] | tuple[str, ...]) -> str:
     for name in sorted({n for n in names if n}, key=len, reverse=True):
         text = text.replace(name, " ")
     return text
 
 
-def leak_score(secret: dict[str, Any], text: str) -> float:
-    """How much of a secret's content the text repeats, the names of its holders and of those it is kept from left out
-    of both: names and a scene's setting are shared with everything written about it."""
-    names = [*secret.get("holders", []), *secret.get("open", [])]
+def _unnamed_sorted(text: str, names: tuple[str, ...]) -> str:
+    for name in names:
+        text = text.replace(name, " ")
+    return text
+
+
+def _secret_names(secret: dict[str, Any]) -> tuple[str, ...]:
+    return tuple(sorted({n for n in (*secret.get("holders", []), *secret.get("open", [])) if n},
+                        key=len, reverse=True))
+
+
+@lru_cache(maxsize=4096)
+def _bare(text: str) -> str:
+    return "".join(norm(text).split())
+
+
+@lru_cache(maxsize=4096)
+def _secret_grams(body: str, names: tuple[str, ...]) -> frozenset[str]:
+    return frozenset(_grams(_unnamed_sorted(body, names)))
+
+
+def _score_prepared(secret: dict[str, Any], text: str, text_bare: list[str],
+                    text_grams: list[frozenset[str]],
+                    unnamed_cache: dict[tuple[str, ...], frozenset[str]]) -> float:
     parts = valueless(secret)
     if parts is not None:
-        # Its content is only an object ("교실", "검"): a text repeats the secret when it names the subject too, not
-        # when it names a common place or item; then the object said at all is the secret said (a short object has
-        # too few trigrams to score). A subject that is a name macro is not looked for.
         subject, obj = (_bare(x) for x in parts)
-        hay = _bare(text)
+        if not text_bare:
+            text_bare.append(_bare(text))
+        hay = text_bare[0]
         if subject and "{{" not in subject and subject not in hay:
             return 0.0
         if obj and obj in hay:
             return 1.0
-    return similarity(unnamed(content(secret), names), unnamed(text, names))
+    names = _secret_names(secret)
+    sec_grams = _secret_grams(content(secret), names)
+    if not names:
+        hit: tuple[str, ...] = ()
+    elif any(" " in n for n in names):
+        hit = names if any(n in text for n in names) else ()
+    else:
+        hit = tuple(n for n in names if n in text)
+    if not hit:
+        if not text_grams:
+            text_grams.append(frozenset(_grams(text)))
+        tg = text_grams[0]
+    else:
+        tg = unnamed_cache.get(hit)
+        if tg is None:
+            tg = frozenset(_grams(_unnamed_sorted(text, hit)))
+            unnamed_cache[hit] = tg
+    return _overlap(sec_grams, tg)
 
 
-def _bare(text: str) -> str:
-    return "".join(norm(text).split())
+def leak_score(secret: dict[str, Any], text: str) -> float:
+    """How much of a secret's content the text repeats, the names of its holders and of those it is kept from left out
+    of both: names and a scene's setting are shared with everything written about it."""
+    return _score_prepared(secret, text, [], [], {})
 
 
 def leaks(text: str, secrets: list[dict[str, Any]], present: frozenset[str] = frozenset()) -> list[dict[str, Any]]:
     """The secrets still kept from someone whose content the text repeats (PHASE-12 Q3). Checked when a summary is read:
     a secret extracted after the summary was written counts too. With a character it is kept from among `present`
     (the scene's names, normalized) the bar is LEAK_NEAR, low enough to catch a secret said in other words."""
+    if not text or not secrets:
+        return []
     out = []
+    text_bare: list[str] = []
+    text_grams: list[frozenset[str]] = []
+    unnamed_cache: dict[tuple[str, ...], frozenset[str]] = {}
     for s in secrets:
-        if not s.get("open") or not text:
+        if not s.get("open"):
             continue
         bar = LEAK_NEAR if any(norm(n) in present for n in s["open"]) else LEAK_MIN
-        if leak_score(s, text) >= bar:
+        if _score_prepared(s, text, text_bare, text_grams, unnamed_cache) >= bar:
             out.append(s)
     return out
+
+
+def leak_margin(text: str | None, secrets: list[dict[str, Any]], present: frozenset[str] = frozenset()) -> float:
+    """Largest share of `leaks`'s threshold reached by any open secret against `text` (shared pre-grammed scan)."""
+    if not text or not secrets:
+        return 0.0
+    best = 0.0
+    text_bare: list[str] = []
+    text_grams: list[frozenset[str]] = []
+    unnamed_cache: dict[tuple[str, ...], frozenset[str]] = {}
+    for s in secrets:
+        if not s.get("open"):
+            continue
+        bar = LEAK_NEAR if any(norm(n) in present for n in s["open"]) else LEAK_MIN
+        ratio = _score_prepared(s, text, text_bare, text_grams, unnamed_cache) / bar
+        if ratio > best:
+            best = ratio
+    return best
 
 
 _SENT_SPLIT = re.compile(
@@ -1046,6 +1108,72 @@ def split_sentences(text: str) -> list[str]:
     return [s.strip() for s in _SENT_SPLIT.split(text.strip()) if s.strip()]
 
 
+def _prepare_secrets(secrets: list[dict[str, Any]], present: frozenset[str]) -> list[tuple[dict[str, Any], float,
+                                                                                         tuple[str, str] | None,
+                                                                                         tuple[str, ...], bool,
+                                                                                         frozenset[str]]]:
+    prepared = []
+    for s in secrets:
+        if not s.get("open"):
+            continue
+        bar = LEAK_NEAR if any(norm(n) in present for n in s["open"]) else LEAK_MIN
+        parts = valueless(s)
+        parts_bare = (_bare(parts[0]), _bare(parts[1])) if parts is not None else None
+        names = _secret_names(s)
+        has_space = any(" " in n for n in names)
+        sec_grams = _secret_grams(content(s), names)
+        prepared.append((s, bar, parts_bare, names, has_space, sec_grams))
+    return prepared
+
+
+def _score_compiled(parts_bare: tuple[str, str] | None, names: tuple[str, ...], has_space: bool,
+                    sec_grams: frozenset[str], text: str, text_bare: list[str],
+                    text_grams: list[frozenset[str]],
+                    unnamed_cache: dict[tuple[str, ...], frozenset[str]]) -> float:
+    if parts_bare is not None:
+        subject, obj = parts_bare
+        if not text_bare:
+            text_bare.append(_bare(text))
+        hay = text_bare[0]
+        if subject and "{{" not in subject and subject not in hay:
+            return 0.0
+        if obj and obj in hay:
+            return 1.0
+    if not names:
+        hit: tuple[str, ...] = ()
+    elif has_space:
+        hit = names if any(n in text for n in names) else ()
+    else:
+        hit = tuple(n for n in names if n in text)
+    if not hit:
+        if not text_grams:
+            text_grams.append(frozenset(_grams(text)))
+        tg = text_grams[0]
+    else:
+        tg = unnamed_cache.get(hit)
+        if tg is None:
+            tg = frozenset(_grams(_unnamed_sorted(text, hit)))
+            unnamed_cache[hit] = tg
+    return _overlap(sec_grams, tg)
+
+
+def _leaks_compiled(text: str, prepared: list[tuple[dict[str, Any], float, tuple[str, str] | None,
+                                                    tuple[str, ...], bool, frozenset[str]]]) -> list[dict[str, Any]]:
+    if not text or not prepared:
+        return []
+    out = []
+    text_bare: list[str] = []
+    text_grams: list[frozenset[str]] = []
+    unnamed_cache: dict[tuple[str, ...], frozenset[str]] = {}
+    for s, bar, parts_bare, names, has_space, sec_grams in prepared:
+        if _score_compiled(parts_bare, names, has_space, sec_grams, text, text_bare, text_grams, unnamed_cache) >= bar:
+            out.append(s)
+    return out
+
+
+_ORIG_LEAKS = leaks
+
+
 def mask_leaks(
     text: str,
     secrets: list[dict[str, Any]],
@@ -1058,21 +1186,48 @@ def mask_leaks(
     """
     if not text or not secrets:
         return text, []
-    whole = leaks(text, secrets, present)
+    if leaks is not _ORIG_LEAKS:
+        whole = leaks(text, secrets, present)
+        if not whole:
+            return text, []
+        sents = split_sentences(text)
+        if len(sents) <= 1:
+            return "", whole
+        kept = [s for s in sents if not leaks(s, secrets, present)]
+        while kept:
+            cleaned = " ".join(kept)
+            still = leaks(cleaned, secrets, present)
+            if not still:
+                return cleaned, whole
+            worst_idx = max(
+                range(len(kept)),
+                key=lambda i: max(leak_score(sec, kept[i]) for sec in still),
+            )
+            kept.pop(worst_idx)
+        return "", whole
+    prepared = _prepare_secrets(secrets, present)
+    if not prepared:
+        return text, []
+    whole = _leaks_compiled(text, prepared)
     if not whole:
         return text, []
     sents = split_sentences(text)
     if len(sents) <= 1:
         return "", whole
-    kept = [s for s in sents if not leaks(s, secrets, present)]
+    kept = [s for s in sents if not _leaks_compiled(s, prepared)]
     while kept:
         cleaned = " ".join(kept)
-        still = leaks(cleaned, secrets, present)
+        still = _leaks_compiled(cleaned, prepared)
         if not still:
             return cleaned, whole
+        still_ids = {id(sec) for sec in still}
+        still_prep = [p for p in prepared if id(p[0]) in still_ids]
         worst_idx = max(
             range(len(kept)),
-            key=lambda i: max(leak_score(sec, kept[i]) for sec in still),
+            key=lambda i: max(
+                _score_compiled(pb, nm, hs, sg, kept[i], [], [], {})
+                for _, _, pb, nm, hs, sg in still_prep
+            ),
         )
         kept.pop(worst_idx)
     return "", whole
