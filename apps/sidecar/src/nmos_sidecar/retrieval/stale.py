@@ -32,17 +32,50 @@ def replaced_values(facts: list[dict[str, Any]]) -> list[tuple[int, tuple[str, .
     return out
 
 
+def _prepare_replaced(replaced: list[tuple[int, tuple[str, ...], tuple[str, ...]]],
+                      names_req: spans.PreparedRequest) -> list[tuple[int, tuple[spans.PreparedText, ...],
+                                                                      tuple[spans.PreparedText, ...],
+                                                                      spans.PreparedRequest]]:
+    return [
+        (
+            cur_turn,
+            tuple(spans.prepare_text(t) for t in old),
+            tuple(spans.prepare_text(t) for t in now),
+            spans.merge_requests(spans.prepare_request(now), names_req),
+        )
+        for cur_turn, old, now in replaced
+    ]
+
+
+def _states_replaced_prepared(reply: spans.PreparedText, turn: int,
+                              prepared: list[tuple[int, tuple[spans.PreparedText, ...],
+                                                   tuple[spans.PreparedText, ...], spans.PreparedRequest]],
+                              ignore_now: bool = False) -> bool:
+    for cur_turn, old_p, now_p, old_req in prepared:
+        if turn >= cur_turn or (not ignore_now and any(spans.reuse_prepared(t, reply) >= REPEATS for t in now_p)):
+            continue
+        if any(spans.reuse_prepared(t, reply, old_req) >= REPEATS for t in old_p):
+            return True
+    return False
+
+
 def states_replaced(text: str, turn: int | None, replaced: list[tuple[int, tuple[str, ...], tuple[str, ...]]],
                     names: tuple[str, ...] = (), ignore_now: bool = False) -> bool:
     """An excerpt from before a fact's current version that repeats what that version replaced and not what it says
     now, by the measure that drops an excerpt restating a withheld line (`spans.reuse`, PHASE-31 Q1). Spans of the
     current value and of characters' names are not the old value's."""
-    if turn is None:
+    if turn is None or not replaced:
         return False
+    reply = spans.prepare_text(text)
+    if not reply.squashed:
+        return False
+    names_req = spans.prepare_request(names)
     for cur_turn, old, now in replaced:
-        if turn >= cur_turn or (not ignore_now and any(spans.reuse(t, text) >= REPEATS for t in now)):
+        if turn >= cur_turn or (not ignore_now and any(spans.reuse_prepared(spans.prepare_text(t), reply) >= REPEATS
+                                                       for t in now)):
             continue
-        if any(spans.reuse(t, text, (*now, *names)) >= REPEATS for t in old):
+        old_req = spans.merge_requests(spans.prepare_request(now), names_req)
+        if any(spans.reuse_prepared(spans.prepare_text(t), reply, old_req) >= REPEATS for t in old):
             return True
     return False
 
@@ -130,9 +163,22 @@ def states_marked(text: str, turn: int | None, marks: list[tuple[int, set[str], 
                   ignore_now: bool = False) -> bool:
     """An excerpt from before a fact's current version that holds a mark of what that version replaced and none of the
     current version's (PHASE-31 Q1, amended). `ignore_now`: whether it holds an old mark at all."""
-    if turn is None:
+    if turn is None or not marks:
         return False
-    return any(turn < cur_turn and _has(text, old_q, old_w) and (ignore_now or not _has(text, now_q, now_w))
+    flat = _flat(text)
+    text_words: tuple[str, ...] | None = None
+
+    def has(quoted: set[str], words: set[str]) -> bool:
+        nonlocal text_words
+        if quoted and any(q in flat for q in quoted):
+            return True
+        if not words:
+            return False
+        if text_words is None:
+            text_words = tuple(re.findall(r"\w+", text.casefold()))
+        return any(t.startswith(w) for t in text_words for w in words)
+
+    return any(turn < cur_turn and has(old_q, old_w) and (ignore_now or not has(now_q, now_w))
                for cur_turn, old_q, old_w, now_q, now_w in marks)
 
 
@@ -199,19 +245,41 @@ def _replaced_judge(view: dict[str, Any], selected: list[dict[str, Any]], query:
                            bool(WHERE.search(query)), bool(CALLED.search(query)))
     if not replaced and not marks:
         return None
+    people_req = spans.prepare_request(people)
     if options.policy in V21_POLICIES:  # packet-v21: a replaced value counts only in an excerpt about its subject
         aliases = _aliases(r, query, previous_ai, options, view, names_of) if r is not None else None
         judged = [f for f in selected if not asks_about_old(f, query, flat_names)]
-        by_subject = [(rv, subject_names(f, r, aliases)) for f in judged if (rv := replaced_values([f]))]
+        by_subject = [(_prepare_replaced(rv, people_req), names)
+                      for f in judged if (rv := replaced_values([f])) and (names := subject_names(f, r, aliases))]
 
         def stale_v21(text: str, turn: int | None, ignore_now: bool = False) -> bool:
-            flat = " ".join(text.casefold().split())
-            return (any(states_replaced(text, turn, rv, people, ignore_now) and any(n in flat for n in names)
-                        for rv, names in by_subject)
-                    or states_marked(text, turn, marks, ignore_now))
+            if turn is None:
+                return False
+            if by_subject:
+                flat = " ".join(text.casefold().split())
+                reply: spans.PreparedText | None = None
+                for prep, names in by_subject:
+                    if not any(turn < cur_turn for cur_turn, _, _, _ in prep):
+                        continue
+                    if not any(n in flat for n in names):
+                        continue
+                    if reply is None:
+                        reply = spans.prepare_text(text)
+                        if not reply.squashed:
+                            break
+                    if _states_replaced_prepared(reply, turn, prep, ignore_now):
+                        return True
+            return states_marked(text, turn, marks, ignore_now)
         return stale_v21
 
+    prepared = _prepare_replaced(replaced, people_req)
+
     def stale(text: str, turn: int | None, ignore_now: bool = False) -> bool:
-        return (states_replaced(text, turn, replaced, people, ignore_now)
-                or states_marked(text, turn, marks, ignore_now))
+        if turn is None:
+            return False
+        if prepared and any(turn < cur_turn for cur_turn, _, _, _ in prepared):
+            reply = spans.prepare_text(text)
+            if reply.squashed and _states_replaced_prepared(reply, turn, prepared, ignore_now):
+                return True
+        return states_marked(text, turn, marks, ignore_now)
     return stale

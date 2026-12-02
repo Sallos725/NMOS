@@ -100,9 +100,12 @@ def feeling_inline(f: dict[str, Any]) -> str:
 def present_leaks(text: str | None, secrets: list[dict[str, Any]] | None,
                   present: frozenset[str]) -> list[dict[str, Any]]:
     """The secrets `text` repeats (`summaries.leaks`) that are kept from someone in the scene (`present`, normalized)."""
-    if not text or not secrets:
+    if not text or not secrets or not present:
         return []
-    return [s for s in summaries.leaks(text, secrets, present) if any(norm(n) in present for n in s.get("open") or ())]
+    open_present = [s for s in secrets if any(norm(n) in present for n in s.get("open") or ())]
+    if not open_present:
+        return []
+    return summaries.leaks(text, open_present, present)
 
 
 def slot_key(f: Mapping[str, Any]) -> tuple | None:
@@ -300,11 +303,7 @@ CUT_RISK = 0.5  # packet-v21: a form this share of a secret's bar or more may cr
 
 def _leak_margin(text: str | None, secrets: list[dict[str, Any]], present: frozenset[str]) -> float:
     """How close `text` comes to repeating a secret, as the largest share of its `summaries.leaks` bar."""
-    if not text:
-        return 0.0
-    return max((summaries.leak_score(s, text) / (summaries.LEAK_NEAR if any(norm(n) in present for n in s["open"])
-                                                 else summaries.LEAK_MIN)
-                for s in secrets if s.get("open")), default=0.0)
+    return summaries.leak_margin(text, secrets, present)
 
 
 def gate_excerpts_v21(g: Gathered, secrets: list[dict[str, Any]], present: frozenset[str], gated: Collection[str],

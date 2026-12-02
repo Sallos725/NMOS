@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections import OrderedDict
+from contextlib import contextmanager
 import hashlib
 import json
 import re
@@ -834,6 +835,20 @@ def clear_memory_view_cache() -> None:
         _MEMORY_VIEW_CACHE.clear()
 
 
+_READONLY_VIEW = threading.local()
+
+
+@contextmanager
+def readonly_memory_view():
+    """Skip `_clone_view` on cache hits/stores for callers that strictly never mutate the returned `memory_view`."""
+    depth = getattr(_READONLY_VIEW, "depth", 0)
+    _READONLY_VIEW.depth = depth + 1
+    try:
+        yield
+    finally:
+        _READONLY_VIEW.depth = depth
+
+
 def _clone_view(v: Any) -> Any:
     """Fast recursive clone of mutable containers in a `memory_view` result, sharing immutables & `Resolution`."""
     t = type(v)
@@ -998,7 +1013,7 @@ def memory_view(conn: psycopg.Connection, head: UUID, extractor_key: str | None,
                 if cached is not None:
                     _MEMORY_VIEW_CACHE.move_to_end(cache_key)
             if cached is not None:
-                return _clone_view(cached)
+                return cached if getattr(_READONLY_VIEW, "depth", 0) > 0 else _clone_view(cached)
             can_store = bool(wm["clean_snap"])
     served = served_assertions(conn, head, extractor_key, upto, known_at, open_turn=include_open_turn)
     # PHASE-66: extract-v21's own predicates on its own rows; its beliefs and forgettings as kinds of their own
@@ -1273,7 +1288,7 @@ def memory_view(conn: psycopg.Connection, head: UUID, extractor_key: str | None,
                 _MEMORY_VIEW_CACHE.move_to_end(cache_key)
                 while len(_MEMORY_VIEW_CACHE) > _MEMORY_VIEW_MAX:
                     _MEMORY_VIEW_CACHE.popitem(last=False)
-        return _clone_view(view)
+        return view if getattr(_READONLY_VIEW, "depth", 0) > 0 else _clone_view(view)
     return view
 
 

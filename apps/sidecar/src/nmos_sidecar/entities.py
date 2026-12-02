@@ -92,8 +92,17 @@ _NS = UUID("6c0c7e55-2f8e-4d0a-9d3b-5a4e1f0b7c21")  # NMOS entity namespace (arb
 Node = tuple[str, str]  # (type, normalized name)
 
 
+@lru_cache(maxsize=8192)
+def _norm_str(name: str) -> str:
+    return " ".join(name.casefold().split())
+
+
 def norm(name: str | None) -> str:
-    return " ".join(str(name or "").casefold().split())
+    if name is None:
+        return ""
+    if type(name) is str:
+        return _norm_str(name)
+    return " ".join(str(name).casefold().split())
 
 
 @lru_cache(maxsize=256)

@@ -22,6 +22,7 @@ from ..facts import (
     WHY,
     WHY_V22,
     memory_view,
+    readonly_memory_view,
     relevant_facts,
     thread_entry,
 )
@@ -308,10 +309,11 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
     selected: list[dict[str, Any]] = []  # the facts offered (facts, <Cast>), for packet-v12's replaced values
     if options.facts_limit > 0 or options.threads_limit > 0:
         if view is None:
-            view = memory_view(conn, head, options.extractor_key, upto, known_at, canon_manifest, canon_exact,
-                               options.canon_key, canon_facts,
-                               told=options.policy in TOLD_POLICIES and options.facts_limit > 0,  # PHASE-60 S8
-                               carried=carried)
+            with readonly_memory_view():
+                view = memory_view(conn, head, options.extractor_key, upto, known_at, canon_manifest, canon_exact,
+                                   options.canon_key, canon_facts,
+                                   told=options.policy in TOLD_POLICIES and options.facts_limit > 0,  # PHASE-60 S8
+                                   carried=carried)
         g.canon_names, g.canon_facts = view.get("canon_names"), view.get("canon_facts_manifest")
         r = view["resolution"]
         persona = r.persona_names if r else frozenset()
@@ -513,8 +515,9 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
         g.note += coverage_note(coverage_info.get("recorded_through_turn"), coverage_info.get("latest_replied_turn"))
     if options.policy in STORY_POLICIES and options.summarize_key and not options.narrator:  # ADR 0043, PHASE-12 Q3
         if view is None and options.extractor_key:  # facts and threads off: the secrets still decide what may be told
-            view = memory_view(conn, head, options.extractor_key, upto, known_at, canon_manifest, canon_exact,
-                               options.canon_key, canon_facts, carried=carried)
+            with readonly_memory_view():
+                view = memory_view(conn, head, options.extractor_key, upto, known_at, canon_manifest, canon_exact,
+                                   options.canon_key, canon_facts, carried=carried)
             g.canon_names, g.canon_facts = view.get("canon_names"), view.get("canon_facts_manifest")
         r = view["resolution"] if view else None
         aliases = _aliases(r, query, previous_ai, options, view, names_of) if view else None
@@ -828,8 +831,9 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
     keyword_only = {str(c["id"]) for c in g.candidates if _keyword_only(c, options)} | g.quote_only
     if keyword_only and any(e.revision_id in keyword_only for e in g.ranked) and options.extractor_key:
         if view is None:
-            view = memory_view(conn, head, options.extractor_key, upto, known_at, canon_manifest, canon_exact,
-                               options.canon_key, canon_facts, carried=carried)
+            with readonly_memory_view():
+                view = memory_view(conn, head, options.extractor_key, upto, known_at, canon_manifest, canon_exact,
+                                   options.canon_key, canon_facts, carried=carried)
         r = view["resolution"]
         aliases = _aliases(r, query, previous_ai, options, view, names_of)
         cast = g.cast
@@ -850,8 +854,9 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
         g.ranked = kept
     if v21 and (g.ranked or g.state) and options.extractor_key:
         if view is None:
-            view = memory_view(conn, head, options.extractor_key, upto, known_at, canon_manifest, canon_exact,
-                               options.canon_key, canon_facts, carried=carried)
+            with readonly_memory_view():
+                view = memory_view(conn, head, options.extractor_key, upto, known_at, canon_manifest, canon_exact,
+                                   options.canon_key, canon_facts, carried=carried)
         if view["secrets"]:
             r = view["resolution"]
             aliases = _aliases(r, query, previous_ai, options, view, names_of)
@@ -868,8 +873,9 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
                                   list(dict.fromkeys(e.revision_id for e in g.ranked)), upto, cut)
         if clocks and options.extractor_key:
             if view is None:
-                view = memory_view(conn, head, options.extractor_key, upto, known_at, canon_manifest, canon_exact,
-                                   options.canon_key, canon_facts, carried=carried)
+                with readonly_memory_view():
+                    view = memory_view(conn, head, options.extractor_key, upto, known_at, canon_manifest, canon_exact,
+                                       options.canon_key, canon_facts, carried=carried)
             # A clock is additional text from the source. Conservatively withhold any known secret overlap,
             # including a fabricated parser value, regardless of which characters are in this scene.
             protected = frozenset(norm(n) for secret in view["secrets"] for n in secret.get("open", ()))
