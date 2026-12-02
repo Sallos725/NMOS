@@ -240,6 +240,7 @@ class Gathered:
     timings: dict[str, float] = field(default_factory=dict)
     lexical_note: str = "off"
     keyword_note: str = "off"  # the keyword route (ADR 0052): "on", "none", "too_broad", "timeout" or "off"
+    rerank_note: str = "off"  # reranker outcome: "on", "http_NNN", "timeout", "busy", "error", "skipped_budget", "off"
     keyword_withheld: int = 0  # excerpts only the keyword route found, left out for repeating a secret (ADR 0052)
     quote_only: set[str] = dataclasses.field(default_factory=set)  # messages only the quote route found (ADR 0067)
     named: set[str] = dataclasses.field(default_factory=set)  # assertions the question names: required (PHASE-34 Q1)

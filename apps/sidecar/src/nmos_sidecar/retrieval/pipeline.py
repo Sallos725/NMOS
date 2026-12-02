@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 import dataclasses
+import re
 import time
 
 from collections.abc import Iterable, Mapping
@@ -150,6 +151,7 @@ from .epistemic import belief_lines, carried_story, forgot_lines, regression_lin
 from .graph import expand_two_hop
 
 EXCERPT_RERANK_SLICE = 18  # packet-v22: excerpt quota when sharing MAX_CANDIDATES with supportive facts
+_HAS_WORD = re.compile(r"\w")  # punctuation-only queries ("...", "?!?") carry no search terms
 
 
 def _rerankable_fact_indices(lines: list[Line], g: Gathered) -> list[int]:
@@ -244,7 +246,8 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
     if options.policy in SEM_QUERY_POLICIES:
         g.sem_query = (sem_query_for(query, previous_ai, options.policy) if v22 else sem_query(query, previous_ai)) \
             if recorded_sem_query is LIVE else recorded_sem_query
-    if query.strip():
+    has_query = bool(_HAS_WORD.search(query))
+    if has_query:
         if options.embedder is not None:  # asked for first, answered while the reads below run (ADR 0061)
             text = options.query_prefix + (g.sem_query if g.sem_query is not None else query)
             # A live request takes the embedding its sync asked for (item 7); a replay compiles from its own reads.
@@ -576,7 +579,7 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
     if known_at is None and options.reranker is not None:
         t0 = time.perf_counter()
         fact_idxs = _rerankable_fact_indices(g.facts, g) if v22 else []
-        should_rerank = bool(query.strip()) and (bool(eligible) or len(fact_idxs) >= 2)
+        should_rerank = has_query and (bool(eligible) or len(fact_idxs) >= 2)
         if should_rerank:
             # Phase 73 W0-2: clamp rerank timeout to remaining client budget (with 150 ms reserve for packet compile
             # + trace write) so a slow reranker fails open to fused order instead of tripping the plugin deadline.
@@ -586,9 +589,11 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
                 rem_ms = (deadline_at - t0) * 1000.0 - 150.0
                 if rem_ms < 50.0:
                     skip_rerank = True
+                    g.rerank_note = "skipped_budget"
                 else:
                     rerank_timeout_s = min(options.reranker.timeout_ms, rem_ms) / 1000.0
             if not skip_rerank:
+                rerank.clear_last_outcome()
                 if v22:
                     # packet-v22 (PHASE-76): single-RTT unified cross-type rerank combining anchor-aligned excerpts
                     # and ordinary supportive facts/claims within MAX_CANDIDATES (30).
@@ -630,6 +635,8 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
                         it = iter(eligible)
                         g.candidates = [c if c["host_logical_id"] in in_context else next(it) for c in g.candidates]
                         g.rerank_used = True
+                out = rerank.last_outcome()
+                g.rerank_note = out["mode"] if out else ("on" if g.rerank_used else "error")
         g.timings["rerank"] = round((time.perf_counter() - t0) * 1000, 2)
     elif rerank_scores or (v22 and rerank_item_scores):
         # Replay (ADR 0084 item 5 / PHASE-76): never calls a reranker; reapplies recorded scores offline.
@@ -742,7 +749,7 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
         g.ranked.append(item)
     asks_words = (quotes.asks_for_words(query, v22=True) if v22
                   else (quotes.asks_for_words(query, v21=True) if v21 else quotes.asks_for_words(query)))
-    if options.policy in QUOTE_POLICIES and query.strip() and asks_words:
+    if options.policy in QUOTE_POLICIES and has_query and asks_words:
         # The forensic path (PHASE-33, ADR 0067): the words said, from the messages recall found and the turns a turn
         # number names; placed before the excerpts, never cut. The filters below apply to them as to any excerpt.
         t0 = time.perf_counter()
