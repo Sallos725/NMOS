@@ -165,6 +165,24 @@ def parse_scores(body: Any, expected: int) -> list[float] | None:
 _HTTP_LIMITS = httpx.Limits(max_connections=10, max_keepalive_connections=6, keepalive_expiry=60.0)
 _CLIENT_LOCK = threading.Lock()
 _HTTP_CLIENT: httpx.Client | None = None
+_LAST_OUTCOME = threading.local()
+
+
+def last_outcome() -> dict[str, Any] | None:
+    """Thread-local outcome of the most recent `score()` call on this thread (`mode`, optional `status`)."""
+    val = getattr(_LAST_OUTCOME, "value", None)
+    return dict(val) if isinstance(val, dict) else None
+
+
+def clear_last_outcome() -> None:
+    _LAST_OUTCOME.value = None
+
+
+def _set_outcome(mode: str, status: int | None = None) -> None:
+    out: dict[str, Any] = {"mode": mode}
+    if status is not None:
+        out["status"] = status
+    _LAST_OUTCOME.value = out
 
 
 def _http_client() -> httpx.Client:
@@ -241,6 +259,7 @@ def score(
     try:
         return _score(reranker, query, documents, timeout_s, client)
     except Exception as exc:  # noqa: BLE001  (fail open: the reranker may never fail a request)
+        _set_outcome("error")
         log.debug("rerank status=error error=%s", type(exc).__name__)
         return None
 
@@ -252,11 +271,15 @@ def _score(
     timeout_s: float | None,
     client: httpx.Client | None,
 ) -> list[float] | None:
+    clear_last_outcome()
     if reranker.format not in FORMATS or not reranker.url.strip() or not reranker.model.strip():
+        _set_outcome("invalid_config")
         return None
     if not documents:
+        _set_outcome("empty")
         return []
     if len(documents) > MAX_CANDIDATES:
+        _set_outcome("too_many_docs")
         return None
 
     effective_timeout = reranker.timeout_ms / 1000.0 if timeout_s is None else timeout_s
@@ -266,14 +289,16 @@ def _score(
         or not math.isfinite(effective_timeout)
         or effective_timeout <= 0
     ):
+        _set_outcome("invalid_timeout")
         return None
 
     docs = [doc[:MAX_DOC_CHARS] for doc in documents]
+    # Omit `top_n` so all standard `/rerank` providers (Voyage AI, Cohere, Jina, TEI, vLLM) score all `docs`:
+    # Voyage AI rejects `top_n` with HTTP 400, while Cohere/Jina/TEI default to returning all documents.
     payload: dict[str, Any] = {
         "model": reranker.model,
         "query": query,
         "documents": docs,
-        "top_n": len(docs),
     }
     headers = _headers(reranker.api_key)
     started = time.monotonic()
@@ -283,24 +308,29 @@ def _score(
     try:
         res = _bounded(lambda: _post(url, payload, headers, timeout, client), timeout)
     except _PoolBusy:
+        _set_outcome("busy")
         log.debug("rerank status=busy ms=%d", round((time.monotonic() - started) * 1000))
         return None
     except (TimeoutError, httpx.TimeoutException):
+        _set_outcome("timeout")
         log.debug("rerank status=timeout ms=%d", round((time.monotonic() - started) * 1000))
         return None
     except Exception:
+        _set_outcome("error")
         log.debug("rerank status=error ms=%d", round((time.monotonic() - started) * 1000))
         return None
 
     elapsed_ms = round((time.monotonic() - started) * 1000)
     if not (200 <= res.status_code < 300):
-        log.debug("rerank status=%d ms=%d", res.status_code, elapsed_ms)
+        _set_outcome(f"http_{res.status_code}", res.status_code)
+        log.warning("rerank status=%d ms=%d", res.status_code, elapsed_ms)
         return None
 
     try:
         scores = parse_scores(res.json(), len(docs))
     except Exception:
         scores = None
+    _set_outcome("on" if scores is not None else "bad_response", res.status_code)
     log.debug("rerank status=%d ms=%d", res.status_code, elapsed_ms)
     return scores
 

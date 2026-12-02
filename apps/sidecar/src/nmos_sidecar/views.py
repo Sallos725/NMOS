@@ -2581,6 +2581,9 @@ def explore(d: dict[str, Any], lang: str, *, embed: bool = True, interactive: bo
             f'{"".join(sec_html)}{foot}</div>')
 
 
+ATTENTION_QUEUE_CAP = 100
+
+
 def attention(d: dict[str, Any], lang: str, *, embed: bool = True, interactive: bool | None = None) -> str:
     """PHASE-69 S2: Dedicated 3-section Attention & Repairs triage screen (zero tables, full Phase 57 bulk support)."""
     show_edits = embed if interactive is None else interactive
@@ -2588,7 +2591,8 @@ def attention(d: dict[str, Any], lang: str, *, embed: bool = True, interactive: 
     cid = conv["id"]
 
     # 1. Needs attention queue (cards wrapping inspector._attention rows, preserving span.rq bulk & span.rp repair)
-    queue = d.get("queue") or []
+    all_queue = d.get("queue") or []
+    queue = all_queue[:ATTENTION_QUEUE_CAP]
     attn_cards = []
     for issue_html, text_html, turn_html, acts_html in queue:
         rqs = "".join(_RQ_MARK.findall(acts_html)) if show_edits else ""
@@ -2604,12 +2608,15 @@ def attention(d: dict[str, Any], lang: str, *, embed: bool = True, interactive: 
             + f'</div><div class="v-card-main">{text_html}</div>'
             + (f'<div class="v-card-acts">{rps}</div>' if rps else "") + "</div>"
         )
-    attn_body = (f'<div class="v-exp-list">{"".join(attn_cards)}</div>' if attn_cards
+    attn_trunc = (f'<span class="v-tag k-warn v-trunc">{len(queue)}/{len(all_queue)}</span>'
+                  if len(all_queue) > len(queue) else "")
+    attn_body = (f'{attn_trunc}<div class="v-exp-list">{"".join(attn_cards)}</div>' if attn_cards
                  else f'<div class="v-empty">{_v(t(lang, "at_clear"))}</div>')
 
     # 2. Conflicts
     owned = d.get("owned_facts") or {}
-    conflicts = (d.get("conflicts") or [])[:100]
+    all_conflicts = d.get("conflicts") or []
+    conflicts = all_conflicts[:100]
     conflict_cards = []
     for c in conflicts:
         ckind = str(c.get("kind") or "disputed")
@@ -2687,8 +2694,8 @@ def attention(d: dict[str, Any], lang: str, *, embed: bool = True, interactive: 
         + f'<p class="v-note">{_v(_it(lang, "or.note"))}</p>'
     )
 
-    body = (section("s-attention", lang, attn_body, len(queue))
-            + section("s-conflicts", lang, conflicts_body, len(conflicts))
+    body = (section("s-attention", lang, attn_body, len(all_queue))
+            + section("s-conflicts", lang, conflicts_body, len(all_conflicts))
             + section("s-repairs", lang, repairs_body, len(repairs_list)))
     cap = " · ".join(str(x) for x in (conv.get("name"),
                                      f"t{conv['turns']}" if conv.get("turns") is not None else None) if x)

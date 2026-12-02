@@ -73,8 +73,8 @@ def test_results_answer_returns_scores_in_input_order():
         "model": "rerank-v1",
         "query": "편지가 어디 있지?",
         "documents": docs,
-        "top_n": 3,
     }
+    assert "top_n" not in payload
 
 
 def test_data_answer_returns_scores_in_input_order():

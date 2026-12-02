@@ -415,7 +415,7 @@ def test_rerank(
         }
     target = rerank.endpoint(clean_url)
     docs = ["Hana hid the silver key in the lighthouse.", "The rain stopped at noon."]
-    payload = {"model": clean_model, "query": "lighthouse key", "documents": docs, "top_n": len(docs)}
+    payload = {"model": clean_model, "query": "lighthouse key", "documents": docs}
     timeout_s = eff_ms / 1000.0
 
     def _obs(outcome: str, *, status: int | None = None, error: Any = None) -> None:

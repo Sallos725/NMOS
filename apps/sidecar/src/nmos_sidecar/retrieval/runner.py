@@ -99,7 +99,8 @@ def retrieve(conn: psycopg.Connection, request: Any, options: RecallOptions) -> 
         finally:
             cov_ms += (time.perf_counter() - t0) * 1000
 
-    carried, carry_record = read_carry(conn, conv.id, options.policy) if fresh else (None, None)
+    has_budget = request.budget_tokens > 0
+    carried, carry_record = read_carry(conn, conv.id, options.policy) if (fresh and has_budget) else (None, None)
     pre_view: dict[str, Any] | None = None
     # Phase 73 W0-2: compute sidecar-side remaining client budget when supplied (explicit budget_ms or
     # client_timings_ms deadline_ms - before_retrieve) so the reranker fails open before the plugin's deadline.
@@ -112,7 +113,7 @@ def retrieve(conn: psycopg.Connection, request: Any, options: RecallOptions) -> 
             if float(ct["deadline_ms"]) > 0:
                 budget_ms = max(0.0, float(ct["deadline_ms"]) - spent)
     deadline_at = started + (float(budget_ms) / 1000.0) if budget_ms is not None else None
-    if trim_req is not None:
+    if trim_req is not None and has_budget:
         now_turn = _head_turn(conn, head, upto)
         if not fresh:
             trim_out = {"keep_from_id": None, "keep_from_turn": None, "reason": "stale"}
@@ -167,7 +168,7 @@ def retrieve(conn: psycopg.Connection, request: Any, options: RecallOptions) -> 
             trim_out = {"keep_from_id": keep_from_id, "keep_from_turn": keep_from_turn, "reason": reason}
             trim_trace = {"keep_recent_turns": trim_req.keep_recent_turns, "step": trim_req.step,
                           "now": now_turn, "cut": keep_from_turn, "keep_from_id": keep_from_id, "reason": reason}
-    elif fresh and options.policy in COVERAGE_POLICIES:
+    elif fresh and has_budget and options.policy in COVERAGE_POLICIES:
         state = guarded(lambda: coverage.extraction_state(conn, head, upto))
         if state is not None:
             served, latest_replied = state
@@ -182,12 +183,12 @@ def retrieve(conn: psycopg.Connection, request: Any, options: RecallOptions) -> 
     history = ((overuse.recent(conn, conv.id, head, n=hist_n, dedupe_positions=True,
                                exclude_position=upto) if v21
                 else overuse.recent(conn, conv.id, head, n=options.rest_after + 1))
-               if options.policy in REST_POLICIES and fresh else None)
+               if options.policy in REST_POLICIES and fresh and has_budget else None)
     g = (gather(conn, head, query, previous_ai, in_context, filled(options, request.budget_tokens), upto,
                 canon_manifest=getattr(request, "canon_manifest_id", None),
                 canon_held=getattr(request, "canon_held", None) or (), recent=history,
                 coverage_info=cov_for_gather, served_turns=served_now, carried=carried,
-                precomputed_view=pre_view, deadline_at=deadline_at) if fresh else Gathered())
+                precomputed_view=pre_view, deadline_at=deadline_at) if (fresh and has_budget) else Gathered())
     def compile_at(budget: int) -> Compiled:
         return compile_gathered(g, budget, options.policy)
 
@@ -247,6 +248,7 @@ def retrieve(conn: psycopg.Connection, request: Any, options: RecallOptions) -> 
     if fresh and options.reranker is not None:  # ADR 0084 item 5: absent when unconfigured
         trace_options["rerank_used"] = g.rerank_used
         trace_options["rerank_ms"] = g.timings.get("rerank", 0.0)
+        trace_options["rerank_mode"] = g.rerank_note
         if v22 and g.rerank_items:
             trace_options["rerank_items"] = g.rerank_items
     if trim_trace is not None:
@@ -278,6 +280,7 @@ def retrieve(conn: psycopg.Connection, request: Any, options: RecallOptions) -> 
             Jsonb([brief(c) for c in g.excluded]),
             compiled.tokens,
             Jsonb({**timings, "lexical_mode": g.lexical_note, "keyword_mode": g.keyword_note,
+                   **({"rerank_mode": g.rerank_note} if options.reranker is not None else {}),
                    "keyword_withheld": g.keyword_withheld, "quote_withheld": g.quote_withheld,
                    "rested": rested(g, compiled), "below_floor": below_floor(g, compiled),
                    "vector_mode": g.vector_note,
