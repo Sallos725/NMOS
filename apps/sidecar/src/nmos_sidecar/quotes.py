@@ -58,11 +58,17 @@ RECALL_CUE_V21 = re.compile(
 # packet-v22 (PHASE-76): colloquial Korean, English, and Japanese speech/recall cues.
 SPEECH_CUE_V22 = re.compile(
     SPEECH_CUE.pattern + r"|뭐랬|뭐라더|그랬잖아|그랬지|그랬어|했잖아|하던\s?말|했던\s?얘기|"
+    r"무슨\s?말|첫\s?마디|뭐라고\s?했|말해봐|"
     r"言った|言って|台詞|セリフ|\bquoted?\b|\bmentioned\b|\bwhat'?d\b.{0,40}\bsay\b",
     re.IGNORECASE)
 RECALL_CUE_V22 = re.compile(
     RECALL_CUE_V21.pattern + r"|잖아|거든|래요?|냐고|던데|어땠|뭐랬|覚えている|覚えてる|何て|なんて|"
     r"\bwhat'?d\b|\bwho told\b",
+    re.IGNORECASE)
+# packet-v22: explicit memory/past cue required for RP-style quoted recall questions inside dialogue
+# ("'우리가 맨 처음 마주쳤을 때 무슨 말 했는지 기억나?'라고 묻는다") so ordinary dialogue ("'어디 가?' 물었다") stays False.
+_INNER_MEMORY_CUE_V22 = re.compile(
+    r"기억|처음|맨\s?처음|제일\s?먼저|그때|예전|아까|remember|recall|\bfirst\b|back\s+when",
     re.IGNORECASE)
 _SENTENCE_END = re.compile(r"(?<=[.!?…。])\s+|\n+")
 QUOTES_MAX = 2  # quote lines per packet (Q2)
@@ -81,7 +87,11 @@ _SPEAKING = re.compile(r"말했|말하|물었|묻|대답|답했|되물|외쳤|�
 # words a question uses to ask about speech; they say nothing about which line
 _SPEECH_WORDS = ("말했", "말한", "말하", "뭐라", "대답", "물었", "물어", "중얼", "외쳤", "소리쳤", "호통", "속삭", "대사", "한마디",
                  "했어", "했지", "했더", "했던", "said", "say", "says", "told", "asked", "answered", "words")
-_SPEECH_WORDS_V22 = _SPEECH_WORDS + ("뭐랬", "그랬", "했잖아", "quoted", "quote", "mentioned")
+_SPEECH_WORDS_V22 = _SPEECH_WORDS + (
+    "뭐랬", "그랬", "했잖아", "quoted", "quote", "mentioned",
+    "말해", "그대", "그대로", "라고", "이라고", "묻는", "묻는다", "했는", "했는지", "웃으며",
+    "정확", "제일", "먼저", "아직",
+)
 _ABOUT = ("대해", "대한", "관해", "관한")  # "…에 대해": what the question is about follows; the word itself says nothing
 # What the question says the words did: asked ("뭐라고 물었어?") takes a line that is a question; answered ("뭐라고
 # 대답했어?") a line right after one that is.
@@ -130,9 +140,17 @@ def asks_for_words(query: str, *, v21: bool = False, v22: bool = False) -> bool:
     outside = _QUOTED_SPAN_V21.sub(" ", query)
     recall_cue = RECALL_CUE_V22 if v22 else RECALL_CUE_V21
     speech_cue = SPEECH_CUE_V22 if v22 else SPEECH_CUE
-    if not recall_cue.search(outside):
-        return False
-    return bool(speech_cue.search(outside) or QUERY_QUOTE_V21.search(query))
+    if recall_cue.search(outside) and (speech_cue.search(outside) or QUERY_QUOTE_V21.search(query)):
+        return True
+    if v22:
+        # packet-v22: RP-style dialogue asking for a past quote inside single/double quotes
+        # ("해린이 '우리가 맨 처음 마주쳤을 때 무슨 말 했는지 기억나?'라고 묻는다."): require speech + recall +
+        # explicit memory/past cue inside the quoted span so ordinary dialogue narration never triggers.
+        for m in _QUOTED_SPAN_V21.finditer(query):
+            span = m.group(0)
+            if speech_cue.search(span) and recall_cue.search(span) and _INNER_MEMORY_CUE_V22.search(span):
+                return True
+    return False
 
 
 def named_turn(query: str) -> int | None:
@@ -382,13 +400,15 @@ def _speaker_v21(spoken: Spoken, names: dict[str, str]) -> str | None:
 
 def pick(candidates: list[dict[str, Any]], query: str, names: dict[str, str], last_position: int | None,
          first: bool, rarity: dict[str, float] | None = None, met: int | None = None,
-         known: dict[str, str] | None = None, *, v21: bool = False, v22: bool = False) -> list[Quote]:
+         known: dict[str, str] | None = None, *, v21: bool = False, v22: bool = False,
+         persona_name: str | None = None) -> list[Quote]:
     """The best quotes for the question among the messages recall found. `candidates` are message rows in recall's
     order (`clean`, `position`, `turn`, `id`, `role`, `name`); `names` maps a normalized character name to how the
     packet shows it; `rarity` weighs a word by how few of the chat's messages hold it (1 when unknown); `met` is the
     turn by which every character the question names had appeared, for a first cue; `known` maps normalized quoted
     words to the speaker an extraction named for them (PHASE-45 S3), read only where the text names nobody. `v21`:
-    packet-v21's terms, quotes and speakers (the module docstring); `v22`: colloquial/multilingual terms."""
+    packet-v21's terms, quotes and speakers (the module docstring); `v22`: colloquial/multilingual terms, strict
+    speaker filtering, first-meeting quote opening preference, and user-turn reply-pair context."""
     v21 = v21 or v22
     terms = query_terms(query, v21=v21, v22=v22)
     wanted = [_words(m) for m in (QUERY_QUOTE_V21 if v21 else QUERY_QUOTE).finditer(query)]
@@ -397,15 +417,39 @@ def pick(candidates: list[dict[str, Any]], query: str, names: dict[str, str], la
     asked, _ = named(query, names)  # whose words are asked for
     asking, answering = bool(ASKING.search(query)), bool(ANSWERING.search(query))
     asked_keys = {norm(d) for d in asked} | {key for key, d in names.items() if d in asked}
+    persona_asked = bool(persona_name and persona_name in asked)
     weights = {w: v * (rarity or {}).get(w, 1.0) for w, v in terms.items()
                if not any(w in k or k in w for k in asked_keys)}  # the speaker is scored as a speaker, below
     if weights and (top := max(weights.values())) > 0:  # the question's rarest word weighs 1
         weights = {w: v / top for w, v in weights.items()}
+    noun_weights = {w: v for w, v in weights.items() if terms.get(w, 0.0) >= 1.0} if v22 else {}
     scored: list[Quote] = []
     spans_of: dict[int, tuple[int, int, int]] = {}
     lines_of: dict[str, list[tuple[str, str | None]]] = {}  # each message's quotes and their speakers (PHASE-45 S4)
     for rank, c in enumerate(candidates):
-        for sp in quotes_in(c["clean"] or "", v21=v21):
+        msg_flat = norm(c["clean"] or "") if v22 else ""
+        parent_flat = norm(c.get("parent_clean") or "") if v22 else ""
+        parent_hits = (
+            sum(v * (1.25 if w in noun_weights else 0.75) for w, v in weights.items() if w in parent_flat)
+            if v22 and parent_flat else 0.0
+        )
+        msg_noun_hits = (
+            sum(v * 0.5 for w, v in noun_weights.items() if w in msg_flat)
+            if v22 and noun_weights else 0.0
+        )
+        has_noun_hit = bool(v22 and noun_weights and any(
+            w in msg_flat or (parent_flat and w in parent_flat) for w in noun_weights
+        ))
+        in_first_window = bool(
+            v22 and first and c.get("turn") is not None and (
+                (met is not None and met <= c["turn"] <= met + TURN_SPAN)
+                or (met is None and c["turn"] <= TURN_SPAN)
+            )
+        )
+        msg_names_asked = bool(v22 and asked_keys and (
+            any(k in msg_flat for k in asked_keys) or (parent_flat and any(k in parent_flat for k in asked_keys))
+        ))
+        for qi, sp in enumerate(quotes_in(c["clean"] or "", v21=v21)):
             in_quote, near, line = norm(sp.words), norm(sp.near), norm(sp.line)
             # a word in the quote counts twice, in its sentence or the next 1.5, anywhere in the line placed once
             hits = sum(v * (2 if w in in_quote else 1.5 if w in near else 1 if w in line else 0)
@@ -416,22 +460,53 @@ def pick(candidates: list[dict[str, Any]], query: str, names: dict[str, str], la
                 speaker = names.get(norm(said), said)
             if known:
                 lines_of.setdefault(str(c["id"]), []).append((sp.words, speaker))
-            if not hits and not phrase and not (turn is not None and c.get("turn") == turn):
+            first_window_ok = v22 and in_first_window and (
+                not asked or speaker in asked or (c.get("role") != "user" and msg_names_asked)
+            )
+            if not hits and not phrase and not (turn is not None and c.get("turn") == turn) and not (
+                v22 and (parent_hits > 0 or msg_noun_hits > 0 or first_window_ok)
+            ):
                 continue
-            score = hits + (5 if phrase else 0) + 0.5 / (1 + rank)
+            extra_hits = (parent_hits + (msg_noun_hits if hits == 0 else 0.0)) if v22 else 0.0
+            score = hits + extra_hits + (5 if phrase else 0) + 0.5 / (1 + rank)
             if asking and is_question(sp.words) or answering and sp.after_question:
                 score += 1
             if asked:  # the words of the one asked about: said by them, or by nobody named with them in the narration
                 if speaker:
-                    score += 1.5 if speaker in asked else -1
+                    score += 1.5 if speaker in asked else (-3.0 if v22 else -1)
+                elif v22 and c.get("role") == "user" and not persona_asked:
+                    score -= 3.0
                 elif any(k in near for k in asked_keys):
                     score += 1.5
+                elif v22 and msg_names_asked:
+                    score += 0.75
+                elif v22 and not (first and has_noun_hit):
+                    # When asking for a specific character's words, penalize unrelated turns that never mention them
+                    # (except a first-meeting turn matching a non-verb place/topic noun before the character is named).
+                    score -= 1.5
             if turn is not None and c.get("turn") is not None:
                 score += 4 if c["turn"] == turn else 1 if abs(c["turn"] - turn) <= TURN_SPAN else -2
-            if first and met is not None and c.get("turn") is not None:  # where they met (Q3)
-                score += 3 if met <= c["turn"] <= met + TURN_SPAN else 0 if c["turn"] > met else -2
-            elif first and last_position:  # earlier lines first: the earliest third of the chat leads (Q3)
+            relevant_for_first = (
+                (not v22)
+                or (
+                    ((not asked) or (speaker in asked) or msg_names_asked or has_noun_hit)
+                    and ((not noun_weights) or has_noun_hit)
+                )
+            )
+            if first and relevant_for_first and met is not None and c.get("turn") is not None:  # where they met (Q3)
+                if v22 and c["turn"] == met:
+                    score += 3.5
+                elif met <= c["turn"] <= met + TURN_SPAN:
+                    score += 2.5 if v22 else 3
+                elif c["turn"] > met:
+                    score += (1.5 * (1 - c["position"] / last_position)) if (v22 and last_position) else 0
+                else:
+                    score -= 2
+            elif first and relevant_for_first and last_position:  # earlier lines first: the earliest third of the chat leads (Q3)
                 score += 1.5 * (1 - c["position"] / last_position) + (1 if c["position"] <= last_position / 3 else 0)
+            if v22 and first and relevant_for_first and (c.get("role") != "user" or persona_asked):
+                # Prefer the earliest spoken line inside a first-meeting / opening turn over later chatter in that turn
+                score += 1.8 / (1 + qi)
             q = Quote(position=c["position"], turn=c.get("turn"), revision_id=str(c["id"]), speaker=speaker,
                       text=sp.line, words=sp.words, score=round(score, 4))
             scored.append(q)

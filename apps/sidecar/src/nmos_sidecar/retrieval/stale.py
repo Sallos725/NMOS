@@ -8,7 +8,7 @@ import re
 from collections.abc import Callable
 
 from ..facts import STANDING
-from ..packet import REPEATS, V21_POLICIES
+from ..packet import REPEATS, V21_POLICIES, V22_POLICIES
 from .. import spans
 
 from .options import RecallOptions, _QUOTED
@@ -194,17 +194,27 @@ def asks_about_old(fact: dict[str, Any], query: str, names: frozenset[str]) -> b
     return any(t.startswith(w) for t in re.findall(r"\w+", query.casefold()) for w in olds)
 
 
+# packet-v22: first-person pronouns referring to the persona as subject/object ("서하가 나를 뭐라고 불러?").
+_FIRST_PERSON_REF_V22 = re.compile(
+    r"(?<![가-힣])(?:나를|날|나한테|내게|내가|나는|저를|절|저한테|제게|제가|저는)(?![가-힣])|\b(?:me|my|myself|i)\b",
+    re.IGNORECASE,
+)
+
+
 def named_facts(facts: list[dict[str, Any]], query: str, r: Any,
-                aliases: dict[str, frozenset[str]] | None) -> list[dict[str, Any]]:
+                aliases: dict[str, frozenset[str]] | None, *, v22: bool = False) -> list[dict[str, Any]]:
     """Standing facts and places the question names (both of a pair; a place's subject), whether or not the packet
     holds them: the prompt may hold the current version, and the excerpt of the replaced one would contradict it
-    (PHASE-31 Q1, amended). The persona's names count here."""
+    (PHASE-31 Q1, amended). The persona's names count here (and first-person pronouns under `v22=True`)."""
     q = " ".join(query.casefold().split())
     persona = {" ".join(n.casefold().split()) for n in (r.persona_names if r is not None else ())}
+    has_fp = v22 and bool(_FIRST_PERSON_REF_V22.search(query))
 
     def named(f: dict[str, Any], role: str) -> bool:
         side = _side_names(f, role, r, aliases)
         if r is not None and f.get(role) and r.is_persona(f.get(f"{role}_type"), f.get(role)):
+            if has_fp:
+                return True
             side |= {n for n in persona if len(n) >= 2}
         return any(n in q for n in side)
 
@@ -240,7 +250,7 @@ def _replaced_judge(view: dict[str, Any], selected: list[dict[str, Any]], query:
     flat_names = frozenset(_flat(n) for n in people if len(_flat(n)) >= 2)
     replaced = replaced_values([f for f in selected if not asks_about_old(f, query, flat_names)])
     named = named_facts(view["facts"], query, r, _aliases(r, query, previous_ai, options, view, names_of)
-                        if r is not None else None)
+                        if r is not None else None, v22=options.policy in V22_POLICIES)
     marks = replaced_marks([f for f in named if not asks_about_old(f, query, flat_names)], flat_names,
                            bool(WHERE.search(query)), bool(CALLED.search(query)))
     if not replaced and not marks:

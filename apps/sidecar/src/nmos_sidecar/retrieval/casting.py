@@ -250,7 +250,8 @@ def _scene_cast(view: dict[str, Any], r: Any, query: str, previous_ai: str, now:
     # the cast was the one reader that still counted one, so a line could be private for it)
     if options.policy in V21_POLICIES:
         return scene.cast(rows, r, query, previous_ai, now, turns=CAST_TURNS_V21, aliases=aliases,
-                          marks=_thread_marks(view, aliases), excluded=excluded_ids(view))
+                          marks=_thread_marks(view, aliases), excluded=excluded_ids(view),
+                          v22=options.policy in V22_POLICIES)
     return scene.cast(rows, r, query, previous_ai, now, aliases=aliases, marks=_thread_marks(view, aliases),
                       excluded=excluded_ids(view))
 

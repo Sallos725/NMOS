@@ -71,7 +71,7 @@ def names(scene: dict[str, str], r: Resolution | None,
 def cast(rows: list[dict[str, Any]], r: Resolution | None, query: str = "", previous_ai: str = "",
          now: int | None = None, turns: int = CAST_TURNS,
          aliases: Mapping[str, frozenset[str]] | None = None, marks: Iterable[str] = (),
-         excluded: Collection[str] = ()) -> dict[str, str]:
+         excluded: Collection[str] = (), *, v22: bool = False) -> dict[str, str]:
     """{entity key: display name} of the characters in the scene. `now` is the current turn (the user's
     message); without it, the last turn any row comes from counts as the last one before it. `marks`: more names in
     knowledge marks (an open thread's, ADR 0058). `excluded`: ids of the entities the owner marked not a character
@@ -127,6 +127,43 @@ def cast(rows: list[dict[str, Any]], r: Resolution | None, query: str = "", prev
     add(PERSONA)
     if excluded:
         out = {k: v for k, v in out.items() if str(k) not in excluded}
+    if v22 and out:
+        # packet-v22: collapse an unresolved bare given-name key ("text:도겸") when exactly one resolved
+        # character already in the scene carries it as a surname+given-name suffix ("한도겸") or whole word
+        # ("Elena" in "Elena Park"). Leaves ambiguous multi-entity scenes untouched for secret safety.
+        resolved = [(k, v) for k, v in out.items() if not str(k).startswith("text:")]
+        if resolved:
+            by_id = {str(e["id"]): e for e in r.entities() if e.get("type") == "character"}
+            drop: set[str] = set()
+            for k, raw in out.items():
+                if not str(k).startswith("text:"):
+                    continue
+                rn = norm(raw)
+                if len(rn) < 2:
+                    continue
+                matches: list[str] = []
+                for rk, rdisplay in resolved:
+                    ent = by_id.get(str(rk))
+                    cands = [rdisplay, *(ent["names"] if ent else ())]
+                    hit = False
+                    for c in cands:
+                        cn = norm(c)
+                        if not cn or cn == rn:
+                            continue
+                        if not rn.isascii():
+                            if len(cn) > len(rn) and cn.endswith(rn):
+                                hit = True
+                                break
+                        else:
+                            if f" {rn} " in _words(cn):
+                                hit = True
+                                break
+                    if hit:
+                        matches.append(rk)
+                if len(matches) == 1:
+                    drop.add(k)
+            if drop:
+                out = {k: v for k, v in out.items() if k not in drop}
     return out
 
 
