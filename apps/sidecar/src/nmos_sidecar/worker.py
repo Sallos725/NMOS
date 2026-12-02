@@ -62,7 +62,9 @@ def handlers(settings: Settings, log_to: str | None = None) -> Handlers:
             status = process_extract(conn, job, observed.complete_metered, ex, settings.extract_turns)
             if status == "done" and sm is not None:  # a secret it stated may be one a summary was not told about
                 with conn.transaction():
-                    summaries.schedule_stale(conn, job["conversation_id"], sm.key)
+                    if not summaries.has_pending_extract(conn, job["conversation_id"], ex.key,
+                                                         exclude_job_id=job["id"]):
+                        summaries.schedule_stale(conn, job["conversation_id"], sm.key, priority=job["priority"])
             return status
 
         out["extract"] = (ex.key, extract)
@@ -77,7 +79,8 @@ def handlers(settings: Settings, log_to: str | None = None) -> Handlers:
                 status = reveals.process(conn, job, observed.complete_metered, rv, settings.extract_turns)
                 if status == "done" and sm is not None:  # a secret found out changes what a summary may say
                     with conn.transaction():
-                        summaries.schedule_stale(conn, job["conversation_id"], sm.key)
+                        if not summaries.has_pending_extract(conn, job["conversation_id"], ex.key):
+                            summaries.schedule_stale(conn, job["conversation_id"], sm.key, priority=job["priority"])
                 return status
 
             out["reveal"] = (rv.key, check)

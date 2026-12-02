@@ -801,6 +801,7 @@ def claim(conn: psycopg.Connection, handled: dict[str, str]) -> dict[str, Any] |
     params = {
         "handled": [f"{kind}|{key}" for kind, key in handled.items()],
         "kinds": kinds,
+        "extract_key": handled.get("extract", ""),
         "recent": RECENT_PRIORITY,
         "first": FIRST_PRIORITY,
         "live": LIVE_PRIORITY,
@@ -832,8 +833,9 @@ def claim(conn: psycopg.Connection, handled: dict[str, str]) -> dict[str, Any] |
         return conn.execute(
             """
             WITH ahead AS MATERIALIZED (  -- per active extract job: the most urgent lane of an earlier one of its chat
-                SELECT id, min(priority) OVER (PARTITION BY conversation_id, payload->>'generation' ORDER BY id
-                                               ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS earlier
+                SELECT id, conversation_id, payload->>'generation' AS generation,
+                       min(priority) OVER (PARTITION BY conversation_id, payload->>'generation' ORDER BY id
+                                           ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS earlier
                 FROM job
                 WHERE kind = 'extract' AND (status = 'running' OR (status = 'queued'
                                                                    AND (run_after <= now() OR priority <> %(live)s)))
@@ -844,6 +846,11 @@ def claim(conn: psycopg.Connection, handled: dict[str, str]) -> dict[str, Any] |
                           AND j.kind = ANY(%(kinds)s)
                           AND j.kind || '|' || coalesce(j.payload->>'generation', '') = ANY(%(handled)s)
                           AND NOT coalesce(a.earlier <= j.priority, false)
+                          AND (j.kind <> 'summarize' OR NOT EXISTS (
+                              SELECT 1 FROM ahead ae
+                              WHERE ae.conversation_id = j.conversation_id
+                                AND ae.generation = %(extract_key)s
+                          ))
                         ORDER BY j.priority, CASE WHEN j.priority >= %(recent)s OR j.priority = %(first)s
                                                   THEN j.id ELSE -j.id END
                         FOR UPDATE OF j SKIP LOCKED LIMIT 1)

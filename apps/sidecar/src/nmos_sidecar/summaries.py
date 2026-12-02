@@ -700,17 +700,68 @@ def _again(missing: list[dict[str, Any]]) -> str:
     return ":" + members_key(sorted(secret_key(s) for s in missing))[:12] if missing else ""
 
 
+def has_pending_extract(
+    conn: psycopg.Connection,
+    conv: UUID,
+    extract_key: str,
+    *,
+    exclude_job_id: int | None = None,
+) -> bool:
+    """True when another active extract job of `extract_key` remains for `conv` (same predicate as `claim()`)."""
+    row = conn.execute(
+        "SELECT 1 FROM job WHERE conversation_id = %s AND kind = 'extract'"
+        " AND payload->>'generation' = %s"
+        " AND (status = 'running' OR (status = 'queued' AND (run_after <= now() OR priority <> %s)))"
+        " AND (%s::bigint IS NULL OR id <> %s::bigint) LIMIT 1",
+        (conv, extract_key, LIVE_PRIORITY, exclude_job_id, exclude_job_id),
+    ).fetchone()
+    return row is not None
+
+
+def _queued_scene_ranges(conn: psycopg.Connection, conv: UUID, key: str) -> list[tuple[int, int]]:
+    rows = conn.execute(
+        "SELECT (payload->>'first_turn')::int AS first_turn, (payload->>'last_turn')::int AS last_turn"
+        " FROM job WHERE conversation_id = %s AND kind = 'summarize' AND status = 'queued'"
+        " AND payload->>'generation' = %s AND payload->>'level' = 'scene'",
+        (conv, key),
+    ).fetchall()
+    return [(r["first_turn"], r["last_turn"]) for r in rows if r["first_turn"] is not None and r["last_turn"] is not None]
+
+
+def _has_queued_rollup_inputs(conn: psycopg.Connection, conv: UUID, key: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM job WHERE conversation_id = %s AND kind = 'summarize' AND status = 'queued'"
+        " AND payload->>'generation' = %s AND payload->>'level' IN ('scene', 'arc') LIMIT 1",
+        (conv, key),
+    ).fetchone()
+    return row is not None
+
+
 def schedule_arcs(conn: psycopg.Connection, conv: UUID, head: UUID, key: str, priority: int = LIVE_PRIORITY,
                   secrets: list[dict[str, Any]] | None = None, *, view: dict[str, Any] | None = None) -> int:
     """Queue immutable arc summaries for any complete ARC_SIZE scene blocks missing one or written before a late
-    secret (`unlisted`). Idempotent (PHASE-78)."""
+    secret (`unlisted`), deferring any arc whose member scenes still have queued scene jobs or unlisted secrets
+    waiting to be rewritten. Idempotent (PHASE-78)."""
     v = view if view is not None else current(conn, conv, head, key, include_story=False)
+    arcs = v.get("arcs") or []
+    if not arcs:
+        return 0
+    queued_scenes = _queued_scene_ranges(conn, conv, key)
+    scene_by_id = {s["summary"]["id"]: s["summary"] for s in v.get("scenes") or [] if s.get("summary")}
     rows = []
-    for a in v.get("arcs") or []:
+    for a in arcs:
+        ch = a["chunk"]
+        if any(ft >= ch.first_turn and lt <= ch.last_turn for ft, lt in queued_scenes):
+            continue
+        if secrets and any(
+            (sc := scene_by_id.get(mid)) is not None and unlisted(sc, secrets)
+            for mid in ch.members
+        ):
+            continue
         if a["summary"] is None:
-            rows.append(_arc_job(conv, key, a["chunk"], priority))
+            rows.append(_arc_job(conv, key, ch, priority))
         elif secrets and (missing := unlisted(a["summary"], secrets)):
-            rows.append(_arc_job(conv, key, a["chunk"], priority, _again(missing)))
+            rows.append(_arc_job(conv, key, ch, priority, _again(missing)))
     if rows:
         with conn.cursor() as cur:
             cur.executemany(_INSERT, rows)
@@ -726,7 +777,11 @@ def schedule_story(conn: psycopg.Connection, conv: UUID, head: UUID, key: str, p
         return 0
     if arc_n := schedule_arcs(conn, conv, head, key, priority, secrets, view=view):
         return arc_n
-    if view["arcs_done"] < view["arcs_due"]:
+    if view["arcs_done"] < view["arcs_due"] or _has_queued_rollup_inputs(conn, conv, key):
+        return 0
+    if secrets and any(x["summary"] and unlisted(x["summary"], secrets) for x in view["scenes"]):
+        return 0
+    if secrets and any(a["summary"] and unlisted(a["summary"], secrets) for a in view.get("arcs") or []):
         return 0
     missing = unlisted(view["story"], secrets) if view["story_current"] and secrets else []
     if view["story_current"] and not missing:
