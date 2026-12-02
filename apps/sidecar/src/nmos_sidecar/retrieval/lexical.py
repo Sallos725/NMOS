@@ -267,6 +267,7 @@ def _keyword_lexical(conn: psycopg.Connection, head: UUID, words: list[str], cut
 
     weights: dict[Any, float] = {}
     additions: dict[Any, float] = {}
+    hits: dict[Any, int] = {}
     # Only complete, non-broad legacy lookups can supply a trustworthy combined
     # denominator. Each supplemental lookup spends the same word's unused slice.
     supplements: list[tuple[str, set[UUID], float]] = []
@@ -303,6 +304,7 @@ def _keyword_lexical(conn: psycopg.Connection, head: UUID, words: list[str], cut
                 weight = math.log(n / len(ids))  # the original rarity and order are preserved
                 for i in ids:
                     weights[i] = weights.get(i, 0.0) + weight
+                    hits[i] = hits.get(i, 0) + 1
                 if particles:
                     supplements.append((word, set(ids), remaining))
             if particles and len(weights) < CANDIDATE_LIMIT:
@@ -348,6 +350,7 @@ def _keyword_lexical(conn: psycopg.Connection, head: UUID, words: list[str], cut
                     weight = math.log(n / len(combined))
                     for i in exact_ids - weights.keys():
                         additions[i] = additions.get(i, 0.0) + weight
+                        hits[i] = hits.get(i, 0) + 1
             rows = []
             if weights or additions:
                 within()
@@ -369,16 +372,25 @@ def _keyword_lexical(conn: psycopg.Connection, head: UUID, words: list[str], cut
         return [], "too_broad" if found and dropped == found else "on"
     for r in rows:
         r["keyword_score"] = round((weights if r["id"] in weights else additions)[r["id"]], 4)
-    # Keep the original list and weights first, then fill only its unused slots.
-    # Within each tier: score, later message, id, independent of index scan order.
-    rows.sort(key=lambda r: (r["id"] not in weights, -r["keyword_score"], -r["position"], str(r["id"])))
+        r["keyword_hits"] = hits.get(r["id"], 1)
+    if v22:
+        # packet-v22: rank combined legacy + particle matches by IDF score so high-IDF Korean particle hits are not
+        # buried behind lower-IDF legacy hits.
+        rows.sort(key=lambda r: (-r["keyword_score"], r["id"] not in weights, -r["position"], str(r["id"])))
+    else:
+        # Keep the original list and weights first, then fill only its unused slots.
+        # Within each tier: score, later message, id, independent of index scan order.
+        rows.sort(key=lambda r: (r["id"] not in weights, -r["keyword_score"], -r["position"], str(r["id"])))
     return rows[:CANDIDATE_LIMIT], "on"
 
 
 def fuse(lexical: list[dict[str, Any]], vector: list[dict[str, Any]], threshold: float,
-         min_sim: float, keyword: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+         min_sim: float, keyword: list[dict[str, Any]] | None = None, *, v22: bool = False) -> list[dict[str, Any]]:
     """Reciprocal-rank fusion with abstention: a candidate needs a lexical or a vector signal above its bar, or a
-    keyword hit (ADR 0052: the keyword route has its own bar, so a keyword-only hit is kept with vectors off)."""
+    keyword hit (ADR 0052: the keyword route has its own bar, so a keyword-only hit is kept with vectors off).
+    Under `v22=True`, multi-keyword exact hits (`keyword_hits >= 2`) receive a scale-free rarity bonus so mediocre
+    single-word/vector overlaps do not evict multi-term exact answers, and RRF ties prefer exact word hits over
+    recency alone."""
     merged: dict[Any, dict[str, Any]] = {}
     for rank, row in enumerate(lexical):
         item = merged.setdefault(row["id"], {**row, "sim": None, "rrf": 0.0})
@@ -386,7 +398,17 @@ def fuse(lexical: list[dict[str, Any]], vector: list[dict[str, Any]], threshold:
     for rank, row in enumerate(keyword or []):
         item = merged.setdefault(row["id"], {**row, "sim": None, "user_score": 0.0, "score": 0.0, "rrf": 0.0})
         item["keyword_score"] = row["keyword_score"]
-        item["rrf"] += 1 / (RRF_K + rank + 1)
+        kw_hits = int(row.get("keyword_hits") or (1 if row.get("keyword_score") else 0))
+        if kw_hits:
+            item["keyword_hits"] = kw_hits
+        base_rrf = 1 / (RRF_K + rank + 1)
+        if v22 and kw_hits >= 2:
+            # Scale-free boost for matching >= 2 distinct non-broad rare keywords: each additional rare
+            # keyword acts as an independent lexical signal (2 hits -> 2.0x, 3+ hits -> 2.5x cap),
+            # preventing mediocre single-word + low-sim hybrids from evicting exact multi-keyword hits.
+            item["rrf"] += base_rrf * (1.0 + min(1.5, float(kw_hits - 1)))
+        else:
+            item["rrf"] += base_rrf
     for rank, row in enumerate(vector):
         item = merged.setdefault(row["id"], {**row, "user_score": 0.0, "score": 0.0, "rrf": 0.0})
         item["sim"] = float(row["sim"])
@@ -395,7 +417,18 @@ def fuse(lexical: list[dict[str, Any]], vector: list[dict[str, Any]], threshold:
     kept = [m for m in merged.values()
             if float(m.get("user_score") or 0) >= threshold or (m.get("sim") is not None and m["sim"] >= min_sim)
             or float(m.get("keyword_score") or 0) > 0]
-    kept.sort(key=lambda m: (m["rrf"], m["position"]), reverse=True)
+    if v22:
+        kept.sort(
+            key=lambda m: (
+                round(m["rrf"], 12),
+                float(m.get("keyword_score") or 0) > 0 or float(m.get("user_score") or 0) >= threshold,
+                float(m.get("keyword_score") or 0),
+                m["position"],
+            ),
+            reverse=True,
+        )
+    else:
+        kept.sort(key=lambda m: (m["rrf"], m["position"]), reverse=True)
     return kept
 
 
@@ -487,7 +520,7 @@ def reranked_above_v22(eligible: list[dict[str, Any]]) -> frozenset[str]:
 
 
 def rerank_doc_v22(c: Mapping[str, Any], anchor: str, words: list[str],
-                   tie: tuple[str, ...] = (), nouns: tuple[str, ...] = ()) -> str:
+                   tie: tuple[str, ...] = (), nouns: tuple[str, ...] = (), *, numeric: bool = False) -> str:
     """packet-v22 (PHASE-76): anchor-centered reranker document window (`<= MAX_DOC_CHARS`).
     Uses the matched vector chunk unless the full turn outranks it on `anchor_rank`; for lexical/keyword hits (and
     chunk-outranked hybrids), centers the window around `best_anchor_span` instead of truncating `clean[:1000]`."""
@@ -497,11 +530,11 @@ def rerank_doc_v22(c: Mapping[str, Any], anchor: str, words: list[str],
     start, end = c.get("text_start"), c.get("text_end")
     if isinstance(start, int) and isinstance(end, int) and 0 <= start < end <= len(clean):
         chunk = clean[start:end]
-        if not ((words or nouns) and anchor_rank(clean, nouns, words) > anchor_rank(chunk, nouns, words)):
+        if not ((words or nouns) and anchor_rank(clean, nouns, words, v22=True) > anchor_rank(chunk, nouns, words, v22=True)):
             room = max(0, rerank.MAX_DOC_CHARS - (end - start))
             lo = max(0, start - min(RERANK_DOC_PAD, room // 2))
             return clean[lo:lo + rerank.MAX_DOC_CHARS]
-    span = best_anchor_span(clean, anchor, words, tie)
+    span = best_anchor_span(clean, anchor, words, tie, numeric=numeric)
     if span is None:
         return clean[:rerank.MAX_DOC_CHARS]
     mid = (span[0] + span[1]) // 2

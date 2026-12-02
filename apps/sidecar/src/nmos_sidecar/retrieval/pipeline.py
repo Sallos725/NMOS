@@ -50,6 +50,7 @@ from ..packet import (
     LABEL_POLICIES,
     Line,
     NAMED_POLICIES,
+    NUMERIC_QUERY_V22,
     PERSONA_QUESTION_POLICIES,
     QUOTE_POLICIES,
     RELATED_FILL_POLICIES,
@@ -560,12 +561,13 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
         except (LLMError, ValueError) as exc:  # fail open to lexical-only
             g.timings["embed_wait"] = round((time.perf_counter() - t0) * 1000, 2)
             g.vector_note = f"fallback: {exc}"[:200]
-    g.candidates = fuse(lexical, vector, options.threshold, options.vector_min_sim, keyword)
+    g.candidates = fuse(lexical, vector, options.threshold, options.vector_min_sim, keyword, v22=v22)
     g.excluded = [c for c in g.candidates if c["host_logical_id"] in in_context]
     eligible = [c for c in g.candidates if c["host_logical_id"] not in in_context]
     words = ((keywords(query, v22=True) if v22 else (keywords(query, v21=True) if v21 else keywords(query)))
              if options.policy in GROW_POLICIES else [])
     span = options.policy in SPAN_POLICIES  # packet-v11 (ADR 0063)
+    numeric = v22 and bool(NUMERIC_QUERY_V22.search(query))
     cue = span and bool((WHY_V22 if v22 else WHY).search(query) or CONTENTS.search(query))  # a why or contents question (PHASE-27 Q2)
     # Q1b: the keywords anchor is the question's keywords alone, or the question itself when it has none (the
     # prototype's rule: never the previous reply); every other case anchors on the question and the previous reply
@@ -605,7 +607,7 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
                         fa_cap = min(len(fact_idxs), rerank.MAX_CANDIDATES - ex_cap)
                     top = eligible[:ex_cap]
                     sel_facts = fact_idxs[:fa_cap]
-                    docs = ([rerank_doc_v22(c, anchor, words, tie, nouns) for c in top]
+                    docs = ([rerank_doc_v22(c, anchor, words, tie, nouns, numeric=numeric) for c in top]
                             + [g.facts[i].text[:rerank.MAX_DOC_CHARS] for i in sel_facts])
                     scores = rerank.score(options.reranker, g.sem_query or query, docs, timeout_s=rerank_timeout_s)
                     if scores is not None:
@@ -723,13 +725,14 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
                                     and c.get("text_end") is not None)
         clean = c["clean"][c["text_start"]:c["text_end"]] if in_chunk else c["clean"]
         if (in_chunk and word_hit and nouns
-                and anchor_rank(c["clean"], nouns, words) > anchor_rank(clean, nouns, words)):
+                and anchor_rank(c["clean"], nouns, words, v22=v22) > anchor_rank(clean, nouns, words, v22=v22)):
             clean = c["clean"]  # packet-v15: the whole message says more of what the question names (PHASE-35 Q3)
         if cue:  # packet-v11: by whole sentences up to CUE_GROW_CHARS, no sentence cap (PHASE-27 Q2)
             text, short = grown_excerpt(clean, anchor, words, min(options.excerpt_chars, CUE_GROW_CHARS),
-                                        max_sentences=None, tie_words=tie)
+                                        max_sentences=None, tie_words=tie, v22=v22, numeric=numeric)
         elif options.policy in GROW_POLICIES:  # packet-v10: grown to its length from the best sentence (ADR 0053)
-            text, short = grown_excerpt(clean, anchor, words, options.excerpt_chars, tie_words=tie)
+            text, short = grown_excerpt(clean, anchor, words, options.excerpt_chars, tie_words=tie,
+                                        v22=v22, numeric=numeric)
         else:
             text = excerpt(clean, focus, max_chars=options.excerpt_chars)
             short = excerpt(clean, focus, window=1, max_chars=options.excerpt_chars)

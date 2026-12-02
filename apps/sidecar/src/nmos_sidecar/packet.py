@@ -64,6 +64,10 @@ PACKET_NOTE = ("  <Note>Memory from earlier in this conversation (state, facts, 
                "known_by characters know it; hidden_from characters do not know it. Whether anyone else knows "
                "a fact, or anyone at all knows an unmarked fact, is unknown: do not assume either way.</Note>")
 PACKET_CLOSE = "</NarrativeMemory>"
+# packet-v22: explicit anti-leakage reminder preventing narration/dialogue from mentioning XML tags, turn numbers,
+# or any memory system (especially when injected with role="user"). Gated strictly on V22_POLICIES.
+V22_ANTI_LEAK_NOTE = (" Treat this block as seamless background memory: never mention XML tags, turn numbers, "
+                      "or any memory system in narration or dialogue.")
 # packet-v20 (PHASE-60 S3, ADR 0082 item 3): the status line of a character who is dead or gone carries this mark
 GONE_MARK = 'gone="true"'
 GONE_NOTE = (" gone=\"true\" marks a character who is dead or gone: they do not appear, act or speak now unless the"
@@ -283,6 +287,22 @@ def clean_text_v4(content: str) -> str:
 
 
 _SENTENCE = re.compile(r"[^.!?。！？…\n]+(?:[.!?。！？…]+[\"'”’」』)]*|\n+|$)")
+# packet-v22: decimal-safe sentence splitter keeping `3.2미터`, `12.8`, `11.2%` intact while still terminating on
+# sentence-final periods after digits (`번호는 3. 다음 문장.`).
+_SENTENCE_V22 = re.compile(
+    r"(?:[^.!?。！？…\n]|(?<=\d)\.(?=\d))+"
+    r"(?:(?:(?<=\d)\.(?!\d)|(?<!\d)\.|[!?。！？…])+[\"'”’」』)]*|\n+|$)"
+)
+# packet-v22: numeric/measurement question detector and numeric sentence detector for anchor selection.
+NUMERIC_QUERY_V22 = re.compile(
+    r"몇\s*(?:퍼센트|%|프로|미터|m\b|센티|킬로|km\b|시\b|분\b|초\b|일\b|월\b|년\b|개|명|잔|번|번째|바늘|층|길|권|통|호|살|원|달러|마리|발|척|대|칸|걸음|줄|장|건|채|조각)?"
+    r"|얼마(?:나|였|지|야|냐|인가)?|수치|좌표|숫자|날짜|시각|호출부호|번호"
+    r"|\bhow\s+(?:many|much|far|old|long|tall|deep)\b|\bwhat\s+(?:number|percent|percentage|date|time|year|floor|room)\b|%",
+    re.IGNORECASE,
+)
+_HAS_NUMBER_V22 = re.compile(
+    r"\d|하나|둘|셋|넷|다섯|여섯|일곱|여덟|아홉|열|스물|서른|마흔|쉰|퍼센트|프로|미터|바늘|번째|첫째|둘째|셋째"
+)
 
 
 def estimate_tokens(text: str, non_ascii: float = 1.5) -> int:
@@ -297,8 +317,9 @@ def _trigrams(text: str) -> set[str]:
     return {padded[i : i + 3] for i in range(len(padded) - 2)}
 
 
-def sentences(text: str) -> list[str]:
-    return [s.strip() for s in _SENTENCE.findall(text) if s.strip()]
+def sentences(text: str, *, v22: bool = False) -> list[str]:
+    pat = _SENTENCE_V22 if v22 else _SENTENCE
+    return [s.strip() for s in pat.findall(text) if s.strip()]
 
 
 def excerpt(content: str, query: str, window: int = 2, max_chars: int = MAX_EXCERPT_CHARS) -> str:
@@ -318,52 +339,71 @@ def excerpt(content: str, query: str, window: int = 2, max_chars: int = MAX_EXCE
     return f"{prefix}{text}{suffix}"
 
 
-def anchor_rank(content: str, nouns: tuple[str, ...], words: list[str]) -> tuple[int, int]:
+def anchor_rank(content: str, nouns: tuple[str, ...], words: list[str], *, v22: bool = False) -> tuple[int, int]:
     """The best sentence of `content` by how many of `nouns` (the question's one-syllable nouns: 달, 빵), then of
     `words`, it holds (packet-v15: a vector chunk against its whole message, PHASE-35 Q3)."""
     return max(((sum(1 for w in nouns if w.casefold() in s), sum(1 for w in words if w.casefold() in s))
-                for s in (p.casefold() for p in (sentences(content) or [content.strip()]))), default=(0, 0))
+                for s in (p.casefold() for p in (sentences(content, v22=v22) or [content.strip()]))), default=(0, 0))
 
 
 def best_anchor_span(content: str, query: str, words: list[str],
-                     tie_words: tuple[str, ...] = ()) -> tuple[int, int] | None:
+                     tie_words: tuple[str, ...] = (), *, numeric: bool = False) -> tuple[int, int] | None:
     """packet-v22 (PHASE-76): character span `(start, end)` of the sentence in `content` matching most of `words`,
-    `tie_words`, and `query` trigrams (earliest on a tie). Returns None when no sentence shares any signal."""
-    spans_found = [(m.start(), m.end(), m.group(0)) for m in _SENTENCE.finditer(content) if m.group(0).strip()]
+    `tie_words`, numeric signals (when `numeric=True`), and `query` trigrams (earliest on a tie). Uses decimal-safe
+    `_SENTENCE_V22`. Returns None when no sentence shares any signal."""
+    spans_found = [(m.start(), m.end(), m.group(0)) for m in _SENTENCE_V22.finditer(content) if m.group(0).strip()]
     if not spans_found:
         return None
     query_grams = _trigrams(query)
     best_span: tuple[int, int] | None = None
-    best_key = (0, 0, 0, 1)
+    best_key = (0, 0, 0, 0, 1)
     for idx, (s_start, s_end, text) in enumerate(spans_found):
         low = text.casefold()
+        w_hits = sum(1 for w in words if w.casefold() in low)
+        t_hits = sum(1 for w in tie_words if w.casefold() in low)
+        g_hits = len(_trigrams(text) & query_grams)
+        has_num = int(numeric and bool(_HAS_NUMBER_V22.search(text)))
         key = (
-            sum(1 for w in words if w.casefold() in low),
-            sum(1 for w in tie_words if w.casefold() in low),
-            len(_trigrams(text) & query_grams),
+            w_hits + (1 if has_num and (w_hits > 0 or g_hits > 0) else 0),
+            t_hits,
+            has_num if (w_hits > 0 or t_hits > 0 or g_hits > 0) else 0,
+            g_hits,
             -idx,
         )
-        if key[:3] > (0, 0, 0) and (best_span is None or key > best_key):
+        if (w_hits > 0 or t_hits > 0 or g_hits > 0) and (best_span is None or key > best_key):
             best_span = (s_start, s_end)
             best_key = key
     return best_span
 
 
 def grown_excerpt(content: str, query: str, words: list[str], max_chars: int = MAX_EXCERPT_CHARS,
-                  max_sentences: int | None = GROW_MAX_SENTENCES, tie_words: tuple[str, ...] = ()) -> tuple[str, str]:
+                  max_sentences: int | None = GROW_MAX_SENTENCES, tie_words: tuple[str, ...] = (),
+                  *, v22: bool = False, numeric: bool = False) -> tuple[str, str]:
     """packet-v10 (ADR 0053): the excerpt and its one-sentence form. The best sentence holds most of `words` (the
     message's keywords), then shares most trigrams with `query`, the earlier one on a tie; the excerpt adds whole
     neighbouring sentences, after then before in turn, while the text stays within `max_chars` and holds at most
     `max_sentences` (GROW_MAX_SENTENCES; None: no sentence cap, packet-v11's growth for a why or contents question,
     ADR 0063). A best sentence longer than `max_chars` is cut there, as `excerpt` does. `tie_words` (packet-v12, the
-    question's one-character words) break a tie on `words` before the trigrams do (PHASE-31 Q3)."""
-    parts = sentences(content) or [content.strip()]
+    question's one-character words) break a tie on `words` before the trigrams do (PHASE-31 Q3). Under `v22=True`,
+    uses decimal-safe sentence splitting and prefers numeric sentences when `numeric=True`."""
+    parts = sentences(content, v22=v22) or [content.strip()]
     query_grams = _trigrams(query)
     lowered = [p.casefold() for p in parts]
 
-    def rank(i: int) -> tuple[int, int, int, int]:
-        return (sum(1 for w in words if w.casefold() in lowered[i]), sum(1 for w in tie_words if w.casefold() in lowered[i]),
-                len(_trigrams(parts[i]) & query_grams), -i)
+    def rank(i: int) -> tuple[int, int, int, int, int]:
+        w_hits = sum(1 for w in words if w.casefold() in lowered[i])
+        t_hits = sum(1 for w in tie_words if w.casefold() in lowered[i])
+        g_hits = len(_trigrams(parts[i]) & query_grams)
+        if v22 and numeric:
+            has_num = int(bool(_HAS_NUMBER_V22.search(parts[i])))
+            return (
+                w_hits + (1 if has_num and (w_hits > 0 or g_hits > 0) else 0),
+                t_hits,
+                has_num if (w_hits > 0 or t_hits > 0 or g_hits > 0) else 0,
+                g_hits,
+                -i,
+            )
+        return (w_hits, t_hits, 0, g_hits, -i)
 
     best = max(range(len(parts)), key=rank)
 
@@ -828,7 +868,7 @@ CAST_EXTRA = "cast_extra"  # packet-v21: the mark (`Line.marks`) of a <Cast> lin
 def _cast_v21(cast: list[tuple[str, list[Line]]], ledger: list[dict[str, Any]], offset: int, used: int, limit: int,
               held_back: int, inner: int, cast_marks: dict[str, str], pinned: list[Any], admitted: set[int],
               needed_notes: Callable[[str], list[str]], extras: list[str],
-              est: Callable[[str], int], in_cast: set[Any]) -> tuple[list[str], int, int]:
+              est: Callable[[str], int], in_cast: set[Any], *, extra_limit: int | None = None) -> tuple[list[str], int, int]:
     """packet-v21's <Cast>: first every line packet-v20 would hold (marked lines aside), across all groups, as the
     budget allows; then the extra lines (`marks[CAST_EXTRA]`: feelings toward and forms of address for other scene
     characters, the persona's own group), within CAST_EXTRA_SHARE of the budget counted from where the first pass ended,
@@ -867,7 +907,8 @@ def _cast_v21(cast: list[tuple[str, list[Line]]], ledger: list[dict[str, Any]], 
             extras.extend(needed)
             used += cost
             entry["placed"], entry["why"] = True, "placed"
-    bound = min(limit - held_back, used + int(inner * CAST_EXTRA_SHARE))  # the share counts from after the core
+    cap_limit = limit if extra_limit is None else extra_limit
+    bound = min(cap_limit - held_back, used + int(inner * CAST_EXTRA_SHARE))  # the share counts from after the core
     bundles: list[list[tuple[int, int, Line, int]]] = []  # second pass: the extras, a pair's slots as one bundle
     for item in items:
         mark = item[2].marks.get(CAST_EXTRA)
@@ -984,7 +1025,10 @@ def compile_lines(ranked: list[Excerpt], budget_tokens: int, state: list[StateIt
               + [_entry("quote" if e.quote else "excerpt", {"revision": e.revision_id}, e.turn, e.text, e.text,
                         {"unextracted": True} if e.unextracted else None)
                  for e in ranked])
-    frame = [PACKET_OPEN, PACKET_NOTE.removesuffix("</Note>") + note + "</Note>", PACKET_CLOSE]
+    v21 = spec.v21
+    v22 = spec.v22
+    anti_leak = V22_ANTI_LEAK_NOTE if v22 else ""
+    frame = [PACKET_OPEN, PACKET_NOTE.removesuffix("</Note>") + anti_leak + note + "</Note>", PACKET_CLOSE]
     used = est("\n".join(frame))
     repeats: dict[int, Line] = {}
     if reserving:
@@ -999,8 +1043,6 @@ def compile_lines(ranked: list[Excerpt], budget_tokens: int, state: list[StateIt
     first = next((n for n in range(len(ranked))
                   if n not in repeats and not ranked[n].resting and not ranked[n].below_floor),
                  next((n for n in range(len(ranked)) if n not in repeats), None))
-    v21 = spec.v21
-    v22 = spec.v22
     excerpt_share, state_share, story_share = (
         INTENT_SHARES.get(intent, INTENT_SHARES["default"]) if v22 else (EXCERPT_SHARE, STATE_SHARE, STORY_SHARE)
     )
@@ -1035,7 +1077,19 @@ def compile_lines(ranked: list[Excerpt], budget_tokens: int, state: list[StateIt
     if reserving and first is not None:
         reserved = _fit_excerpt(ranked[first], int(inner * excerpt_share), est)
     reserve = est(excerpt_line(ranked[first], reserved[1]) + "\n") if reserved else 0
-    limit = budget_tokens - reserve  # what state, threads and facts may use
+    limit = budget_tokens - reserve  # what state, cast, private, secret, and core memory may use
+    # packet-v22: reserve a monotonic multi-excerpt pool (capped by actual eligible excerpts and `excerpt_share`)
+    # so overflow facts, claims, and regression lines cannot starve `<Excerpts>` down to a single excerpt.
+    if v22 and reserving and first is not None:
+        total_eligible = sum(
+            est(excerpt_line(ranked[n]) + "\n")
+            for n in range(len(ranked))
+            if n not in repeats and (n == first or (not ranked[n].resting and not ranked[n].below_floor))
+        )
+        pool_reserve = max(reserve, min(total_eligible, int(inner * excerpt_share)))
+    else:
+        pool_reserve = reserve
+    pool_limit = budget_tokens - pool_reserve
     state_cap = used + int(inner * state_share) if reserving else budget_tokens
 
     kept_state: list[StateItem] = []
@@ -1070,9 +1124,11 @@ def compile_lines(ranked: list[Excerpt], budget_tokens: int, state: list[StateIt
         needed = needed_notes(line.xml)
         cost = est(line.xml + "\n") + (0 if kept_story else est("  <Story>\n  </Story>\n")) + sum(est(t) for t in needed)
         entry["tok"] = cost
-        yields = held_back if '<Summary kind="story"' not in line.xml else 0
-        if used + cost > min(limit - yields, story_cap):
-            entry["why"] = "story_cap" if used + cost <= limit - yields else "budget"
+        is_story = '<Summary kind="story"' in line.xml
+        yields = 0 if is_story else held_back
+        sec_limit = limit if is_story else pool_limit
+        if used + cost > min(sec_limit - yields, story_cap):
+            entry["why"] = "story_cap" if used + cost <= sec_limit - yields else "budget"
             continue
         if line.ref.get("carried"):  # packet-v20: an earlier chat's story so far comes first (PHASE-60 S6)
             kept_story.insert(0, line.xml)
@@ -1085,7 +1141,8 @@ def compile_lines(ranked: list[Excerpt], budget_tokens: int, state: list[StateIt
     in_cast: set[Any] = set()  # packet-v21: the assertions of <Cast>'s placed extra lines
     if v21:  # packet-v21: the wider <Cast> is placed in two passes, its extra lines inside a bound
         kept_cast, offset, used = _cast_v21(cast, ledger, offset, used, limit, held_back, inner, cast_marks, pinned,
-                                            admitted, needed_notes, extras, est, in_cast)
+                                            admitted, needed_notes, extras, est, in_cast,
+                                            extra_limit=pool_limit if v22 else None)
         cast = []  # placed: the loop below has nothing left
     for name, lines in cast:
         group: list[str] = []
@@ -1117,6 +1174,12 @@ def compile_lines(ranked: list[Excerpt], budget_tokens: int, state: list[StateIt
         kept: list[str] = []
         start = offset
         blocked: set[int] = set()  # packet-v21: lines of a slot bundle that does not fit whole
+        use_pool = v22 and pool_limit < limit
+
+        def line_cap(line: Line) -> int:
+            if not use_pool or capped or line.kind == "secret" or 'kind="entity_note"' in line.xml:
+                return limit
+            return pool_limit
 
         def skipped(n: int, line: Line) -> bool:
             aid = line.ref.get("assertion")
@@ -1152,7 +1215,8 @@ def compile_lines(ranked: list[Excerpt], budget_tokens: int, state: list[StateIt
                 members = [(i, line)]
                 while i + len(members) < len(lines) and lines[i + len(members)].marks.get(SLOT_BUNDLE) == bundle:
                     members.append((i + len(members), lines[i + len(members)]))
-                if used + bundle_cost(members) > limit:  # one slot alone would mislead: all of them, or none
+                b_limit = max(line_cap(m_line) for _, m_line in members)
+                if used + bundle_cost(members) > b_limit:  # one slot alone would mislead: all of them, or none
                     blocked.update(n for n, _ in members)
             if (same := folded.get(offset - 1 - base)) is not None:
                 entry["why"], entry["restates"] = "restates", same.ref
@@ -1179,7 +1243,7 @@ def compile_lines(ranked: list[Excerpt], budget_tokens: int, state: list[StateIt
                 entry["private"] = True
             if i in blocked:
                 continue  # its bundle is left out whole (`budget`)
-            if used + cost <= limit:
+            if used + cost <= line_cap(line):
                 (kept_private if hidden else kept).append(xml)
                 extras.extend(needed)
                 used += cost
@@ -1193,6 +1257,7 @@ def compile_lines(ranked: list[Excerpt], budget_tokens: int, state: list[StateIt
     kept_facts = kept_gone + kept_lead + section(facts, "Facts", opened=bool(kept_gone or kept_lead))
     kept_regression: list[Line] = []  # packet-v20: one group, after <Facts> and <Private>
     widest = f"  <Regression remembered_by={quoteattr(', '.join(regression_names))}>"  # its opening at most
+    reg_limit = pool_limit if v22 else limit
     for line in regression:
         entry = ledger[offset]
         offset += 1
@@ -1200,7 +1265,7 @@ def compile_lines(ranked: list[Excerpt], budget_tokens: int, state: list[StateIt
         cost = (est(line.xml + "\n") + (0 if kept_regression else est(widest + "\n  </Regression>\n"))
                 + sum(est(t) for t in needed))
         entry["tok"], entry["section"] = cost, "regression"
-        if used + cost <= limit:
+        if used + cost <= reg_limit:
             kept_regression.append(line)
             extras.extend(needed)
             used += cost
@@ -1271,7 +1336,7 @@ def compile_lines(ranked: list[Excerpt], budget_tokens: int, state: list[StateIt
         body += [f"  <Regression remembered_by={quoteattr(', '.join(names))}>", *(line.xml for line in kept_regression),
                  "  </Regression>"]
     body += [excerpt_line(e, t) for e, t in chosen if not (v21 and privacy and e.hidden_from)]
-    full_note = PACKET_NOTE.removesuffix("</Note>") + note + "".join(extras) + "</Note>"
+    full_note = PACKET_NOTE.removesuffix("</Note>") + anti_leak + note + "".join(extras) + "</Note>"
     text = "\n".join([PACKET_OPEN, full_note, *body, PACKET_CLOSE])
     return Compiled(text, est(text), [e for e, _ in chosen], ledger)
 
