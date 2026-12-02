@@ -10,6 +10,7 @@
 //@arg reserved_memory_tokens int Max packet tokens; lower the host max context by this much (0 = 4000)
 //@arg deadline_ms int Hard request-path deadline in ms (0 = 3000)
 //@arg inject_position string before_last_user (default) or end
+//@arg inject_role string system (default) or user — use user to avoid system-message hoisting and preserve prompt caching
 //@arg trim_old_turns int 1 = leave old dialogue out in steps once memory and summaries cover it (needs summaries on)
 //@arg keep_recent_turns int Recent turns always sent when trimming; the cut moves in steps of this many (0 = 16, 4-200)
 //@arg route string auto (default) / direct / server — how to reach the sidecar
@@ -19,7 +20,7 @@
 "use strict";
 (() => {
   // src/build.ts
-  var PLUGIN_BUILD = true ? "nmos-build:4fa071a15a77".replace("nmos-build:", "") : "dev";
+  var PLUGIN_BUILD = true ? "nmos-build:e8c60e5783d2".replace("nmos-build:", "") : "dev";
 
   // src/canonical.ts
   function normalizeText(value) {
@@ -574,7 +575,8 @@ ${part}`;
       disabled: v.enabled ? 0 : 1,
       reserved_memory_tokens: Math.min(PANEL_MAX_RESERVED_TOKENS, Math.floor(Number(v.reserved)) > 0 ? Math.floor(Number(v.reserved)) : DEFAULT_RESERVED_TOKENS),
       deadline_ms: Math.min(MAX_DEADLINE_MS, Math.max(200, Math.floor(Number(v.deadline)) || DEFAULT_DEADLINE_MS)),
-      auth_token: v.token.trim()
+      auth_token: v.token.trim(),
+      ...v.injectRole === void 0 ? {} : { inject_role: v.injectRole === "user" ? "user" : "system" }
     };
   }
   function trimArgs(v) {
@@ -1191,6 +1193,13 @@ ${part}`;
     ],
     "conn.url": ["\uC0AC\uC774\uB4DC\uCE74 \uC8FC\uC18C", "Sidecar URL"],
     "conn.route": ["\uACBD\uB85C", "Route"],
+    "conn.inject_role": ["\uAE30\uC5B5 \uC8FC\uC785 \uC5ED\uD560", "Packet role"],
+    "conn.inject_role_system": ["system (\uAE30\uBCF8)", "system (default)"],
+    "conn.inject_role_user": ["user (\uCE90\uC2DC \uBCF4\uC874)", "user (preserve cache)"],
+    "conn.inject_role_hint": [
+      "\uC77C\uBD80 \uBAA8\uB378 API(\uC608: Gemini)\uB294 \uB300\uD654 \uC911\uAC04\uC758 system \uBA54\uC2DC\uC9C0\uB97C \uCD5C\uC0C1\uB2E8\uC73C\uB85C \uD569\uCCD0 \uD504\uB86C\uD504\uD2B8 \uCE90\uC2DC\uB97C \uAE68\uB728\uB9BD\uB2C8\uB2E4. \uCE90\uC2DC \uC801\uC911\uC774 \uD544\uC694\uD558\uBA74 user\uB85C \uBC14\uAFB8\uC138\uC694.",
+      "Some model APIs (e.g. Gemini) hoist mid-chat system messages to the top, breaking prompt caching. Switch to user to preserve prefix caching."
+    ],
     "conn.budget": ["\uAE30\uC5B5 \uC608\uC0B0(\uD1A0\uD070)", "Memory budget (tokens)"],
     "conn.deadline": ["\uC81C\uD55C \uC2DC\uAC04(ms)", "Deadline (ms)"],
     "conn.enabled": ["\uAE30\uC5B5 \uB123\uAE30 \uCF1C\uAE30", "Memory on"],
@@ -2355,10 +2364,18 @@ ${revisionHash}`;
     return false;
   }
   var PACKET_END = "</NarrativeMemory>";
+  function isStandalonePacket(text2) {
+    const trimmed = text2.trim();
+    if (!trimmed.startsWith(PACKET_TAG)) return false;
+    return trimmed.endsWith(PACKET_END) || trimmed.endsWith(`${PACKET_END}
+${GUARD_LINE}`);
+  }
   function hasPacket(prompt, hostMessages) {
     if (!Array.isArray(prompt)) return false;
     if (prompt.some((m) => m?.role === "system" && contentText(m.content).includes(PACKET_TAG))) return true;
-    if (!Array.isArray(hostMessages)) return false;
+    if (!Array.isArray(hostMessages)) {
+      return prompt.some((m) => m?.role === "user" && isStandalonePacket(contentText(m.content)));
+    }
     let chat = null;
     const echoed = (block) => {
       chat ??= hostMessages.map((h) => {
@@ -2444,9 +2461,9 @@ ${revisionHash}`;
     }
     return hostMessages.slice(boundary).map((m) => String(m.chatId ?? "")).filter(Boolean);
   }
-  function injectPacket(prompt, packet, position = "before_last_user", turn = -1) {
+  function injectPacket(prompt, packet, position = "before_last_user", turn = -1, role = "system") {
     if (!packet || hasPacket(prompt)) return prompt;
-    const message = { role: "system", content: packet };
+    const message = { role, content: packet };
     const out = prompt.slice();
     if (position === "end") {
       let index2 = out.length;
@@ -3539,6 +3556,7 @@ ${GUARD_LINE}` : "";
         const marker = findMarker(prompt, chatMarkers);
         const skipIn = (p) => chatMarkers.size === 0 ? chatMarkers : p === prompt ? chatMarkers : historyMarkerIndices(p, messages);
         const position = settings.injectPosition;
+        const role = settings.injectRole === "user" ? "user" : "system";
         const after = landsAfterUserTurn(prompt, messages, position, turn, marker);
         const budget = after ? Math.max(0, settings.reservedMemoryTokens - GUARD_RESERVE_TOKENS) : settings.reservedMemoryTokens;
         const place = (p, packet2, at) => {
@@ -3548,7 +3566,7 @@ ${GUARD_LINE}` : "";
           const here = !marker ? null : p === prompt ? marker : findMarker(p, skipIn(p));
           const lands = here === marker ? after : landsAfterUserTurn(p, messages, position, at, here);
           let out = here ? resolvePlaceholders(p, lands ? withGuard(packet2) : packet2, skipIn(p)) : p;
-          if (!holdsText(out, plain)) out = injectPacket(p, position === "end" ? withGuard(packet2) : packet2, position, at);
+          if (!holdsText(out, plain)) out = injectPacket(p, position === "end" ? withGuard(packet2) : packet2, position, at, role);
           out = stripMarkers(out);
           const held = holdsText(out, plain);
           return { out, placed: held, held };
@@ -9595,6 +9613,12 @@ ${GUARD_LINE}` : "";
     ));
     const url = el("input", { spellcheck: "false" });
     const route = el("select", {}, ...["auto", "direct", "server"].map((v) => el("option", { value: v, text: v })));
+    const injectRole = el(
+      "select",
+      {},
+      el("option", { value: "system", text: L("conn.inject_role_system") }),
+      el("option", { value: "user", text: L("conn.inject_role_user") })
+    );
     const enabled = el("input", { type: "checkbox" });
     const reserved = el("input", { type: "number", min: 100, max: PANEL_MAX_RESERVED_TOKENS });
     const deadline = el("input", { type: "number", min: 200, max: MAX_DEADLINE_MS, step: 100 });
@@ -9607,9 +9631,10 @@ ${GUARD_LINE}` : "";
       el("p", { class: "sub", text: L("conn.sub") }),
       field(L("conn.url"), url),
       field(L("conn.token"), token),
-      el("div", { class: "row" }, field(L("conn.route"), route), field(L("conn.budget"), reserved), field(L("conn.deadline"), deadline)),
+      el("div", { class: "row" }, field(L("conn.route"), route), field(L("conn.inject_role"), injectRole), field(L("conn.budget"), reserved), field(L("conn.deadline"), deadline)),
       el("div", { class: "check" }, enabled, el("span", { text: L("conn.enabled") })),
       el("p", { class: "sub", text: L("conn.hint") }),
+      el("p", { class: "sub", text: L("conn.inject_role_hint") }),
       el("p", { class: "sub", text: L("conn.deadline_hint") })
     ));
     function modelSection(kind, title, sub, presets, onPreset, extra) {
@@ -10005,7 +10030,8 @@ ${GUARD_LINE}` : "";
           enabled: enabled.checked,
           reserved: reserved.value,
           deadline: deadline.value,
-          token: token.value
+          token: token.value,
+          injectRole: injectRole.value
         },
         llm: { ...llm.values(), ...extraValues() },
         emb: emb.values(),
@@ -10226,6 +10252,7 @@ ${GUARD_LINE}` : "";
     async function loadConn() {
       url.value = await deps.getArg("sidecar_url") || "http://127.0.0.1:8790";
       route.value = await deps.getArg("route") || "auto";
+      injectRole.value = await deps.getArg("inject_role") === "user" ? "user" : "system";
       enabled.checked = Number(await deps.getArg("disabled")) !== 1;
       reserved.value = String(Number(await deps.getArg("reserved_memory_tokens")) || DEFAULT_RESERVED_TOKENS);
       deadline.value = String(Number(await deps.getArg("deadline_ms")) || DEFAULT_DEADLINE_MS);
@@ -12715,6 +12742,7 @@ html,body{margin:0;background:${PALETTE.bg}}
     async settings() {
       const [
         position,
+        roleRaw,
         sidecarUrlRaw,
         routeRaw,
         authToken,
@@ -12727,6 +12755,7 @@ html,body{margin:0;background:${PALETTE.bg}}
         keepRecentTurns
       ] = await Promise.all([
         arg("inject_position"),
+        arg("inject_role"),
         arg("sidecar_url"),
         arg("route"),
         arg("auth_token"),
@@ -12747,6 +12776,7 @@ html,body{margin:0;background:${PALETTE.bg}}
         reservedMemoryTokens: positiveInt(reservedMemoryTokens, DEFAULT_RESERVED_TOKENS, MAX_RESERVED_TOKENS),
         deadlineMs: positiveInt(deadlineMs, DEFAULT_DEADLINE_MS, MAX_DEADLINE_MS),
         injectPosition: position === "end" ? "end" : "before_last_user",
+        injectRole: roleRaw === "user" ? "user" : "system",
         language: langOf(language),
         offChats: parseChatIds(offChatsRaw),
         trimOldTurns: Number(trimOldTurns) === 1,

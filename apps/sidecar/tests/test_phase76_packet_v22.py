@@ -916,4 +916,86 @@ def test_section14_self_review_regressions():
     assert [x["id"] for x in dedup_facts_v22(rows_d)] == [1, 2, 3, 4]
 
 
+def test_v22_cast_pins_query_named_addresses_and_persona_addresses():
+    """packet-v22 pins query-named address targets in <Cast>, includes persona->scene addresses,
+    and emits explicit XML `condition="public|private|situational"` attributes while keeping packet-v21 unchanged."""
+    from uuid import uuid4
+    from nmos_sidecar.entities import resolve
+    from nmos_sidecar.retrieval.cast_section import cast_groups
+    from nmos_sidecar.retrieval.options import RecallOptions, Shown
+
+    conv = uuid4()
+    rows = [
+        # Persona status so persona <Cast> group exists in both v21 and v22
+        {"id": 1, "subject": "유진", "subject_type": "character", "predicate": "located_in",
+         "object": "관측소", "object_type": "place", "value": None, "position": 1, "turn": 1,
+         "polarity": "positive", "knowledge": "public", "host_logical_id": "m1"},
+        # Persona addresses target A (older, conditional public & private) and 3 newer targets B/C/D
+        {"id": 2, "subject": "유진", "subject_type": "character", "predicate": "addresses",
+         "object": "도겸", "object_type": "character", "value": "존댓말, '한 이사님'",
+         "address_condition": {"scope": "public", "when": "공식 회의"},
+         "position": 2, "turn": 2, "polarity": "positive", "knowledge": "public", "host_logical_id": "m2"},
+        {"id": 3, "subject": "유진", "subject_type": "character", "predicate": "addresses",
+         "object": "도겸", "object_type": "character", "value": "존댓말, '도겸 씨'",
+         "address_condition": {"scope": "private", "when": "사석"},
+         "position": 3, "turn": 3, "polarity": "positive", "knowledge": "public", "host_logical_id": "m3"},
+        {"id": 4, "subject": "유진", "subject_type": "character", "predicate": "addresses",
+         "object": "해린", "object_type": "character", "value": "반말, '해린아'",
+         "position": 10, "turn": 10, "polarity": "positive", "knowledge": "public", "host_logical_id": "m10"},
+        {"id": 5, "subject": "유진", "subject_type": "character", "predicate": "addresses",
+         "object": "서하", "object_type": "character", "value": "존댓말, '서하 씨'",
+         "position": 11, "turn": 11, "polarity": "positive", "knowledge": "public", "host_logical_id": "m11"},
+        {"id": 6, "subject": "유진", "subject_type": "character", "predicate": "addresses",
+         "object": "이안", "object_type": "character", "value": "존댓말, '선배'",
+         "position": 12, "turn": 12, "polarity": "positive", "knowledge": "public", "host_logical_id": "m12"},
+        # NPC 박정호 addresses 도겸 (older) plus 3 newer targets (해린, 서하, 이안)
+        {"id": 7, "subject": "박정호", "subject_type": "character", "predicate": "addresses",
+         "object": "도겸", "object_type": "character", "value": "냉랭한 존댓말, '한 이사님'",
+         "address_condition": {"scope": "public", "when": None},
+         "position": 4, "turn": 4, "polarity": "positive", "knowledge": "public", "host_logical_id": "m4"},
+        {"id": 8, "subject": "박정호", "subject_type": "character", "predicate": "addresses",
+         "object": "해린", "object_type": "character", "value": "반말, '해린아'",
+         "position": 13, "turn": 13, "polarity": "positive", "knowledge": "public", "host_logical_id": "m13"},
+        {"id": 9, "subject": "박정호", "subject_type": "character", "predicate": "addresses",
+         "object": "서하", "object_type": "character", "value": "다정한 반말, '서하야'",
+         "position": 14, "turn": 14, "polarity": "positive", "knowledge": "public", "host_logical_id": "m14"},
+        {"id": 10, "subject": "박정호", "subject_type": "character", "predicate": "addresses",
+         "object": "이안", "object_type": "character", "value": "반말, '이안이'",
+         "position": 15, "turn": 15, "polarity": "positive", "knowledge": "public", "host_logical_id": "m15"},
+    ]
+    r = resolve(conv, rows, persona="유진")
+    for row in rows:
+        row["subject_entity"] = r.entity(row["subject_type"], row["subject"])
+        if row.get("object"):
+            row["object_entity"] = r.entity(row.get("object_type") or "character", row["object"])
+    view = {"facts": rows, "threads": [], "entities": r.entities(), "excluded": {}, "secrets": []}
+    cast = {r.entity("character", n)["id"]: n for n in ("유진", "박정호", "도겸", "해린", "서하", "이안")}
+    query = "박정호가 도겸에게 인사를 건넨다. 유진도 도겸을 부른다."
+
+    # packet-v22: pins query-named target 도겸 for both 박정호 and persona 유진, with explicit condition="..." XML attrs
+    groups_v22, _ = cast_groups(
+        view, cast, r, query, RecallOptions(policy="packet-v22"),
+        shown_v21=Shown([], frozenset(), v22=True),
+    )
+    by_name_v22 = {name: [line.xml for line in lines] for name, lines in groups_v22}
+    park_v22 = "\n".join(by_name_v22["박정호"])
+    persona_v22 = "\n".join(by_name_v22["유진"])
+    assert "박정호 addresses 도겸" in park_v22
+    assert 'condition="public"' in park_v22
+    assert "유진 addresses 도겸" in persona_v22
+    assert 'condition="public"' in persona_v22
+    assert 'condition="private"' in persona_v22
+
+    # packet-v21: preserves prior behavior (no persona addresses, no condition="..." XML attr, newest-first only)
+    groups_v21, _ = cast_groups(
+        view, cast, r, query, RecallOptions(policy="packet-v21"),
+        shown_v21=Shown([], frozenset(), v22=False),
+    )
+    by_name_v21 = {name: [line.xml for line in lines] for name, lines in groups_v21}
+    assert "박정호 addresses 도겸" not in "\n".join(by_name_v21["박정호"])
+    assert "유진 addresses 도겸" not in "\n".join(by_name_v21["유진"])
+    assert 'condition="' not in "\n".join(by_name_v21["박정호"])
+
+
+
 

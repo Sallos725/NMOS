@@ -23,6 +23,7 @@ from ..packet import (
     SETTLED_POLICIES,
     TOLD_POLICIES,
     V21_POLICIES,
+    V22_POLICIES,
     hidden_entry,
 )
 from ..predicates import address_slot
@@ -62,16 +63,50 @@ CAST_PREDICATES_V21 = (*CAST_PREDICATES, "addresses", "vital_status", "holds_ran
 CAST_ONTOLOGY = ("vital_status", "holds_rank", "cover_identity")  # packet-v21: one each, the newest, as extras
 
 
+def _select_address_slots(
+    rows: Iterable[dict[str, Any]],
+    eligible: Callable[[dict[str, Any]], bool],
+    limit: int,
+    priority_target: Callable[[dict[str, Any]], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Select up to `limit` target characters' `addresses` slots (public, private, and up to
+    `SITUATIONAL_ADDRESS_MAX` situational slots per target). When `priority_target` is given (packet-v22),
+    targets mentioned in the current query are placed ahead of unmentioned ones."""
+    ordered = sorted(
+        (f for f in rows if f["predicate"] == "addresses" and f.get("polarity") != "negative"
+         and f.get("object") and f.get("subject_type") in (None, "character") and eligible(f)),
+        key=(lambda f: (bool(priority_target(f)), f["position"])) if priority_target else (lambda f: f["position"]),
+        reverse=True,
+    )
+    whom: list[str] = []
+    slots: dict[str, dict[tuple[str, ...], dict[str, Any]]] = {}
+    for f in ordered:
+        k = norm(f["object"])
+        if k not in slots:
+            if len(whom) >= limit:
+                continue
+            whom.append(k)
+            slots[k] = {}
+        held = slots[k]
+        slot = address_slot(f)
+        situational = sum(1 for x in held if x[0] == "situational")
+        if slot not in held and (slot[0] != "situational" or situational < SITUATIONAL_ADDRESS_MAX):
+            held[slot] = f
+    return [f for k in whom for f in slots[k].values()]
+
+
 def cast_facts_v21(facts: list[dict[str, Any]], to_persona: Callable[[dict[str, Any]], bool],
                    to_cast: Callable[[dict[str, Any]], bool],
-                   containers: Mapping[str, dict[str, Any]] | None = None
+                   containers: Mapping[str, dict[str, Any]] | None = None,
+                   priority_target: Callable[[dict[str, Any]], bool] | None = None,
                    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """packet-v21's <Cast> group, as (what `cast_facts` picks: the Inspector's rule and packet-v20's group, unchanged;
     the extra lines): the character's newest feeling toward each other scene character (`to_cast`, not the persona), at
     most CAST_PEERS of them, and how they address the persona and each other scene character, at most CAST_PEERS + 1
-    of them, newest first. A form of address is one line per condition slot (PHASE-64, `predicates.address_slot`): a
-    pair's public and private forms both show, each with its label, and its situational ones at most
-    `facts.SITUATIONAL_ADDRESS_MAX`, the newest, as everywhere else."""
+    of them, newest first (or query-named targets first under packet-v22 via `priority_target`). A form of address is
+    one line per condition slot (PHASE-64, `predicates.address_slot`): a pair's public and private forms both show,
+    each with its label, and its situational ones at most `facts.SITUATIONAL_ADDRESS_MAX`, the newest, as everywhere
+    else."""
     pick = cast_facts(facts, to_persona)
     newest = sorted((f for f in facts if f.get("polarity") != "negative" and f.get("object")
                      and f.get("subject_type") in (None, "character")), key=lambda f: f["position"], reverse=True)
@@ -95,24 +130,23 @@ def cast_facts_v21(facts: list[dict[str, Any]], to_persona: Callable[[dict[str, 
                 and len(seen) < CAST_PEERS:
             seen.add(norm(f["object"]))
             extra.append(f)
-    whom: list[str] = []
-    slots: dict[str, dict[tuple[str, ...], dict[str, Any]]] = {}
-    for f in newest:
-        if f["predicate"] != "addresses" or not (to_persona(f) or to_cast(f)):
-            continue
-        k = norm(f["object"])
-        if k not in slots:
-            if len(whom) >= CAST_PEERS + 1:
-                continue
-            whom.append(k)
-            slots[k] = {}
-        held = slots[k]
-        slot = address_slot(f)
-        situational = sum(1 for x in held if x[0] == "situational")
-        if slot not in held and (slot[0] != "situational" or situational < SITUATIONAL_ADDRESS_MAX):
-            held[slot] = f
-    extra += [f for k in whom for f in slots[k].values()]
+    extra += _select_address_slots(
+        newest,
+        lambda f: to_persona(f) or to_cast(f),
+        CAST_PEERS + 1,
+        priority_target=priority_target,
+    )
     return pick, extra
+
+
+def persona_address_facts(
+    facts: list[dict[str, Any]],
+    to_cast: Callable[[dict[str, Any]], bool],
+    priority_target: Callable[[dict[str, Any]], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """packet-v22: how the persona addresses scene characters (query-named targets prioritized first, up to
+    `CAST_PEERS + 1` targets, honoring per-condition slots)."""
+    return _select_address_slots(facts, to_cast, CAST_PEERS + 1, priority_target=priority_target)
 
 
 def _extra(line: Line, bundle: Any = True) -> Line:
@@ -168,8 +202,14 @@ def cast_groups(view: dict[str, Any], cast: dict[str, str], r: Any, query: str, 
     scene characters (`cast_facts_v21`), lines are written by `entry_v21` (feeling detail, no public clause that says a
     secret), and the persona has a group of its own after the others (`persona_cast_facts`)."""
     v21 = shown_v21 is not None
+    v22 = v21 and options.policy in V22_POLICIES
     persona = scene.key(r, scene.PERSONA)
     said = norm(query)
+    named_keys = (
+        frozenset(k for k in cast if any(n in said for n in scene.names({k: cast[k]}, r, aliases)))
+        if v22 and said else frozenset()
+    )
+    priority_target = (lambda f: scene.key(r, f["object"]) in named_keys) if named_keys else None
     left_out = frozenset(view.get("excluded") or ())  # PHASE-47: not a character, so no <Cast> group
     order = [k for k in cast if k != persona and str(k) not in left_out and k not in added]
     if aliases is not None:
@@ -216,7 +256,7 @@ def cast_groups(view: dict[str, Any], cast: dict[str, str], r: Any, query: str, 
         more: list[dict[str, Any]] = []
         if v21:
             pick, more = cast_facts_v21(own, to_persona, lambda f: scene.key(r, f["object"]) in others - {k},
-                                        containers)
+                                        containers, priority_target=priority_target)
             # a pair's slots show together or not at all: with one of them private here (or withheld), the pair's
             # forms of address stay in lead and <Private>, as packet-v20 has them
             more = [f for f in more if f["predicate"] != "addresses"
@@ -250,6 +290,20 @@ def cast_groups(view: dict[str, Any], cast: dict[str, str], r: Any, query: str, 
         own = [f for f in mine.get(persona, []) if not f.get("carried")]
         lines = [_extra(entry_v21(f, False, before, cause, options.history_marks, shown_v21, happened=happened))
                  for f in persona_cast_facts(own)]
+        if v22:  # packet-v22: persona's own forms of address toward scene characters (query-named first)
+            p_addrs = [
+                f for f in persona_address_facts(
+                    own,
+                    lambda f: scene.key(r, f["object"]) in others,
+                    priority_target=priority_target,
+                )
+                if (persona, scene.key(r, f["object"])) not in unshown_pairs
+            ]
+            lines += [
+                _extra(entry_v21(f, False, before, cause, options.history_marks, shown_v21, happened=happened),
+                       f"addresses:{norm(f['object'])}")
+                for f in p_addrs
+            ]
         if lines:
             groups.append((cast[persona], lines))
             used |= {line.ref.get("assertion") for line in lines if not line.marks.get(CAST_EXTRA)}
@@ -387,7 +441,7 @@ def gone_lines(view: dict[str, Any], r: Any, cast: dict[str, str], now: int | No
     before, cause = options.policy in BEFORE_POLICIES, options.policy in CAUSE_POLICIES
     v21 = options.policy in V21_POLICIES
     if v21:  # packet-v21: a public gone line drops a clause that would say a secret (`entry_v21`)
-        shown = Shown(view.get("secrets") or [], scene.names(cast, r, aliases))
+        shown = Shown(view.get("secrets") or [], scene.names(cast, r, aliases), v22=options.policy in V22_POLICIES)
         return [entry_v21(f, _private(f, cast, r, True), before, cause, options.history_marks, shown, gone=True,
                           happened=options.policy in HAPPENED_POLICIES) for f in gone_rows(view, r, now, v21=True)]
     return [fact_entry(f, scene.private(f, cast, r), before, cause, options.history_marks, gone=True,

@@ -2,7 +2,7 @@
 
 import type { HostPort, Settings, StatusInfo } from './core';
 import { langOf, t } from './i18n';
-import type { InjectPosition } from './prompt';
+import type { InjectPosition, InjectRole } from './prompt';
 import type { HostCard, HostLoreEntry } from './canon';
 import { CHAT_OFF_ARG, createChatSwitch, parseChatIds, type ChatState } from './chatoff';
 import type { HostChat, HostPersonas } from './types';
@@ -65,6 +65,7 @@ export const risuHost: HostPort = {
   async settings(): Promise<Settings> {
     const [
       position,
+      roleRaw,
       sidecarUrlRaw,
       routeRaw,
       authToken,
@@ -77,6 +78,7 @@ export const risuHost: HostPort = {
       keepRecentTurns,
     ] = await Promise.all([
       arg('inject_position'),
+      arg('inject_role'),
       arg('sidecar_url'),
       arg('route'),
       arg('auth_token'),
@@ -97,6 +99,7 @@ export const risuHost: HostPort = {
       reservedMemoryTokens: positiveInt(reservedMemoryTokens, DEFAULT_RESERVED_TOKENS, MAX_RESERVED_TOKENS),
       deadlineMs: positiveInt(deadlineMs, DEFAULT_DEADLINE_MS, MAX_DEADLINE_MS),
       injectPosition: (position === 'end' ? 'end' : 'before_last_user') as InjectPosition,
+      injectRole: (roleRaw === 'user' ? 'user' : 'system') as InjectRole,
       language: langOf(language),
       offChats: parseChatIds(offChatsRaw),
       trimOldTurns: Number(trimOldTurns) === 1,

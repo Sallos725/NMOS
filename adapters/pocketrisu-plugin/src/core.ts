@@ -14,7 +14,7 @@ import { bodyKey, createManifestBuilder, hashPayload, type Bodies } from './mani
 import type { ActivityEvent } from './hud';
 import { findMarker, holdsText, MEMORY_MARKER, resolvePlaceholders, stripMarkers } from './placement';
 import { GUARD_RESERVE_TOKENS, hasPacket, historyMarkerIndices, inContextIds, injectPacket, landsAfterUserTurn,
-  matchPromptToHost, queryTexts, userTurnIndex, withGuard, type InjectPosition } from './prompt';
+  matchPromptToHost, queryTexts, userTurnIndex, withGuard, type InjectPosition, type InjectRole } from './prompt';
 import { canTrimPrompt, createTrimScan, trimPrompt } from './trim';
 import type { DeltaReconcileRequest, HostChat, HostMessage, HostPersonas, ManifestMessage, PromptMessage,
   ReconcileRequest } from './types';
@@ -27,6 +27,8 @@ export interface Settings {
   reservedMemoryTokens: number;
   deadlineMs: number;
   injectPosition: InjectPosition;
+  /** Message role used when injecting the packet ('system' default; 'user' preserves prefix cache on providers that hoist system messages). */
+  injectRole?: InjectRole;
   /** 'direct' = browser fetch (proxy fallback); 'server' = always via the PocketRisu server. */
   route: 'direct' | 'server';
   language: Lang;
@@ -1155,6 +1157,7 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
       const skipIn = (p: PromptMessage[]): Set<number> => (chatMarkers.size === 0 ? chatMarkers
         : p === prompt ? chatMarkers : historyMarkerIndices(p, messages));
       const position = settings.injectPosition;
+      const role: InjectRole = settings.injectRole === 'user' ? 'user' : 'system';
       const after = landsAfterUserTurn(prompt, messages, position, turn, marker);
       const budget = after ? Math.max(0, settings.reservedMemoryTokens - GUARD_RESERVE_TOKENS) : settings.reservedMemoryTokens;
       // `at`: the latest user turn's index in `p` (the trimmed prompt's, once old dialogue is left out).
@@ -1169,7 +1172,7 @@ export function createAdapter(host: HostPort, onActivity?: (event: ActivityEvent
         const here = !marker ? null : p === prompt ? marker : findMarker(p, skipIn(p));
         const lands = here === marker ? after : landsAfterUserTurn(p, messages, position, at, here);
         let out = here ? resolvePlaceholders(p, lands ? withGuard(packet) : packet, skipIn(p)) : p;
-        if (!holdsText(out, plain)) out = injectPacket(p, position === 'end' ? withGuard(packet) : packet, position, at);
+        if (!holdsText(out, plain)) out = injectPacket(p, position === 'end' ? withGuard(packet) : packet, position, at, role);
         out = stripMarkers(out);
         const held = holdsText(out, plain);
         return { out, placed: held, held };

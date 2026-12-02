@@ -326,7 +326,7 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
             _join_pins(g, view, r, query, options, pins)
         # packet-v21: how a line is written (feeling detail; no public clause that says a secret), and <Cast> and the gone
         # pins chosen before threads and facts, so the lines they take leave their slots to the next ones
-        shown21 = Shown(view.get("secrets") or [], scene.names(g.cast, r, aliases)) if v21 and r is not None else None
+        shown21 = Shown(view.get("secrets") or [], scene.names(g.cast, r, aliases), v22=v22) if v21 and r is not None else None
         claimed: set[Any] = set()
         early_cast: tuple[list[tuple[str, list[Line]]], set[Any]] | None = None
         if v21 and options.policy in CAST_POLICIES and r is not None:

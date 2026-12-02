@@ -289,9 +289,11 @@ class Gathered:
 @dataclass(frozen=True)
 class Shown:
     """packet-v21's way of writing a fact line (`entry_v21`): the open secrets and who is in the scene, so a public
-    line drops a clause that would say a secret aloud, and whether to write the feeling detail."""
+    line drops a clause that would say a secret aloud, and whether to write the feeling detail. Under packet-v22
+    (`v22=True`), conditioned facts also emit an explicit `condition="public|private|situational"` XML attribute."""
     secrets: list[dict[str, Any]] = field(default_factory=list)
     present: frozenset[str] = frozenset()
+    v22: bool = False
 
 
 def compile_gathered(g: Gathered, budget: int, policy: str) -> Compiled:

@@ -46,6 +46,7 @@ describe('Part 1: host.ts parallelized IPC', () => {
           inFlight--;
           const values: Record<string, string | number> = {
             inject_position: 'end',
+            inject_role: 'user',
             sidecar_url: urlValue,
             route: 'auto',
             auth_token: 'tok-1',
@@ -63,9 +64,9 @@ describe('Part 1: host.ts parallelized IPC', () => {
     };
 
     const pending = risuHost.settings();
-    // All 11 IPC calls must already be in flight before a single one resolves.
-    expect(maxInFlight).toBe(11);
-    expect(seenKeys).toHaveLength(11);
+    // All 12 IPC calls must already be in flight before a single one resolves.
+    expect(maxInFlight).toBe(12);
+    expect(seenKeys).toHaveLength(12);
     while (resolvers.length) resolvers.shift()!();
     const s1 = await pending;
     expect(s1).toMatchObject({
@@ -76,6 +77,7 @@ describe('Part 1: host.ts parallelized IPC', () => {
       reservedMemoryTokens: 2048,
       deadlineMs: 4500,
       injectPosition: 'end',
+      injectRole: 'user',
       language: 'en',
       offChats: ['c-off'],
       trimOldTurns: true,
@@ -85,7 +87,7 @@ describe('Part 1: host.ts parallelized IPC', () => {
     // Second call must NOT be cached: updated URL/route is picked up fresh.
     urlValue = 'http://192.168.1.5:8790';
     const pending2 = risuHost.settings();
-    expect(resolvers).toHaveLength(11);
+    expect(resolvers).toHaveLength(12);
     while (resolvers.length) resolvers.shift()!();
     const s2 = await pending2;
     expect(s2.sidecarUrl).toBe('http://192.168.1.5:8790');

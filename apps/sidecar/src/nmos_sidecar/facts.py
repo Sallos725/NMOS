@@ -2221,9 +2221,20 @@ def happened_attr(a: dict[str, Any]) -> str:
     return f' happened="{escape(when, {chr(34): "&quot;"})}"' if when else ""
 
 
+def _condition_attr(f: dict[str, Any]) -> str:
+    """packet-v22: explicit XML `condition="public|private|situational"` attribute on conditioned facts."""
+    cond = (f.get("address_condition") if f.get("predicate") == "addresses"
+            else f.get("condition") if slotted(f.get("predicate")) else None)
+    if isinstance(cond, Mapping):
+        scope = cond.get("scope")
+        if scope in ("public", "private", "situational"):
+            return f' condition="{scope}"'
+    return ""
+
+
 def fact_line(f: dict[str, Any], before: bool = False, cause: bool = False, marks: bool = False,
               gone: bool = False, happened: bool = False, body: str | None = None,
-              strip_valueless: bool = False) -> str:
+              strip_valueless: bool = False, condition_attr: bool = False) -> str:
     """One <Fact> with its knowledge marks exactly as stored (D19): knowledge="public", or known_by /
     hidden_from for limited facts, or no mark at all when who knows is unknown. A negated fact is
     explicitly not (or no longer) true (ADR 0013). A disputed fact carries what contradicts it in the same
@@ -2233,10 +2244,13 @@ def fact_line(f: dict[str, Any], before: bool = False, cause: bool = False, mark
     PHASE-60 S3), the status line of a character who is dead or gone is marked so (ADR 0082 item 3). With `happened`
     (packet-v20, PHASE-60 S7), a fact that says when it happened carries it right after its turn. `body`: the line's
     text in place of `fact_text` (a told line, `told_entry`). A carried row (ADR 0085) says where it comes from in
-    place of its turn (`_from_attr`)."""
+    place of its turn (`_from_attr`). With `condition_attr` (packet-v22), a conditioned fact also emits an explicit
+    `condition="public|private|situational"` XML attribute."""
     attrs = f" kind={quoteattr(f['predicate'])}" + _from_attr(f)
     if happened:
         attrs += happened_attr(f)
+    if condition_attr:
+        attrs += _condition_attr(f)
     if f.get("locked"):
         attrs += ' locked="true"'
     if gone:
@@ -2341,7 +2355,7 @@ def _marks(f: dict[str, Any]) -> dict[str, Any]:
 
 def fact_entry(f: dict[str, Any], private: bool = False, before: bool = False, cause: bool = False,
                marks: bool = False, gone: bool = False, happened: bool = False,
-               strip_valueless: bool = False) -> Line:
+               strip_valueless: bool = False, condition_attr: bool = False) -> Line:
     """A fact as a packet line with its provenance (ADR 0027): the assertion, and the words a reply can
     echo (its value, else its object). `private`: only some characters in the scene know it (ADR 0034).
     `before`: name the version a standing fact replaced (packet-v5, ADR 0038); `cause`: the stated cause (ADR 0040);
@@ -2350,7 +2364,8 @@ def fact_entry(f: dict[str, Any], private: bool = False, before: bool = False, c
     PHASE-60 S7)."""
     content = (f.get("object") or "") if (strip_valueless and not takes_value(f.get("predicate"), READ_REGISTRY)) else (
         f.get("value") or f.get("object") or "")
-    return Line("fact", fact_line(f, before, cause, marks, gone, happened, strip_valueless=strip_valueless),
+    return Line("fact", fact_line(f, before, cause, marks, gone, happened, strip_valueless=strip_valueless,
+                                  condition_attr=condition_attr),
                 _ref(f), f.get("turn"), fact_text(f, strip_valueless=strip_valueless), content,
                 {**_marks(f), "gone": True} if gone else _marks(f), private)
 
