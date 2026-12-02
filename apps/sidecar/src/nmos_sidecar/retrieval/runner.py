@@ -280,7 +280,7 @@ def retrieve(conn: psycopg.Connection, request: Any, options: RecallOptions) -> 
             Jsonb([brief(c) for c in g.excluded]),
             compiled.tokens,
             Jsonb({**timings, "lexical_mode": g.lexical_note, "keyword_mode": g.keyword_note,
-                   "rerank_mode": g.rerank_note,
+                   **({"rerank_mode": g.rerank_note} if options.reranker is not None else {}),
                    "keyword_withheld": g.keyword_withheld, "quote_withheld": g.quote_withheld,
                    "rested": rested(g, compiled), "below_floor": below_floor(g, compiled),
                    "vector_mode": g.vector_note,
