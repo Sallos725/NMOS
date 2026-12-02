@@ -247,6 +247,8 @@ _NOUN_PARTICLES_V22 = _NOUN_PARTICLES_V21 | frozenset({"께서", "께", "한테�
 _AFTER_FINAL_V22 = {**_AFTER_FINAL, "이라고": True}
 STOP_WORDS_V22 = STOP_WORDS_V21 | frozenset({
     "완전", "솔직히", "아무튼", "어쨌든", "일단", "잠깐", "혹시나", "갑자기", "왠지",
+    "묻는다", "물었다", "말한다", "말했다", "웃으며", "라고", "이라고", "했는지",
+    "나를", "너를", "나한테", "너한테", "우리", "우리가", "말해봐", "그대로",
     "have", "has", "had", "been", "from", "they", "them", "their", "she", "her", "his", "him",
     "would", "could", "should", "just", "like", "there", "here", "really", "well", "then",
     "also", "very", "some", "more", "into",

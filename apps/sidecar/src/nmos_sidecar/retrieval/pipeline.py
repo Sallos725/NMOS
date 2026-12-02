@@ -101,6 +101,7 @@ from .casting import (
     _aliases,
     _join_pins,
     _scene_cast,
+    _side_names,
     entity_note_lines,
     persona_question_names,
     persona_threads,
@@ -146,7 +147,7 @@ from .gating import (
     soft_order_threads_v22,
     with_slot_siblings,
 )
-from .stale import _ended_role, _replaced_judge, ended_role_kept
+from .stale import CALLED, _FIRST_PERSON_REF_V22, _ended_role, _replaced_judge, ended_role_kept
 from .cast_section import cast_groups, gone_rows, pin_gone, return_marks, settled_lines, told_lines
 from .epistemic import belief_lines, carried_story, forgot_lines, regression_lines
 from .graph import expand_two_hop
@@ -413,6 +414,36 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
             if v22:  # packet-v22 (PHASE-76): pre-cap Fact<->Fact dedup frees slots wasted on near-duplicates
                 ranked = dedup_facts_v22(ranked)
             facts = _grown(ranked[:options.facts_limit], ranked, fill_facts)
+            if v22 and r is not None and CALLED.search(query):
+                # packet-v22: when the question asks how someone addresses someone else, a current positive
+                # `addresses` fact that `<Cast>` withheld solely because it is private (known_by subset of scene)
+                # AND `relevant_facts` skipped solely because its turn is still `in_context` would otherwise fall
+                # through the cracks, leaving older recalled excerpts unchallenged. Surface it safely into `facts`
+                # so `entry_v21(..., private=True)` fences it inside `<Private>` (Invariant 7 intact).
+                q_flat = " ".join(query.casefold().split())
+                has_fp = bool(_FIRST_PERSON_REF_V22.search(query))
+                have_ids = {f["id"] for f in facts} | claimed
+                extra_addr: list[dict[str, Any]] = []
+                for f in view["facts"]:
+                    if (f["predicate"] != "addresses" or f.get("polarity") == "negative" or f.get("carried")
+                            or f["id"] in have_ids or f.get("host_logical_id") not in in_context
+                            or not f.get("object")):
+                        continue
+                    if not _private(f, g.cast, r, v21):
+                        continue
+                    if options.narrator and not scene.narrator_knows(f, options.narrator, r):
+                        continue
+                    subj_ok = any(n in q_flat for n in _side_names(f, "subject", r, aliases))
+                    obj_side = _side_names(f, "object", r, aliases)
+                    obj_ok = (any(n in q_flat for n in obj_side)
+                              or (has_fp and r.is_persona(f.get("object_type"), f.get("object"))))
+                    if subj_ok and obj_ok:
+                        extra_addr.append(f)
+                        have_ids.add(f["id"])
+                        g.named.add(str(f["id"]))
+                if extra_addr:
+                    extra_addr.sort(key=lambda f: f["position"], reverse=True)
+                    facts = extra_addr + facts
             if v21:  # packet-v21: a conditioned fact's other slots come with it (PHASE-66 read side)
                 facts = with_slot_siblings(facts, view["facts"], in_context, r)
             if v22 and not is_unrelated and r is not None:
@@ -794,7 +825,7 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
                 extra += _turn_messages(conn, head, met, met + quotes.TURN_SPAN, upto, cut, options.replies_only)
         searched, rarity, g.quote_note = _quote_messages(conn, head, quotes.query_words(query, v21=v21, v22=v22),
                                                          upto, cut, options.replies_only,
-                                                         **({"v22": True} if v22 else {}))
+                                                         **({"v22": True, "first": first} if v22 else {}))
         seen = {str(c["id"]) for c in found}
         g.quote_only = {str(c["id"]) for c in extra + searched} - {str(c["id"]) for c in g.candidates}
         for c in extra + searched:
@@ -803,13 +834,17 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
                 seen.add(str(c["id"]))
         known = (_quote_speakers(conn, [c["id"] for c in found], options.extractor_key, known_at, any_generation=True)
                  if v21 else _quote_speakers(conn, [c["id"] for c in found], options.extractor_key, known_at))  # PHASE-45 S3
-        if known and resolution is not None:  # the speaker rule writes the persona's lines as "{{user}}"
-            me = next((e for e in resolution.entities() if e.get("persona") and e.get("name")), None)
-            if me is not None:
-                names = {norm(PERSONA): me["name"], **names}
+        me = (next((e for e in resolution.entities() if e.get("persona") and e.get("name")), None)
+              if resolution is not None else None)
+        if known and me is not None:  # the speaker rule writes the persona's lines as "{{user}}"
+            names = {norm(PERSONA): me["name"], **names}
         picked = quotes.pick(found, query, names, _last_position(conn, head, upto), first, rarity, met, known,
-                             **({"v22": True} if v22 else ({"v21": True} if v21 else {})))
+                             **({"v22": True, "persona_name": me["name"] if me else None} if v22
+                                else ({"v21": True} if v21 else {})))
         g.quotes = len(picked)
+        if v22 and picked:
+            quoted_ids = {q.revision_id for q in picked}
+            g.ranked = [e for e in g.ranked if e.quote or e.revision_id not in quoted_ids]
         g.ranked = [Excerpt(turn=q.turn if by_turn else q.position, speaker=q.speaker or "", text=q.text,
                             score=q.score, revision_id=q.revision_id, position=q.position, cut_ok=False, quote=True)
                     for q in picked] + g.ranked
@@ -856,6 +891,22 @@ def gather(conn: psycopg.Connection, head: UUID, query: str, previous_ai: str, i
                 kept.append(e)
             elif not any(summaries.leaks(form, view["secrets"], present) for form in (e.text, e.short) if form):
                 kept.append(dataclasses.replace(e, cut_ok=False))  # the forms checked are the only ones placed
+            elif v22 and not options.strict and not options.narrator:
+                # packet-v22 (K30): when a 600-char quote/excerpt window swallows an unrelated secret sentence
+                # several sentences away, try sentence-level masking (`summaries.mask_leaks`) and re-verify
+                # whole-string `summaries.leaks(...) == []` (Invariant 7). If nothing safe (or no quote) survives,
+                # hard-withhold exactly as before.
+                mt, _ = summaries.mask_leaks(e.text, view["secrets"], present)
+                ms = summaries.mask_leaks(e.short, view["secrets"], present)[0] if e.short else ""
+                forms_ok = (bool(mt) and len(mt) >= 12
+                            and (not e.quote or bool(quotes.QUOTE_V21.search(mt)))
+                            and not summaries.leaks(mt, view["secrets"], present)
+                            and (not ms or not summaries.leaks(ms, view["secrets"], present)))
+                if forms_ok:
+                    kept.append(dataclasses.replace(e, text=mt, short=ms, cut_ok=False))
+                elif options.policy in LABEL_POLICIES:
+                    g.hidden_entries.append(hidden_entry("quote" if e.quote else "excerpt",
+                                                         {"revision": e.revision_id}, e.turn, "secret_gate"))
             elif options.policy in LABEL_POLICIES:
                 g.hidden_entries.append(hidden_entry("quote" if e.quote else "excerpt",
                                                      {"revision": e.revision_id}, e.turn, "secret_gate"))
