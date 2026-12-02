@@ -285,11 +285,13 @@ def entry_v21(f: dict[str, Any], private: bool, before: bool, cause: bool, marks
         if before and any(present_leaks(fact_text(h, strip_valueless=True), shown.secrets, shown.present)
                           for h in (earlier(f, marks), first_version(f, marks)) if h):
             before = False  # its `before` and `first` clauses would say the secret: the line names neither
-    line = fact_entry(row, private, before, cause, marks, gone=gone, happened=happened, strip_valueless=True)
+    cond_attr = bool(shown.v22)
+    line = fact_entry(row, private, before, cause, marks, gone=gone, happened=happened,
+                      strip_valueless=True, condition_attr=cond_attr)
     if inline := feeling_inline(f):
         line = dataclasses.replace(line, xml=fact_line(row, before, cause, marks, gone, happened,
                                                        body=fact_text(row, strip_valueless=True) + inline,
-                                                       strip_valueless=True))
+                                                       strip_valueless=True, condition_attr=cond_attr))
     return guise_marked(_scoped(line, f, True), f)
 
 

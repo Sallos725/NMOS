@@ -102,6 +102,8 @@ describe('batch save', () => {
     expect(configBody(['conn'], edited)).toEqual({});
     expect(connArgs(edited.conn)).toEqual({ sidecar_url: 'http://10.0.0.2:8790', route: 'server', disabled: 1,
       reserved_memory_tokens: 4000, deadline_ms: 1200, auth_token: 's3cret' });  // the token, trimmed (audit F27)
+    expect(connArgs({ ...edited.conn, injectRole: 'user' }).inject_role).toBe('user');
+    expect(connArgs({ ...edited.conn, injectRole: 'other' }).inject_role).toBe('system');
   });
 
   it("picks the PC's own Ollama address on a bundle (audit F18)", () => {

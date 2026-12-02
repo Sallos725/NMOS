@@ -171,7 +171,7 @@ describe('panel', () => {
     save.click();
     await vi.waitFor(() => expect(save.disabled).toBe(false));
     const bar = panel.querySelector('.bar .text')!;
-    expect(bar.textContent).toContain(`${failed === 'route' ? 1 : 0}/6 settings confirmed saved`);
+    expect(bar.textContent).toContain(`${failed === 'route' ? 1 : 0}/7 settings confirmed saved`);
     expect(bar.textContent).toContain('host connection write failed');
     expect(args.sidecar_url).toBe(failed === 'route' ? url.value : 'http://127.0.0.1:8790');
     expect(calls.filter(([method]) => method === 'PUT')).toEqual([]);
@@ -200,7 +200,7 @@ describe('panel', () => {
     await vi.waitFor(() => expect(button('Save')).toBeDefined());
     expect(document.getElementById('nmos-panel')).toBe(panel);
     expect(button('Save').disabled).toBe(false);
-    expect(panel.querySelector('.bar .text')!.textContent).toContain('1/6 settings confirmed saved');
+    expect(panel.querySelector('.bar .text')!.textContent).toContain('1/7 settings confirmed saved');
     expect(panel.querySelector('.bar .text')!.textContent).toContain('host connection write failed');
     d.setArg = setArg;
     button('Close').click();

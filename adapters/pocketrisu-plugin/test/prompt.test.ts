@@ -127,6 +127,18 @@ describe('injection (H2 idempotency)', () => {
     expect(injectPacket(mainPrompt, '')).toBe(mainPrompt);
   });
 
+  it('supports injecting the packet with role=user for prefix-cache preservation and remains idempotent', () => {
+    const out = injectPacket(mainPrompt, packet, 'before_last_user', -1, 'user');
+    expect(out.map((m) => m.role)).toEqual(['system', 'user', 'assistant', 'user', 'user']);
+    expect(out[3]?.content).toBe(packet);
+    expect(hasPacket(out)).toBe(true);
+    expect(injectPacket(out, packet, 'before_last_user', -1, 'user')).toBe(out);
+
+    const endOut = injectPacket(mainPrompt, withGuard(packet), 'end', -1, 'user');
+    expect(endOut.at(-1)).toEqual({ role: 'user', content: withGuard(packet) });
+    expect(hasPacket(endOut)).toBe(true);
+  });
+
   it('places end injection before a trailing run of assistant prefill messages', () => {
     const onePrefill: PromptMessage[] = [
       ...mainPrompt,

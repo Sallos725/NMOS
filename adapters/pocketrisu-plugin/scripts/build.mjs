@@ -18,6 +18,7 @@ const header = [
   '//@arg reserved_memory_tokens int Max packet tokens; lower the host max context by this much (0 = 4000)',
   '//@arg deadline_ms int Hard request-path deadline in ms (0 = 3000)',
   '//@arg inject_position string before_last_user (default) or end',
+  '//@arg inject_role string system (default) or user — use user to avoid system-message hoisting and preserve prompt caching',
   '//@arg trim_old_turns int 1 = leave old dialogue out in steps once memory and summaries cover it (needs summaries on)',
   '//@arg keep_recent_turns int Recent turns always sent when trimming; the cut moves in steps of this many (0 = 16, 4-200)',
   '//@arg route string auto (default) / direct / server — how to reach the sidecar',

@@ -159,16 +159,25 @@ export function isMainGeneration(prompt: PromptMessage[], mode: unknown, hostMes
 
 const PACKET_END = '</NarrativeMemory>';
 
+function isStandalonePacket(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith(PACKET_TAG)) return false;
+  return trimmed.endsWith(PACKET_END) || trimmed.endsWith(`${PACKET_END}\n${GUARD_LINE}`);
+}
+
 /**
  * Whether the prompt already holds our packet (a retry, H2). A system message with the tag is one. With the chat's
- * messages, so is any other message (a preset's `[NMOS.memory]` in a user or assistant block) holding a whole packet,
- * the tag to its end, that is not text of the chat: a reply or user message quoting the tag, or pasting a packet, must
- * not stop memory.
+ * messages, so is any other message (a preset's `[NMOS.memory]` or an `inject_role=user` packet) holding a whole
+ * packet, the tag to its end, that is not text of the chat: a reply or user message quoting the tag, or pasting a
+ * packet, must not stop memory. Without `hostMessages`, a standalone user packet injected by `injectPacket` with
+ * `role: 'user'` is also recognized for idempotency.
  */
 export function hasPacket(prompt: PromptMessage[], hostMessages?: HostMessage[]): boolean {
   if (!Array.isArray(prompt)) return false;
   if (prompt.some((m) => m?.role === 'system' && contentText(m.content).includes(PACKET_TAG))) return true;
-  if (!Array.isArray(hostMessages)) return false;
+  if (!Array.isArray(hostMessages)) {
+    return prompt.some((m) => m?.role === 'user' && isStandalonePacket(contentText(m.content)));
+  }
   let chat: { raw: string; clean: string }[] | null = null;
   const echoed = (block: string): boolean => {
     chat ??= hostMessages.map((h) => {
@@ -307,17 +316,19 @@ export function inContextIds(
 }
 
 export type InjectPosition = 'before_last_user' | 'end';
+export type InjectRole = 'system' | 'user';
 
 /**
- * Returns a new prompt array with the packet as a system message; never mutates the input.
- * `before_last_user` places it before the user turn (`turn`, from userTurnIndex), or before the last
- * user message when the turn is unknown. A preset may split the turn over several user messages (an
- * opening wrapper, then the text), so the packet goes before the whole run of user messages.
+ * Returns a new prompt array with the packet as a `role` message (`system` by default, or `user` to avoid
+ * system-message hoisting on providers that merge all system messages at the top of the prompt); never mutates
+ * the input. `before_last_user` places it before the user turn (`turn`, from userTurnIndex), or before the last
+ * user message when the turn is unknown. A preset may split the turn over several user messages (an opening
+ * wrapper, then the text), so the packet goes before the whole run of user messages.
  */
 export function injectPacket(prompt: PromptMessage[], packet: string, position: InjectPosition = 'before_last_user',
-                             turn = -1): PromptMessage[] {
+                             turn = -1, role: InjectRole = 'system'): PromptMessage[] {
   if (!packet || hasPacket(prompt)) return prompt;
-  const message: PromptMessage = { role: 'system', content: packet };
+  const message: PromptMessage = { role, content: packet };
   const out = prompt.slice();
   if (position === 'end') {
     let index = out.length;

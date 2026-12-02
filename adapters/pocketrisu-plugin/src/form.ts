@@ -87,7 +87,7 @@ export function presetMatches(presetUrl: string, url: string): boolean {
 export interface ModelValues { url: string; model: string; key: string }
 
 export interface FormValues {
-  conn: { url: string; route: string; enabled: boolean; reserved: string; deadline: string; token: string };
+  conn: { url: string; route: string; enabled: boolean; reserved: string; deadline: string; token: string; injectRole?: string };
   /** `extra` (the JSON text) and `noTemp` only when the sidecar reports them (PHASE-61 S4, ADR 0088). */
   llm: ModelValues & { extra?: string; noTemp?: boolean };
   emb: ModelValues;
@@ -222,6 +222,7 @@ export function connArgs(v: FormValues['conn']): Record<string, string | number>
       ? Math.floor(Number(v.reserved)) : DEFAULT_RESERVED_TOKENS),
     deadline_ms: Math.min(MAX_DEADLINE_MS, Math.max(200, Math.floor(Number(v.deadline)) || DEFAULT_DEADLINE_MS)),
     auth_token: v.token.trim(),
+    ...(v.injectRole === undefined ? {} : { inject_role: v.injectRole === 'user' ? 'user' : 'system' }),
   };
 }
 

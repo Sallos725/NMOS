@@ -94,6 +94,9 @@ export function createSettingsController(ctx: SettingsContext): SettingsControll
   // --- settings tab: fields ---------------------------------------------------------------------
   const url = el('input', { spellcheck: 'false' });
   const route = el('select', {}, ...['auto', 'direct', 'server'].map((v) => el('option', { value: v, text: v })));
+  const injectRole = el('select', {},
+    el('option', { value: 'system', text: L('conn.inject_role_system') }),
+    el('option', { value: 'user', text: L('conn.inject_role_user') }));
   const enabled = el('input', { type: 'checkbox' });
   const reserved = el('input', { type: 'number', min: 100, max: PANEL_MAX_RESERVED_TOKENS });
   const deadline = el('input', { type: 'number', min: 200, max: MAX_DEADLINE_MS, step: 100 });
@@ -102,9 +105,9 @@ export function createSettingsController(ctx: SettingsContext): SettingsControll
   settingsView.append(el('div', { class: 'card' },
     el('h2', { text: L('conn.title') }), el('p', { class: 'sub', text: L('conn.sub') }),
     field(L('conn.url'), url), field(L('conn.token'), token),
-    el('div', { class: 'row' }, field(L('conn.route'), route), field(L('conn.budget'), reserved), field(L('conn.deadline'), deadline)),
+    el('div', { class: 'row' }, field(L('conn.route'), route), field(L('conn.inject_role'), injectRole), field(L('conn.budget'), reserved), field(L('conn.deadline'), deadline)),
     el('div', { class: 'check' }, enabled, el('span', { text: L('conn.enabled') })),
-    el('p', { class: 'sub', text: L('conn.hint') }), el('p', { class: 'sub', text: L('conn.deadline_hint') })));
+    el('p', { class: 'sub', text: L('conn.hint') }), el('p', { class: 'sub', text: L('conn.inject_role_hint') }), el('p', { class: 'sub', text: L('conn.deadline_hint') })));
 
   function modelSection(kind: 'llm' | 'embeddings', title: StringKey, sub: StringKey, presets: Preset[],
     onPreset?: (p: Preset) => void, extra?: { nodes: Node[]; test(): Record<string, unknown> | null }) {
@@ -424,7 +427,7 @@ export function createSettingsController(ctx: SettingsContext): SettingsControll
   function values(): FormValues {
     return {
       conn: { url: url.value, route: route.value, enabled: enabled.checked, reserved: reserved.value, deadline: deadline.value,
-        token: token.value },
+        token: token.value, injectRole: injectRole.value },
       llm: { ...llm.values(), ...extraValues() }, emb: emb.values(), rerank: rerank.values(),
       tune: { threshold: threshold.value, minSim: minSim.value, embedWait: embedWait.value, topK: topK.value,
         facts: factsLimit.value, backfill: backfill.value, summaries: summaries.checked, canonFacts: canonFacts.checked,
@@ -600,6 +603,7 @@ export function createSettingsController(ctx: SettingsContext): SettingsControll
   async function loadConn(): Promise<void> {
     url.value = (await deps.getArg('sidecar_url')) || 'http://127.0.0.1:8790';
     route.value = (await deps.getArg('route')) || 'auto';
+    injectRole.value = (await deps.getArg('inject_role')) === 'user' ? 'user' : 'system';
     enabled.checked = Number(await deps.getArg('disabled')) !== 1;
     reserved.value = String(Number(await deps.getArg('reserved_memory_tokens')) || DEFAULT_RESERVED_TOKENS);
     deadline.value = String(Number(await deps.getArg('deadline_ms')) || DEFAULT_DEADLINE_MS);
