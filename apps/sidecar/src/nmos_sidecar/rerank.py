@@ -234,9 +234,16 @@ def _post(
             chunks.append(chunk)
         if time.monotonic() > deadline:
             raise TimeoutError(f"rerank request exceeded {timeout_s:g} s total deadline")
+        # `res.iter_bytes()` already decompressed the body; drop hop/encoding headers so
+        # `httpx.Response(...)` does not attempt a second decompression (`httpx.DecodingError`).
+        decoded_headers = [
+            (k, v)
+            for k, v in res.headers.multi_items()
+            if k.lower() not in ("content-encoding", "content-length", "transfer-encoding")
+        ]
         return httpx.Response(
             status_code=res.status_code,
-            headers=res.headers,
+            headers=decoded_headers,
             content=b"".join(chunks),
             request=res.request,
         )
