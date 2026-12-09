@@ -204,3 +204,63 @@ def test_query_concurrency_is_bounded_and_saturation_fails_open(monkeypatch):
     assert first.result() == ANSWER
     # The failed attempt did not consume a slot and completion returned the original one.
     assert QueryEmbedding(Slow(0), "third", timeout_ms=1000).result() == ANSWER
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("https://openrouter.ai/api/v1", "https://openrouter.ai/api/v1/embeddings"),
+    ("https://openrouter.ai/api/v1/", "https://openrouter.ai/api/v1/embeddings"),
+    ("https://openrouter.ai/api/v1/embeddings", "https://openrouter.ai/api/v1/embeddings"),
+    ("https://openrouter.ai/api/v1/embeddings/", "https://openrouter.ai/api/v1/embeddings"),
+    ("https://x/v1/myembeddings", "https://x/v1/myembeddings/embeddings"),
+    ("https://x/v1/?api-version=1", "https://x/v1/embeddings?api-version=1"),
+    ("https://x/v1/embeddings?api-version=1", "https://x/v1/embeddings?api-version=1"),
+])
+def test_embeddings_endpoint_normalization(raw: str, expected: str):
+    from nmos_sidecar.llm import embeddings_endpoint
+
+    assert embeddings_endpoint(raw) == expected
+
+
+def test_embedder_does_not_double_append_embeddings_path():
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from nmos_sidecar.llm import Embedder
+
+    seen_paths: list[str] = []
+    body = json.dumps({"data": [{"index": 0, "embedding": ANSWER}]}).encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            seen_paths.append(self.path)
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if self.path == "/api/v1/embeddings":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    runner = threading.Thread(target=server.serve_forever, daemon=True)
+    runner.start()
+    base = f"http://127.0.0.1:{server.server_port}/api/v1"
+    try:
+        for url in (base, f"{base}/embeddings", f"{base}/embeddings/"):
+            emb = Embedder(url, "google/gemini-embedding-2")
+            assert emb.embed(["hello"], timeout_s=2.0) == [ANSWER]
+            vecs, _usage = emb.embed_metered(["hello"], timeout_s=2.0)
+            assert vecs == [ANSWER]
+    finally:
+        server.shutdown()
+        server.server_close()
+        runner.join(2)
+
+    assert seen_paths == ["/api/v1/embeddings"] * 6

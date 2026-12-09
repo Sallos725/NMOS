@@ -16,6 +16,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -471,11 +472,21 @@ class ChatModel:
         return storable(parsed), text, usage_of(reply, started)
 
 
+def embeddings_endpoint(url: str) -> str:
+    """Strip trailing `/` and append `/embeddings` unless the path already ends with `/embeddings`."""
+    parts = urlsplit(url.strip())
+    path = parts.path.rstrip("/")
+    if not path.endswith("/embeddings"):
+        path = f"{path}/embeddings"
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
+
 class Embedder:
     def __init__(self, url: str, model: str, api_key: str = "", *, observer: Observer | None = None):
         """`observer` is told how each call ended (PHASE-61 S6); None, the default and the request path's, tells no
         one."""
         self.url = url.rstrip("/")
+        self.endpoint = embeddings_endpoint(self.url)
         self.model = model
         self.api_key = api_key
         self.observer = observer
@@ -511,12 +522,12 @@ class Embedder:
                     async def request() -> httpx.Response:
                         async with asyncio.timeout(timeout_s):
                             async with httpx.AsyncClient(timeout=timeout_s) as client:
-                                return await client.post(f"{self.url}/embeddings",
+                                return await client.post(self.endpoint,
                                                          json={"model": self.model, "input": texts},
                                                          headers=_headers(self.api_key))
                     res = asyncio.run(request())
                 else:
-                    res = _async_post(f"{self.url}/embeddings", json_body={"model": self.model, "input": texts},
+                    res = _async_post(self.endpoint, json_body={"model": self.model, "input": texts},
                                       headers=_headers(self.api_key), timeout_s=timeout_s)
             except TimeoutError as exc:
                 raise LLMError(f"embedding request exceeded {timeout_s:g} s total deadline", fault="timeout",
@@ -535,10 +546,10 @@ class Embedder:
         def call() -> tuple[list[list[float]], dict[str, Any]]:
             try:
                 if httpx.post is not _ORIG_HTTPX_POST:
-                    res = httpx.post(f"{self.url}/embeddings", json={"model": self.model, "input": texts},
+                    res = httpx.post(self.endpoint, json={"model": self.model, "input": texts},
                                      headers=_headers(self.api_key), timeout=timeout_s)
                 else:
-                    res = _sync_client().post(f"{self.url}/embeddings", json={"model": self.model, "input": texts},
+                    res = _sync_client().post(self.endpoint, json={"model": self.model, "input": texts},
                                               headers=_headers(self.api_key), timeout=timeout_s)
             except httpx.HTTPError as exc:
                 raise LLMError(f"embedding request failed: {exc}", fault=_fault(exc),
