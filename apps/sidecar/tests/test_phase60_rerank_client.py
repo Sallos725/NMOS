@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import logging
 import threading
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import httpx
 import pytest
 
-from nmos_sidecar import rerank
+from nmos_sidecar import rerank, runtime
 from nmos_sidecar.rerank import DEFAULT_TIMEOUT_MS, FORMATS, MAX_CANDIDATES, MAX_DOC_CHARS, Reranker, endpoint, reorder, score
 
 
@@ -472,3 +474,85 @@ def test_reorder_descending_and_stable_on_ties():
     assert reorder(["a", "b", "c"], [-2.0, -0.5, -2.0]) == ["b", "a", "c"]
     with pytest.raises(ValueError):
         reorder(["a", "b"], [0.5])
+
+
+def test_real_server_gzip_and_deflate_responses_decode_without_double_decompression():
+    """Regression: `_post()` uses `res.iter_bytes()` (already decompressed) and must not pass
+    `Content-Encoding` into the reconstructed `httpx.Response` (which triggered `httpx.DecodingError`
+    against gzip-compressed providers such as OpenRouter / Cloudflare)."""
+    body_one = json.dumps({"results": [{"index": 0, "relevance_score": 0.88}]}).encode()
+    body_two = json.dumps({
+        "results": [
+            {"index": 0, "relevance_score": 0.91},
+            {"index": 1, "relevance_score": 0.14},
+        ],
+    }).encode()
+    err_body = json.dumps({"error": {"message": "invalid api key"}}).encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            req = json.loads(raw)
+            payload = body_two if len(req.get("documents", [])) == 2 else body_one
+            if self.path.startswith("/gzip-chunked"):
+                encoded = gzip.compress(payload)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                mid = len(encoded) // 2
+                for part in (encoded[:mid], encoded[mid:]):
+                    self.wfile.write(f"{len(part):x}\r\n".encode() + part + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+            elif self.path.startswith("/deflate"):
+                encoded = zlib.compress(payload)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Encoding", "deflate")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+            elif self.path.startswith("/gzip-error"):
+                encoded = gzip.compress(err_body)
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        r_gz = Reranker(url=f"{base}/gzip-chunked/rerank", model="cohere/rerank-v3.5", timeout_ms=2000)
+        assert score(r_gz, "질문", ["세라"]) == [0.88]
+        assert rerank.last_outcome() == {"mode": "on", "status": 200}
+
+        r_df = Reranker(url=f"{base}/deflate/rerank", model="cohere/rerank-v3.5", timeout_ms=2000)
+        assert score(r_df, "질문", ["세라"]) == [0.88]
+        assert rerank.last_outcome() == {"mode": "on", "status": 200}
+
+        test_ok = runtime.test_rerank(f"{base}/gzip-chunked/rerank", "cohere/rerank-v3.5", "", timeout_ms=2000)
+        assert test_ok["ok"] is True
+        assert test_ok["scores"] == [0.91, 0.14]
+
+        test_err = runtime.test_rerank(f"{base}/gzip-error/rerank", "cohere/rerank-v3.5", "", timeout_ms=2000)
+        assert test_err["ok"] is False
+        assert "HTTP 401" in test_err["error"]
+        assert "invalid api key" in test_err["error"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(2)
