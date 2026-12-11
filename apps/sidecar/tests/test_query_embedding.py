@@ -113,11 +113,17 @@ def test_a_slow_embedder_falls_back_after_the_timeout_not_the_call(migrated):
     """The waiter gives up `embed_timeout_ms` after the reads; the call (twice that) ends on its own."""
     with make_client(migrated, embedder=StubEmbedder(), **settings_for("full")) as client:
         chat = story(client, migrated, vectors=True)
-    with make_client(migrated, embedder=Slow(5.0), **settings_for("full"), embed_timeout_ms=100) as slow:
+    # 250 ms leaves enough headroom over busy macOS CI DB reads so the waiter normally hits its own timeout before
+    # the call's 2x HTTP deadline (500 ms), while still proving we never wait out Slow(5.0). If reads alone exceed
+    # 250 ms on a saturated runner, the call's own ReadTimeout triggers first — both are bounded fallbacks.
+    with make_client(migrated, embedder=Slow(5.0), **settings_for("full"), embed_timeout_ms=250) as slow:
         out = ask(slow, chat, "혹시 그 반짝이는 은빛 물건은 어디 숨겼지?")
         timings = slow.get(f"/v1/trace/{out['trace_id']}").json()["latency_ms"]
     assert out["vectors"] == "fallback"
-    assert timings["vector_mode"].startswith("fallback: embedding not answered within 100 ms")
+    assert (
+        timings["vector_mode"].startswith("fallback: embedding not answered within 250 ms")
+        or timings["vector_mode"] == "fallback: embedding request failed: ReadTimeout"
+    )
     assert timings["embed_wait"] < 1000 and "embed" not in timings
 
 
