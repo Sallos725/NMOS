@@ -1,0 +1,181 @@
+{
+ "ref": "v0.7.0",
+ "chats": [
+  {
+   "id": "b3dc5761-7a25-44ec-8f40-4021220d545f",
+   "messages": [
+    {
+     "role": "user",
+     "data": "We should rest somewhere safe.",
+     "chatId": "ac520466-7011-4e4f-b6db-eea510dd6c8a"
+    },
+    {
+     "role": "char",
+     "data": "Mina is in the old chapel. Mina has the brass key.",
+     "chatId": "430ed745-118e-4150-85ca-b738c45d0938",
+     "generationInfo": {
+      "generationId": "430ed745-118e-4150-85ca-b738c45d0938"
+     }
+    },
+    {
+     "role": "user",
+     "data": "Is Rin with you?",
+     "chatId": "5023eec9-422a-495e-a0d3-82b9bbbb203c"
+    },
+    {
+     "role": "char",
+     "data": "Rin is Mina's rival. Rin went to the lighthouse.",
+     "chatId": "f80ebfc7-118c-4299-8169-3ad5aaf4b679",
+     "generationInfo": {
+      "generationId": "f80ebfc7-118c-4299-8169-3ad5aaf4b679"
+     }
+    },
+    {
+     "role": "user",
+     "data": "What did Mina say before she left?",
+     "chatId": "26bcfe8e-931b-453a-b99b-8a51b97f41f2"
+    },
+    {
+     "role": "char",
+     "data": "Mina promised Takumi to return before the bell rings.",
+     "chatId": "91516a8b-00c4-4525-8386-33069849e722",
+     "generationInfo": {
+      "generationId": "91516a8b-00c4-4525-8386-33069849e722"
+     }
+    },
+    {
+     "role": "user",
+     "data": "Let's check the market.",
+     "chatId": "cb5c592a-f2d6-4abd-8d89-6b00b8d3caf4"
+    },
+    {
+     "role": "char",
+     "data": "Idle reply about lanterns and rain.",
+     "chatId": "17b45220-a097-43bb-90b5-c5ad7fb74858",
+     "generationInfo": {
+      "generationId": "17b45220-a097-43bb-90b5-c5ad7fb74858"
+     }
+    },
+    {
+     "role": "user",
+     "data": "Any news from the harbor?",
+     "chatId": "96046819-0070-4daa-85bc-fd3125cf8ce4",
+     "disabled": true
+    },
+    {
+     "role": "char",
+     "data": "Rin has the silver compass. The gulls are loud today.",
+     "chatId": "78dfaa34-ebe3-4de8-80c2-4aa3a77667ca",
+     "generationInfo": {
+      "generationId": "78dfaa34-ebe3-4de8-80c2-4aa3a77667ca"
+     }
+    },
+    {
+     "role": "user",
+     "data": "Where do we meet tonight?",
+     "chatId": "8bc8d1cd-e869-49a8-9f80-d5c9040de75a"
+    },
+    {
+     "role": "char",
+     "data": "Mina moved to the bell tower.",
+     "chatId": "19318c96-3943-4187-bcd3-eb4376dbcd3c",
+     "generationInfo": {
+      "generationId": "19318c96-3943-4187-bcd3-eb4376dbcd3c"
+     }
+    },
+    {
+     "role": "user",
+     "data": "Where is Mina now?",
+     "chatId": "17c2e067-24e4-4a42-bfb1-bd93e5257a37"
+    },
+    {
+     "role": "char",
+     "data": "Mina keeps the brass key close.",
+     "chatId": "65e96ca9-e680-4200-9acd-ca3f27ef5207",
+     "generationInfo": {
+      "generationId": "65e96ca9-e680-4200-9acd-ca3f27ef5207"
+     }
+    },
+    {
+     "role": "user",
+     "data": "And the compass?",
+     "chatId": "43db6731-46ca-4fbc-9a86-2e682115abf2"
+    },
+    {
+     "role": "char",
+     "data": "Rin has the silver compass.",
+     "chatId": "4538d494-58c4-4cee-b870-2f64562d3ce5",
+     "generationInfo": {
+      "generationId": "4538d494-58c4-4cee-b870-2f64562d3ce5"
+     },
+     "swipes": [
+      "Rin has the silver compass.",
+      "Rin carries the silver compass and a map."
+     ],
+     "swipeId": 0
+    },
+    {
+     "role": "user",
+     "data": "Let's go.",
+     "chatId": "a286bbba-1105-4a53-ad79-bc634369034a"
+    }
+   ]
+  },
+  {
+   "id": "ee941407-9652-430d-86d6-3589cefeba84",
+   "messages": [
+    {
+     "role": "user",
+     "data": "We should rest somewhere safe.",
+     "chatId": "e73bb835-e142-4745-a06a-00f8c5841ba9"
+    },
+    {
+     "role": "char",
+     "data": "Mina is in the old chapel. Mina has the brass key.",
+     "chatId": "63f27054-4d08-47e2-b33b-bb716ea5d01a",
+     "generationInfo": {
+      "generationId": "430ed745-118e-4150-85ca-b738c45d0938"
+     }
+    },
+    {
+     "role": "user",
+     "data": "Is Rin with you?",
+     "chatId": "98560675-d079-4c1a-93a8-b0a535d4c019"
+    },
+    {
+     "role": "char",
+     "data": "Rin is Mina's rival. Rin went to the lighthouse.",
+     "chatId": "1999f6de-9b09-4609-bd20-b2e596ecd89e",
+     "generationInfo": {
+      "generationId": "f80ebfc7-118c-4299-8169-3ad5aaf4b679"
+     }
+    },
+    {
+     "role": "user",
+     "data": "What did Mina say before she left?",
+     "chatId": "fc1de969-6287-4a69-9983-99c46ccc60f5"
+    },
+    {
+     "role": "char",
+     "data": "Mina promised Takumi to return before the bell rings.",
+     "chatId": "9f2e317a-f981-44df-8de1-82290abeb0dc",
+     "generationInfo": {
+      "generationId": "91516a8b-00c4-4525-8386-33069849e722"
+     }
+    },
+    {
+     "role": "char",
+     "isComment": true,
+     "disabled": true,
+     "chatId": "f8d2f5dc-7ae5-40ba-bf91-aa4da5281ab3",
+     "data": "{{specialcomment::branchedfrom::b3dc5761-7a25-44ec-8f40-4021220d545f::Harbor route::91516a8b-00c4-4525-8386-33069849e722::}}"
+    },
+    {
+     "role": "user",
+     "data": "Rin moved to the market.",
+     "chatId": "785adf7e-d5e2-4059-bca7-2d2e10e6b607"
+    }
+   ]
+  }
+ ]
+}

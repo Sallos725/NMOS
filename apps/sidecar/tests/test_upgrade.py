@@ -64,6 +64,8 @@ def test_a_database_of_an_earlier_release_upgrades_and_keeps_working(dump, datab
         assert written == "0032_replies_only.sql"
     if dump.stem == "v0.6.0":
         assert written == "0032_replies_only.sql"
+    if dump.stem == "v0.7.0":
+        assert written == "0045_entity_note.sql"
     applied = apply_migrations(database_url)
     # A release at the latest schema has nothing to apply; it still has to start and go on below.
     assert (applied and applied[-1] == LATEST) if written < LATEST else applied == []
@@ -71,6 +73,8 @@ def test_a_database_of_an_earlier_release_upgrades_and_keeps_working(dump, datab
         assert applied[0] == "0029_state_dismiss.sql"
     if dump.stem == "v0.4.0":
         assert applied[0] == "0030_extract_v17.sql"
+    if dump.stem == "v0.7.0":
+        assert applied[0] == "0046_scale_indexes.sql"
     with psycopg.connect(database_url) as conn:
         assert conn.execute("SELECT max(version) FROM schema_migrations").fetchone()[0] == LATEST
         kind_check = conn.execute(
