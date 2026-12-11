@@ -1,6 +1,6 @@
 # NMOS Known Issues
 
-Current as of the `0.4.0` candidate (2026-10-09); the 1.0 gate classification below is from 2026-10-12. This is the single list of what does not work, or works
+Current as of `0.8.0` (2026-12-11); the 1.0 gate classification below combines the 2026-10-12 review (K1–K50) and the 2026-12-11 `0.8.0` / pre-1.0 update (K51–K59 and Phase 73–78 mitigations). This is the single list of what does not work, or works
 only partly, in the current release. Each release's "Known limitations" in `CHANGELOG.md` describes
 that release at the time; entries fixed later are listed under [Resolved](#resolved) below.
 
@@ -36,11 +36,11 @@ without a PocketRisu change.
 | K27 | Before `extract-v11` / `clean-v3`: an OOC note or memory-like markup inside a reply could become a fact | Memory | fixed in 0.2.0 (audit A-12); older turns: "Extract all history"; the rest accepted (owner, 2026-10-12, AGE-82) |
 | K28 | Taking turns in one chat from two tabs or devices makes memory of the messages one of them lacks drop out and come back | Data | host (H10); not planned (audit A-13) |
 | K29 | A reveal in the turns first extracted together can be missed (narrowed by Phase 30) | Memory | "Extract all history" after connecting a chat with secrets (ADR 0033 amendment 2); the rest accepted (owner, 2026-10-12, AGE-82) |
-| K30 | A summary can say a secret in other words | Memory | since 0.2.0 (Phase 12, ADR 0042, 0043); summaries off for a chat where it matters; the rest accepted (owner, 2026-10-12, AGE-82) |
+| K30 | A summary can say a secret in other words | Memory | reduced in 0.8.0 (Phase 78: sentence-level `mask_leaks` under `packet-v22` and write-time sanitization; ADR 0042, 0043); subtle paraphrase accepted (owner, 2026-10-12, AGE-82) |
 | K31 | A character called by the given name alone (no surname) is not a mention of that character, unless the lorebook lists it | Recall | reduced in 0.2.0 (Phase 14, ADR 0046: lorebook keys as aliases); since 0.3.0 a given name with a common family name, and a Hangul spelling of a romanized name (Phase 24, ADR 0058); the rest accepted (owner, 2026-10-12, AGE-82) |
 | K32 | A persona narrated in the third person does not bring its own facts unless asked in the first person | Recall | corrected in packet-v18 (AGE-18 / Phase 40), the default since 0.4.0; replay improves both target questions; real-use check open; v16/v17 unchanged; the rest accepted (owner, 2026-10-12, AGE-82) |
 | K34 | A request whose query embedding does not answer in 300 ms recalls without vectors | Recall | measured (Phase 15): 70 % of the owner's production requests; the Status tab says so since Phase 15, the progress display since Phase 17; reduced in 0.3.0 (ADR 0061): the embedding runs while recall reads, so it has the reads' time (≈100–300 ms) and the 300 ms after them; the rest accepted (owner, 2026-10-12, AGE-82) |
-| K35 | "The story so far" is written from every scene summary, with no cap on its input | Memory | measured and accepted (owner, 2026-10-12, AGE-82): about 5,800 input tokens at 231 turns; a cap after 1.0 |
+| K35 | "The story so far" is written from every scene summary, with no cap on its input | Memory | mitigated in 0.8.0 (Phase 78, migration `0047`: immutable 5-scene `arc` rollups and hard 24,000-char `story_prompt` ceiling); earlier flat-path chats accepted (owner, 2026-10-12, AGE-82) |
 | K36 | A chat whose large lorebook NMOS has read almost whole recalls more slowly | Performance | measured, accepted (Phase 14, owner 2026-09-29) |
 | K37 | A story that changes who someone is, against the card or a lorebook, is not flagged | Memory | by decision (ADR 0047 amendment 1); accepted (owner, 2026-10-12, AGE-82): a model check would cost on every turn; after 1.0 |
 | K38 | On an iPhone the host may alert "The server has been updated…" after the panel's Export saved its file; Android not tried | Host | host (the alert); evidence (Android) |
@@ -48,30 +48,29 @@ without a PocketRisu change.
 | K40 | A keyword of two or three syllables is not found where a particle is attached to it | Recall | reduced in 0.4.0 under packet-v18 (Phase 41, ADR 0073): a keyword followed by a particle fills free keyword positions; 0.8 kept; the rest accepted (owner, 2026-10-12, AGE-82) |
 | K41 | Re-extracted with `extract-v14`, `deepseek-v4.1-flash` passed fewer M0 cases | Memory | measured, accepted (Phase 19, owner 2026-09-30) |
 | K44 | A form of address used before the first one extracted is not remembered | Memory | after 1.0 (owner, 2026-10-12, AGE-82): an extraction cause (Phase 33 Q6); a new generation re-extracts everything and restarts the two quiet weeks |
-| K45 | A supportive memory line placed twice that no reply used rests for two requests, and a later question that needs it without naming it finds it missing | Recall | mitigated in `packet-v22` (Phase 76, Soft Decay Overuse: continuous decay replaces binary 2-turn bans, replay gate `repeat` 0.633→0.571 / `rested` 12→0; live trial pending); earlier policies keep binary rest (ADR 0068, 0070) |
-| K46 | An excerpt after the first below half the best excerpt's score, with no word hit, is not offered | Recall | mitigated in `packet-v22` (Phase 76: single-route `EXCERPT_FLOOR` cap + logistic sigmoid bar for logit cross-encoders; live trial pending); earlier policies keep raw RRF ratio (ADR 0068 item 3) |
+| K45 | A supportive memory line placed twice that no reply used rests for two requests, and a later question that needs it without naming it finds it missing | Recall | mitigated in 0.8.0 (`packet-v22` default, Phase 76: Soft Decay Overuse replaces binary 2-turn bans, replay `repeat` 0.633→0.571 / `rested` 12→0, live on 6113 since 2026-12-09); earlier policies keep binary rest (ADR 0068, 0070) |
+| K46 | An excerpt after the first below half the best excerpt's score, with no word hit, is not offered | Recall | mitigated in 0.8.0 (`packet-v22` default, Phase 76: single-route `EXCERPT_FLOOR` cap + logistic sigmoid bar for logit cross-encoders, live on 6113 since 2026-12-09); earlier policies keep raw RRF ratio (ADR 0068 item 3) |
 | K47 | Few quote lines name their speaker, and a question about what was said is recognized by a fixed list of speech words | Recall | accepted for 1.0, improved after it (owner, 2026-10-13, AGE-56; `extract-v17` records speakers, selectable in `0.5.0`, the default after 1.0.0 (PHASE-45); earlier 2026-10-09; ADR 0067) |
 | K48 | Recall's cue and function-word lists are Korean (with a few English phrases) | Recall | improvement deferred until after 1.0.0 (owner, 2026-10-09; ADR 0067, 0069) |
 | K49 | Restoring an archive from the panel on an iPhone is not a target and was not measured | Data | scope exclusion approved 2026-10-08 (PHASE-38 Q3); behavior unmeasured |
 | K50 | Model calls that failed or were retried are not in the panel's model-use line | Setup | low priority, additional accounting not scheduled (owner preference, 2026-10-09; ADR 0051) |
 | K51 | "Remember AI replies only" leaves user messages out of recall, but facts and summaries are still made from both sides | Memory | accepted for `0.5.0` (owner, 2026-10-24): PHASE-48 step 3 is built once a real full-impersonation chat can be measured; ADR 0077 |
-| K52 | A few names still do not match their spelling in the other script; a persona's derived name can over-match; a nickname two characters share, written reversed, merges them | Memory | PHASE-65 (`resolve-v6`, ADR 0095), on the Tier 1–4 branch, not released; the owner splits a wrong link |
-| K53 | A secret carried from another chat is ended only by the owner; a rare reveal still ends the wrong one of two near-identical secrets | Memory | PHASE-65 (ADR 0033 amendment 4), on the Tier 1–4 branch, not released |
-| K54 | `packet-v21` leaves a claim's stated cause ungated, reads titles from the persona only, and a sequence replay rests differently | Recall | PHASE-65 (ADR 0092), opt-in, not measured |
-| K55 | A secret about a conditional form of address can miss its reveal when the condition is worded differently | Memory | found in review of the Phase 64 base merge; a fix is being made on the Tier 1–4 branch |
-| K56 | Two places' status windows in one reply that share a key are keyed like two characters'; a key that gains a prefix starts a new history | Memory | PHASE-65 (ADR 0094), on the Tier 1–4 branch, not released |
-| K57 | "Diverged from the setting" still reads every lorebook entry, not only those the chat's prompts held | Memory | PHASE-65 S4 built the filter; the note does not pass it yet |
-| K58 | Rows of one extractor, reveal or summarizer generation written before and after PHASE-65 differ | Data | PHASE-65 Open question 1 (no generation change, owner decision open) |
-| K59 | The plugin can reuse a non-empty memory packet for up to 10 minutes after extraction finished or the card changed outside the panel | Recall | PHASE-65 S7 reduced it (empty packets 60 s, dropped after a reply); the rest open |
+| K52 | A few names still do not match their spelling in the other script; a persona's derived name can over-match; a nickname two characters share, written reversed, merges them | Memory | shipped in 0.7.0 (PHASE-65, `resolve-v6`, ADR 0095); accepted for 1.0 (owner splits a wrong link in the panel) |
+| K53 | A secret carried from another chat is ended only by the owner; a rare reveal still ends the wrong one of two near-identical secrets | Memory | shipped in 0.7.0 (PHASE-65, ADR 0033 amendment 4); accepted for 1.0 (owner secret repairs in the panel) |
+| K54 | `packet-v21` leaves a claim's stated cause ungated, reads titles from the persona only, and a sequence replay rests differently | Recall | `packet-v21` opt-in (0.7.0, ADR 0092); `replay_sequence` reroll dedup and `packet-v21` secret/valueless fixes in 0.8.0 (Phase 73), and `packet-v22` default (Phase 76) adds public-only NPC `title_aliases_v22`; remaining `packet-v21` limits accepted for 1.0 |
+| K55 | A secret about a conditional form of address can miss its reveal when the condition is worded differently | Memory | shipped in 0.7.0 (PHASE-65); fails safe (secret stays kept, no leak); accepted for 1.0 (owner secret repair ends it) |
+| K56 | Two places' status windows in one reply that share a key are keyed like two characters'; a key that gains a prefix starts a new history | Memory | shipped in 0.7.0 (PHASE-65, ADR 0094); accepted for 1.0 |
+| K57 | "Diverged from the setting" still reads every lorebook entry, not only those the chat's prompts held | Memory | shipped in 0.7.0 (PHASE-65 S4 built the filter); passing `held_keys` from Author's Note deferred after 1.0; accepted for 1.0 |
+| K58 | Rows of one extractor, reveal or summarizer generation written before and after PHASE-65 differ | Data | shipped in 0.7.0 (PHASE-65); accepted for 1.0 (keeps zero unsolicited backfill on upgrade; `packet-v21+`/`v22` strips stray valueless values at read time; "Extract all history" re-extracts older turns on demand) |
+| K59 | The plugin can reuse a non-empty memory packet for up to 10 minutes after extraction finished or the card changed outside the panel | Recall | mitigated in 0.8.0 (Phase 75: `memory_rev` revalidation invalidates cached packets on extraction/repair/config change with 0 extra HTTP on H2 retries); external card edits outside the panel still rely on the reply/TTL window, accepted for 1.0 |
 
-**1.0 gate classification (owner, 2026-10-12, Linear AGE-82, all as recommended).** The gate asks that every open
+**1.0 gate classification (owner, 2026-10-12, Linear AGE-82, all as recommended; updated 2026-12-11 for `0.8.0` / K51–K59).** The gate asks that every open
 row is a host limit or an accepted trade-off (`docs/ROADMAP-1.0.md`).
 - **Host limits:** K1 K5 K6 K16 K21 K28 K38.
 - **Accepted by design:** K2 K3 K11 K13 K14 K17 K18 K19 K20 K24 K26 K36 K39 K41 K49 K50.
-- **Accepted on this classification:** K4 K7 K15 K22 K35 K37.
-- **Fixed or reduced, the rest accepted:** K9 K12 K25 K27 K29 K30 K31 K32 K34 K40.
-- **After 1.0:** K44 (a new extraction generation re-extracts everything and restarts the two quiet weeks), K45, K46,
-  K47 (owner, 2026-10-13, AGE-56) and K48.
+- **Accepted on this classification:** K4 K7 K15 K22 K37, plus K51–K53 and K55–K58 (shipped in `0.5.0`/`0.7.0`, safe workarounds or deferred after 1.0).
+- **Fixed or reduced, the rest accepted:** K9 K12 K25 K27 K29 K30 (further reduced in `0.8.0`), K31 K32 K34 K35 (mitigated in `0.8.0`), K40, K45–K46 (mitigated in `0.8.0`), K54 (superseded by `packet-v22` / Phase 73 fixes), K59 (mitigated in `0.8.0`).
+- **After 1.0:** K44 (a new extraction generation re-extracts everything and restarts the two quiet weeks), K47 (owner, 2026-10-13, AGE-56) and K48 (K45–K46 mitigated early in `0.8.0` under `packet-v22`).
 - **Owner decisions that closed a row:** K8 and K23, now under [Resolved](#resolved).
 
 The rule behind the recommendations: anything fixed before 1.0 moves the start of the two quiet weeks, so a limit that
@@ -587,8 +586,7 @@ is measured yet. Source: `packet-v21` (`9be7dcd`, `a52e85b`, `a8122a2`).
 
 **K59 — A cached packet after an extraction or a card edit.** The plugin keeps a chat's packet for up to 10 minutes
 for an identical request. Since PHASE-65 an empty packet is kept 60 s and every packet of the chat is dropped after a
-reply, but a non-empty packet can still be reused after the worker finished an extraction, or after the card was
-edited outside the panel, until the 10 minutes pass. Source: the Tier 1 plugin commit `7232ea7`.
+reply. *Mitigated in `0.8.0` (Phase 75):* the sidecar exposes a lightweight `memory_rev` (`GET /v1/conversations/{id}/memory-rev` and passive sync response), so the plugin invalidates cached packets as soon as background extraction, repairs, or config changes complete (with 0 extra HTTP requests on H2 retries). Only external card edits made outside the panel still rely on the reply/TTL window, which is accepted for 1.0. Source: the Tier 1 plugin commit `7232ea7` and Phase 75 (`2b5bf0e`).
 
 ## Data and lifecycle
 

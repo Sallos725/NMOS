@@ -3,6 +3,110 @@
 Each release's "Known limitations" describe that release. The current list, with what was resolved
 later, is `docs/KNOWN-ISSUES.md`.
 
+## 0.8.0
+
+Phases 73–78 and follow-up fixes (#356–#368): promotes **`packet-v22`** and **`clean-v4`** to the default recall
+policy and normalizer, adds hierarchical arc summaries (`scene → arc → story`, K35/K30), Trace X-Ray with 1-click
+zero-cost `/replay` diff, a standalone browser `/views/*` full edit console (CSP nonces + in-memory Bearer auth),
+scale & resilience upgrades (6 scale indexes, 2-stage vector late join, `memory_view` watermark LRU cache, dual
+LLM/Embed worker lanes, Suffix-Delta incremental sync, `memory_rev` K59 revalidation, plugin hot-path optimizations),
+Wave 0 performance/concurrency/security hardening, modular codebase refactoring, and post-campaign recall/quote/rerank
+fixes. Like every release before 1.0, it is a GitHub pre-release. `extract-v16` remains the default extractor (zero
+unsolicited LLM extraction backfill on upgrade); two additive migrations (`0046`–`0047`, `migrations/0001`–`0047`).
+
+### Upgrading from 0.7.0
+
+Back up first (README, "Upgrade, backup and rollback"; for a bundle, quit NMOS and back up its data folder).
+
+1. **Docker:** `docker compose pull && docker compose up -d`. **Bundle:** unpack the new version and start it; the data
+   folder stays where 0.7.0 put it. Two additive migrations (`0046_scale_indexes.sql`, `0047_summary_arc.sql`) apply
+   automatically.
+2. **Defaults promoted (`packet-v22` + `clean-v4`):** `extract-v16` stays default, so **zero LLM extraction backfill**
+   runs on upgrade. Because the default normalizer moves from `clean-v3` to `clean-v4` (`carry` transition), existing
+   messages queue embedding-only refreshes in the background if embeddings are enabled (existing `clean-v3` vectors keep
+   serving until replaced). Users who explicitly set `NMOS_PACKET_POLICY` or `NMOS_NORMALIZER` keep their configured
+   values.
+3. **Replace the plugin and the sidecar together**, then reload PocketRisu (H13). The plugin's `//@version` is `0.8.0`.
+4. **Before rolling back to 0.7.x:** clear any `0.8.0`-only settings (`NMOS_PACKET_POLICY=packet-v22` → `packet-v19`/`v20`/`v21`)
+   if set explicitly; additive migrations `0046`–`0047` leave existing 0.7.x tables compatible.
+
+### Changes
+
+- **Next-gen recall `packet-v22` & `clean-v4` default promotion** (Phase 76, D99; #359, #363, #366, #367).
+  - Mitigates **K45** (Soft Decay Overuse replaces binary 2-turn rest bans) and **K46** (single-route `EXCERPT_FLOOR`
+    cap + logistic sigmoid bar for logit cross-encoders).
+  - Adds anchor-aligned `rerank_doc_v22`, Korean subject-ellipsis `sem_query` (up to 120 chars), guarded `Fact↔Fact`
+    dedup, colloquial KO/EN/JA cues + single-quote quote route + public-only NPC `title_aliases_v22`, monotonic
+    5-intent dynamic budgets, unified single-RTT cross-type Excerpt + Fact/Claim rerank, and Read-Time 2-Hop entity &
+    `cause_links` graph recall (with strict secret/exclusion/disguise guards).
+  - Follow-up improvements (#363, #366, #367): query-named conditional address pinning, reserved multi-excerpt pool,
+    decimal-safe sentence splitting, numeric anchors, multi-keyword RRF, anti-leak Note wording, quote-route accuracy
+    and K30 quote masking, `scene_cast` deduplication, and private in-context address handling.
+  - Preserves ADR 0027 historical replay fidelity via `LEGACY_NORMALIZER = "clean-v3"` and optional `normalizer` replay
+    override; passed the zero-call 3-round replay gate (`docs/perf/phase76-v22-clean-v4-gate.md`, Frontier RP 16/16).
+- **Hierarchical arc summaries (`scene → arc → story`) & sentence-level secret masking** (Phase 78, migration `0047`;
+  #361, #362).
+  - Mitigates **K35**: every 5 consecutive complete scenes (40 turns) roll up once into an immutable `level = 'arc'`
+    summary (`ARC_CHARS = 1800`), feeding `[arcs..., tail_scenes...]` into `story_prompt` under a hard `24,000`-char
+    input ceiling (preserving earliest origin arc, newest arcs, and all trailing scenes; zero unsolicited backfill on
+    upgrade).
+  - Reduces **K30**: KO/EN/JA quote-preserving `mask_leaks()` masks only leaking sentences under `packet-v22` and
+    write-time arc/story rollups instead of blacking out the whole `<Story>` section (preserving full holds for
+    `unlisted` late secrets, `narrator` mode, and `packet-v8`–`v21` replay).
+  - Adds `<Summary kind="arc">` recall fallback, branch inheritance, archive round-trip, HUD/Inspector/Views display,
+    and gating behind active extraction to prevent premature arc/story rollups (#362).
+- **Trace X-Ray, standalone browser `/views/*` edit console & RP curation UX** (Phase 77; #360, #363).
+  - Panel Diagnostics gains **Trace X-Ray**: recent-20 request switcher, filterable "Placed vs Excluded" ledger with
+    reason/echo/leak badges, latency/intent/2-Hop/rerank breakdown, and 1-click zero-cost `/replay` diff (`+`/`−` &
+    token delta).
+  - Settings gains 2-tier expert fold, `This Chat` scope lock when inspecting another chat, Reranker connection test
+    button (`POST /v1/config/test` `kind="rerank"`), live combined embed+rerank timeout guard against `deadline_ms`,
+    and configurable `inject_role` (`system` / `user` / `assistant`, #363).
+  - Explorer gains per-chat filter persistence, 140 ms adaptive search debounce, truncation badges, `fact_add` entity
+    autocomplete & past-turn anchoring (`?turn=`), and Dashboard Home shows plugin mismatch & active engine badge
+    (`packet-v22 · clean-v4`).
+  - Standalone browser `/views/*` pages upgrade to a full edit console with per-request cryptographic CSP nonces (zero
+    `'unsafe-inline'`, zero inline `style=`), `Cache-Control: no-store`, and in-memory `Authorization: Bearer` unlock
+    with URL token scrubbing (`history.replaceState`).
+- **Scale, speed & resilience engine** (Phase 75, migration `0046`; #358, #364, #365, #368).
+  - Adds 6 additive composite/partial indexes (`0046_scale_indexes.sql`), 2-stage late-join `vector_candidates()`,
+    thread-safe watermark LRU cache for `facts.memory_view`, `cause_links` turn bucketing, and eliminates O(N²) CPU
+    hotspots in stale checks, secret leak checks, and read-only `memory_view` (#364).
+  - Separates worker LLM and Embed lanes (`NMOS_WORKER_EMBED_CONCURRENCY`, default `1`), adds RFC 9110 `Retry-After`
+    429 backoff and immediate permanent-4xx `'dead'` transitions, fast-paths `budget=0`/punctuation queries and caps
+    attention views (#365), omits unsupported Voyage `top_n` (#365), fixes OpenRouter rerank gzip/deflate double
+    decompression and `/embeddings` URL double-append (#368).
+  - Adds capability-gated **Suffix-Delta incremental sync** and **`memory_rev` revalidation** (`GET
+    /v1/conversations/{id}/memory-rev`, mitigating **K59** with 0 extra HTTP on H2 retries), plus plugin hot-path
+    optimizations (parallel safe IPC, K36 trigram Bloom prefilter & canon snapshot cache, 128-bit manifest fingerprints
+    for iOS Safari memory safety, zero-card-clone `outputSync`).
+- **Wave 0 performance, security, concurrency & refactoring** (Phases 73–74; #356, #357).
+  - Fixes `coverage.read()` regression & duplicate `memory_view` reads, adds HTTP Keep-Alive pooling (K34) and
+    `calls.write()` DB pooling, `card_of` batch lookup, `budget_ms` reranker deadline clamp, and reconcile prefetch.
+  - Hardens concurrency and security: atomic frozen `RuntimeSnapshot` swap with post-commit publish, `?token=`
+    restricted to `GET`/`HEAD`, strict IPv6 `host_allowed`, security response headers (`X-Content-Type-Options`,
+    `X-Frame-Options`, `Referrer-Policy`, `Content-Security-Policy`), archive member/size/line DoS caps, and compose
+    env parity checks.
+  - Modularizes sidecar and plugin internals with zero behavior change (`PolicySpec` registry in `policies.py`, 6-layer
+    `retrieval/` package, `ui_common.py`, 10-router `routes/` split, 11-module `ui-*.ts` split) and adds cross-language
+    HTML/`safeFragment` contract tests plus PG16 Session Template DB CI acceleration.
+
+### Known limitations
+
+See `docs/KNOWN-ISSUES.md` (K1–K59, classified for the 1.0 gate on 2026-12-11). Highlights:
+
+- `0.8.0` mitigates **K30** (sentence-level secret masking under `packet-v22`), **K35** (immutable 5-scene arc rollups
+  and 24,000-char story input cap), **K45** (Soft Decay Overuse), **K46** (`EXCERPT_FLOOR` + logit sigmoid bar),
+  **K54** (`packet-v21` fixes and `packet-v22` public-only NPC `title_aliases_v22`), and **K59** (`memory_rev` cache
+  revalidation). Subtle paraphrased secret leaks below `LEAK_NEAR` (0.3) and external card edits outside the panel
+  remain accepted limits.
+- Host limits (PocketRisu deep-copy latency on very long chats **K1**, page reload after plugin install/update **K5**,
+  `localhost`/HTTPS requirement **K6**, no delete/edit hooks **K16**, plain-text stored secrets **K21**, multi-tab
+  divergence **K28**, iPhone Export host alert **K38**) remain unchanged by design or host constraint.
+- `extract-v16` remains the default extractor; `extract-v17`–`v21` remain selectable. **K44**, **K47** (speaker
+  extraction as default), **K48** (non-Korean cue expansion), and **K51** (replies-only extraction variant) remain
+  deferred after 1.0.
+
 ## 0.7.0
 
 Phases 57–71 and follow-up fixes (#333–#351): a major UI/UX overhaul (persistent 4-tab shell, card-based Memory Explorer,

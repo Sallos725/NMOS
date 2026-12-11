@@ -40,7 +40,9 @@ approved 2026-09-30, complete 2026-10-01) is not a stage either: it ships the ch
 | `0.2.0` … `0.4.0` | one per stage, in the order of R1, when that stage meets its done criteria (`0.3.0` Stage 6, `0.4.0` Stage 7). `v0.2.0` (2026-09-28) was cut early at the owner's request: it carries Stages 4 and 5 together, plus the Stage 6 work then on `main` |
 | `0.5.0` | R8: the owner's features pulled in before 1.0 (Phases 45, 47, 48, 50, 51 and the panel's UI/UX overhaul), with one extractor generation (`extract-v17`) |
 | `0.6.0` | R8, amended 2026-11-07: the owner's requests after `0.5.0` (Phases 53–56), no migration or generation |
-| `1.0.0` | the 1.0 gate below, on `0.6.0`'s build (R8) |
+| `0.7.0` | Phases 57–71 (#333–#351): UI/UX overhaul, direct editing & `entity_note` (`0045`), orphan cleanup, carry/branch inheritance, opt-in `packet-v20`/`v21` & `extract-v18`–`v21`, defaults unchanged |
+| `0.8.0` | Phases 73–78 and follow-up fixes (#356–#368): Wave 0 perf/security hardening, modular refactor, scale/resilience (`0046`), `packet-v22` + `clean-v4` default promotion, Trace X-Ray & standalone browser edit console, hierarchical arc summaries (`0047`, K35/K30) |
+| `1.0.0` | the 1.0 gate below, on `0.8.0`'s build once two quiet weeks pass (`2026-12-09` → earliest `2026-12-23`) |
 
 Every version before 1.0.0 is a GitHub pre-release. Between versions the owner runs `:edge` (a build of
 every `main` merge; `AGENTS.md` §13). Each stage ships at most one new extractor generation.
@@ -291,20 +293,25 @@ Done when:
   amended 2026-11-07 and 2026-11-29; earlier counts on `6d3f2f7`, `0.5.0`, `0.6.0`, and Phases 57–70 are kept as records);
 - every open known issue is a host limit or an accepted trade-off.
 
-**Standing on 2026-11-29** (Linear AGE-13 tracks the evidence):
-- stages 4–7: met; Stage 7 released in `v0.4.0`; `v0.7.0` tagged 2026-11-27 (`migrations/0001`–`0045`).
-- Phase 23: met; `v0.3.0`–`v0.7.0` carry the four portable bundles.
+**Standing on 2026-12-11** (Linear AGE-13 tracks the evidence):
+- stages 4–7: met; Stage 7 released in `v0.4.0`; `v0.7.0` tagged 2026-11-27 (`migrations/0001`–`0045`); `v0.8.0` prepared 2026-12-11 (`migrations/0001`–`0047`, Phases 73–78 + PRs #362–#368, `packet-v22` + `clean-v4` defaults).
+- Phase 23: met; `v0.3.0`–`v0.8.0` carry the four portable bundles.
 - evaluation against `0.1.x`: run on 2026-10-13 on the candidate `bdae2eb`, zero calls, 338 probes ×3
   (`docs/perf/phase46-related-fill.md`): `packet-v1` 273, `packet-v18` 315, every category equal or better except
-  `irrelevant` (20 → 16, the budget fill). `packet-v19` (Phase 46) gives 319 with no category worse, and the owner made
-  it the default on 2026-10-13: met.
-- upgrades: met; fixtures from `v0.1.0-beta.7`, `.16`, `.21`, `v0.2.0`, `v0.3.0`, `v0.4.0`, `v0.5.0` and `v0.6.0` pass to the
-  latest migration (`migrations/0001`–`0047`, `0047` additive `summary.level = 'arc'` in Phase 78; `0046` additive scale indexes in Phase 75; `0045` since Phase 70).
-- two quiet weeks: **started 2026-11-26 11:16 KST** on production's Phase 70 build (`exp-p70-fe70443`, migration `0045`;
-  followed by non-migration deploys `exp-p71-64db910` and `v0.7.0`), earliest end `2026-12-10` (superseding the Phase 65–67
-  `0041`–`0044` and Phase 64 `0040` counts of 2026-11-25, and the Phase 61 `0039` count of 2026-11-24). A heavy change (a
-  packet policy, an extraction generation, a migration) restarts the count. The earlier counts, kept as records,
-  follow.
+  `irrelevant` (20 → 16, the budget fill). `packet-v19` (Phase 46) gives 319 with no category worse, and Phase 76's
+  3-round zero-call replay gate (`docs/perf/phase76-v22-clean-v4-gate.md`) verified `packet-v22 + clean-v4` with 0
+  regressions (`memeval` 53/53, `age76` 13/14, Frontier RP 16/16): met.
+- upgrades: met; fixtures from `v0.1.0-beta.7`, `.16`, `.21`, `v0.2.0`, `v0.3.0`, `v0.4.0`, `v0.5.0`, `v0.6.0` and
+  `v0.7.0` pass to the latest migration (`migrations/0001`–`0047`, `0047` additive `summary.level = 'arc'` in Phase 78;
+  `0046` additive scale indexes in Phase 75; `0045` since Phase 70).
+- two quiet weeks: **started 2026-12-09 18:39 KST** on the owner's active daily install (6113, `exp-v080-fbf5594`,
+  code-identical to `main` `4766589`, followed by 6003 `exp-v080-4766589` at `2026-12-09 21:23 KST`; migrations
+  `0046`–`0047`, `packet-v22` + `clean-v4` defaults; followed by the non-behavior `v0.8.0` version tag), **earliest
+  end `2026-12-23 18:39 KST`**. A heavy change (a packet policy, an extraction generation, a migration) restarts the
+  count. The earlier counts, kept as records, follow.
+- the `v0.7.0` / Phase 70 count: started 2026-11-26 11:16 KST on production's Phase 70 build (`exp-p70-fe70443`,
+  migration `0045`; followed by non-migration deploys `exp-p71-64db910` and `v0.7.0`); ran 13 quiet days until ended on
+  2026-12-09 by the `v0.8.0` deploy (`0046`–`0047`, `packet-v22` + `clean-v4` defaults).
 - the Phase 61 count: started 2026-11-24 10:35 KST on production's Phase 61 build with its amendments
   (`exp-phase61-9d2a80d`, migration `0039`); ended 2026-11-25 by Phase 64 (`0040`) and Phase 65–67 (`0041`–`0044`).
 - the Phase 60 count: started 2026-11-23 22:34 KST on production's Phase 60 build (`exp-phase60-4a8cac1`); ended on
@@ -322,9 +329,9 @@ Done when:
   (`packet-v19`, `extract-v16`), the owner's models (Gemini 3.8 Flash, `voyage-4-large`) and no experiment switch;
   the experiment schema was removed so an archive of it restores into an official build (checked on a copy). A
   heavy change (a packet policy, an extraction generation, a migration) restarts the count.
-- known issues: classified by the owner on 2026-10-12 (AGE-82, `docs/KNOWN-ISSUES.md`). Every open row is a host limit
-  or an accepted trade-off; K45–K47 were accepted for 1.0 and put after it on 2026-10-13 (AGE-56). K8 and K23 moved
-  to Resolved.
+- known issues: classified by the owner on 2026-10-12 (AGE-82, `docs/KNOWN-ISSUES.md`, K1–K50) and updated on
+  2026-12-11 for `v0.8.0` (K51–K59 and Phase 73–78 mitigations for K30, K35, K45, K46, K54, K59). Every open row is a
+  host limit or an accepted trade-off; K8 and K23 moved to Resolved.
 
 ## After 1.0
 

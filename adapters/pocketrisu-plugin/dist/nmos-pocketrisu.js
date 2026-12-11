@@ -1,7 +1,7 @@
 //@name nmos_memory
 //@display-name NMOS Narrative Memory
 //@api 3.0
-//@version 0.7.0
+//@version 0.8.0
 //@link https://github.com/Sallos725/NMOS Documentation
 //@update-url https://raw.githubusercontent.com/Sallos725/NMOS/main/adapters/pocketrisu-plugin/dist/nmos-pocketrisu.js
 //@arg sidecar_url string NMOS sidecar URL (empty = http://127.0.0.1:8790)
@@ -20,7 +20,7 @@
 "use strict";
 (() => {
   // src/build.ts
-  var PLUGIN_BUILD = true ? "nmos-build:e8c60e5783d2".replace("nmos-build:", "") : "dev";
+  var PLUGIN_BUILD = true ? "nmos-build:a2bd498116d5".replace("nmos-build:", "") : "dev";
 
   // src/canonical.ts
   function normalizeText(value) {
@@ -13033,6 +13033,6 @@ html,body{margin:0;background:${PALETTE.bg}}
       adapter.dispose();
       hud.dispose();
     });
-    console.log("[NMOS] adapter loaded", { version: "0.7.0" });
+    console.log("[NMOS] adapter loaded", { version: "0.8.0" });
   })().catch((error) => console.error("[NMOS] adapter failed to load", error));
 })();
