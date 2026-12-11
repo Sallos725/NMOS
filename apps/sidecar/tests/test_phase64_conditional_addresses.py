@@ -31,7 +31,7 @@ from test_extraction import drain, filler
 from test_generations import LLM, conv_id
 from test_phase60_pins import BASE, PINNED_EXTRACT_SPEC_FIELDS
 from test_sidecar_integration import recall, sync
-from test_upgrade import FIXTURES, LATEST, restore
+from test_upgrade import LATEST, fixtures_before, restore
 
 USED = {"calls": 1, "input": 100, "output": 10}
 CHAR = "character"
@@ -285,7 +285,10 @@ def test_migration_0040_check_constraint_and_upgrade_fixtures(migrated: str, db:
         conn.rollback()
 
 
-@pytest.mark.parametrize("dump", FIXTURES, ids=[p.stem for p in FIXTURES])
+PRE_0040 = fixtures_before("0040_address_condition.sql")
+
+
+@pytest.mark.parametrize("dump", PRE_0040, ids=[p.stem for p in PRE_0040])
 def test_upgrade_fixtures_apply_0040_with_nulls_and_preserved_rows(dump: Path, database_url: str, tmp_path: Path):
     restore(database_url, dump)
     pre_dir = tmp_path / "migrations_to_0039"

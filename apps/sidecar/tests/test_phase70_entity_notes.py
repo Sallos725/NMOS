@@ -27,7 +27,7 @@ from simchat import SimChat
 from test_extraction import drain
 from test_generations import LLM, conv_id
 from test_sidecar_integration import recall, sync
-from test_upgrade import FIXTURES, restore
+from test_upgrade import fixtures_before, restore
 
 MIGRATION_0045 = "0045_entity_note.sql"
 USED = {"calls": 1, "input": 100, "output": 10}
@@ -119,7 +119,10 @@ def test_migration_0045_allows_entity_note_and_rejects_unknown_kind(migrated):
                 )
 
 
-@pytest.mark.parametrize("dump", FIXTURES, ids=[p.stem for p in FIXTURES])
+PRE_0045 = fixtures_before(MIGRATION_0045)
+
+
+@pytest.mark.parametrize("dump", PRE_0045, ids=[p.stem for p in PRE_0045])
 def test_every_upgrade_fixture_applies_0045_and_keeps_existing_rows(dump, database_url, tmp_path):
     before_dir = tmp_path / "migrations"
     before_dir.mkdir()

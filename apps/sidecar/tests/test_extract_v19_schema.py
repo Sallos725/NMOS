@@ -23,7 +23,7 @@ from test_extraction import drain
 from test_generations import LLM, conv_id
 from test_role_end_review import client as role_client, story as role_story
 from test_sidecar_integration import sync
-from test_upgrade import FIXTURES, LATEST, restore
+from test_upgrade import LATEST, fixtures_before, restore
 
 USED = {"calls": 1, "input": 100, "output": 10}
 TURN_TEXT = "하나는 어제 등대 앞에서 카이토와 만났던 일을 떠올리며 항구에 머물렀다."
@@ -138,7 +138,10 @@ def test_migration_0037_columns_and_check_constraint(migrated: str, db: psycopg.
         conn.rollback()
 
 
-@pytest.mark.parametrize("dump", FIXTURES, ids=[p.stem for p in FIXTURES])
+PRE_0037 = fixtures_before("0037_when_happened.sql")
+
+
+@pytest.mark.parametrize("dump", PRE_0037, ids=[p.stem for p in PRE_0037])
 def test_upgrade_fixtures_apply_0037_without_changing_existing_rows(
     dump: Path, database_url: str, tmp_path: Path
 ) -> None:
