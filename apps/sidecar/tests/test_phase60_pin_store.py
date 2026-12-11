@@ -19,7 +19,7 @@ from nmos_sidecar.migrate import apply_migrations, migrations_dir
 from test_entity_exclude import TURN, complete, exclude, setup, view
 from test_extraction import drain
 from test_generations import LLM
-from test_upgrade import FIXTURES, restore
+from test_upgrade import fixtures_before, restore
 
 PIN = "0038_entity_pin.sql"
 TABLES = ("owner_repair", "conversation", "assertion")
@@ -67,7 +67,10 @@ def state(url: str) -> dict[str, tuple[int, str | None]]:
                 for t in TABLES}
 
 
-@pytest.mark.parametrize("dump", FIXTURES, ids=[p.stem for p in FIXTURES])
+PRE_0038 = fixtures_before(PIN)
+
+
+@pytest.mark.parametrize("dump", PRE_0038, ids=[p.stem for p in PRE_0038])
 def test_every_upgrade_fixture_applies_0038_and_keeps_its_rows(dump, database_url, tmp_path):
     """A4: each earlier release's database, migrated up to the migration before 0038, then 0038 alone. The fixtures
     hold no repair, so one of each earlier kind is written first: the check added again must accept every one."""

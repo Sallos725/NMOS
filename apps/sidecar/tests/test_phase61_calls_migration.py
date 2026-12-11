@@ -12,7 +12,7 @@ import pytest
 
 from nmos_sidecar.ids import uuid7
 from nmos_sidecar.migrate import apply_migrations, migrations_dir
-from test_upgrade import FIXTURES, restore
+from test_upgrade import fixtures_before, restore
 
 CALLS = "0039_model_call.sql"
 TABLES = ("conversation", "assertion", "extraction", "job", "retrieval_trace", "source_revision")
@@ -25,7 +25,10 @@ def state(url: str) -> dict[str, tuple]:
                 for t in TABLES}
 
 
-@pytest.mark.parametrize("dump", FIXTURES, ids=[p.stem for p in FIXTURES])
+PRE_0039 = fixtures_before(CALLS)
+
+
+@pytest.mark.parametrize("dump", PRE_0039, ids=[p.stem for p in PRE_0039])
 def test_every_upgrade_fixture_applies_0039_and_keeps_its_rows(dump, database_url, tmp_path):
     """Each earlier release's database, migrated up to the migration before 0039, then 0039 alone."""
     before_dir = tmp_path / "migrations"

@@ -32,6 +32,12 @@ FIXTURES = sorted((ROOT / "fixtures/upgrade").glob("*.sql"))
 LATEST = max(p.name for p in (ROOT / "migrations").glob("[0-9][0-9][0-9][0-9]_*.sql"))
 
 
+def fixtures_before(migration: str) -> list[Path]:
+    """Upgrade fixtures dumped before `migration` existed (so the test can apply `migration` onto them)."""
+    marker = f"VALUES ('{migration}',"
+    return [p for p in FIXTURES if marker not in p.read_text()]
+
+
 def restore(url: str, dump: Path) -> list[SimChat]:
     with psycopg.connect(url, autocommit=True) as conn:
         conn.execute(dump.read_text())
